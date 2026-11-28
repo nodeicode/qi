@@ -10,11 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 from alpaca.trading.client import TradingClient
 from alpaca.trading.models import TradeAccount
-
-from quant.live.protocols import DataHandlerProtocol
 
 
 @contextlib.contextmanager
@@ -432,73 +429,3 @@ def setup_logging(
     strat_log.addHandler(fh)
 
     return logger
-
-
-def fetch_or_update_cache(
-    cache: dict[str, dict[str, pd.DataFrame]],
-    s_name: str,
-    ticker: str,
-    data_handler: DataHandlerProtocol,
-    data_end_dt: datetime.datetime,
-    lookback: int,
-    interval: str,
-) -> pd.DataFrame:
-    """
-    Fetch historical data for *ticker* into *cache[s_name][ticker]*,
-    or incrementally update it if already present.
-    NOTE: Dict in python is pass-by-reference, so this function modifies the cache globally (in-place).
-
-    Works with any cache dict (signal data, manage data, etc.) —
-    callers pass the specific cache they want populated.
-
-    Returns the (possibly updated) DataFrame.
-    """
-    if s_name not in cache:
-        cache[s_name] = {}
-
-    # Normalize data_end_dt to a tz-aware pd.Timestamp (UTC) so all
-    # downstream comparisons are tz-consistent regardless of what the
-    # data_handler returns (Alpaca uses America/New_York or UTC).
-    data_end_ts = (
-        pd.Timestamp(data_end_dt, tz="UTC")
-        if pd.Timestamp(data_end_dt).tz is None
-        else pd.Timestamp(data_end_dt).tz_convert("UTC")
-    )
-
-    if ticker not in cache[s_name]:
-        # Initial full load
-        start_dt = data_end_ts - datetime.timedelta(days=lookback)
-        df = data_handler.get_historical_data(
-            ticker=ticker,
-            start=start_dt.isoformat(),
-            end=data_end_ts.isoformat(),
-            interval=interval,
-        )
-        cache[s_name][ticker] = df
-    else:
-        # Incremental update — fetch overlap window then merge
-        last_ts = cache[s_name][ticker].index[-1]
-
-        # Ensure last_ts is tz-aware UTC for safe comparison
-        if hasattr(last_ts, "tz") and last_ts.tz is not None:
-            last_ts = last_ts.tz_convert("UTC")
-        else:
-            last_ts = pd.Timestamp(last_ts, tz="UTC")
-
-        update_start = data_end_ts - datetime.timedelta(days=1)
-        if update_start < last_ts:
-            update_start = last_ts
-
-        new_df = data_handler.get_historical_data(
-            ticker=ticker,
-            start=update_start.isoformat(),
-            end=data_end_ts.isoformat(),
-            interval=interval,
-        )
-
-        if not new_df.empty:
-            combined = pd.concat([cache[s_name][ticker], new_df])
-            combined = combined[~combined.index.duplicated(keep="last")]
-            cache[s_name][ticker] = combined.sort_index()
-
-    return cache[s_name].get(ticker, pd.DataFrame())

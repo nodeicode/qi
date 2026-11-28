@@ -7,14 +7,12 @@ implementation classes.
 
 Usage
 -----
-    from quant.live.protocols import EquityManagerProtocol, DataHandlerProtocol, LiveStrategyProtocol
+    from quant.live.protocols import EquityManagerProtocol, LiveStrategyProtocol
 """
 
 from __future__ import annotations
 
 from typing import Any, Protocol, TypeGuard, runtime_checkable
-
-import pandas as pd
 
 from quant.core.protocols import PositionDict, StrategyProtocol
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -31,24 +29,6 @@ class EquityManagerProtocol(Protocol):
     def get(self) -> float: ...
     def debit(self, amount: float) -> None: ...
     def credit(self, amount: float) -> None: ...
-
-
-# ---------------------------------------------------------------------------
-# Market-data source — AlpacaDataHandler satisfies; mocks satisfy in tests
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class DataHandlerProtocol(Protocol):
-    """Minimal interface for a market-data provider consumed by fetch_or_update_cache."""
-
-    def get_historical_data(
-        self,
-        ticker: str,
-        start: str,
-        end: str,
-        interval: str,
-    ) -> pd.DataFrame: ...
 
 
 # ---------------------------------------------------------------------------
