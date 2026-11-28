@@ -1,12 +1,12 @@
 from typing import Any, Protocol, runtime_checkable
 
-import pandas as pd
-
-from quant.data.subscription import Subscription
 from quant.utils.positions import (
     PositionDict,  # noqa: F401  (re-exported for consumers)
 )
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.venue.base import (
+    DataSourceProtocol as DataHandlerProtocol,  # noqa: F401 (re-exported)
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Strategy Protocol — catches bad strategies at construction time
@@ -34,30 +34,10 @@ class StrategyProtocol(Protocol):
     def decide(self, events, portfolio) -> list[Any]: ...
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# DataHandler Protocol — abstracts data fetching for backtest and live
-# ─────────────────────────────────────────────────────────────────────────────
-@runtime_checkable
-class DataHandlerProtocol(Protocol):
-    """Interface for fetching historical data.  Implemented by both
-    ``AlpacaDataHandler`` (live) and ``BacktestDataHandler`` (backtest).
-    """
+# The strategy-facing ``DataHandlerProtocol`` is the same get_data(subscription,
+# ...) surface as the venue's ``DataSourceProtocol``. It is defined once in the
+# venue primitive (the engine already depends on venue, never the reverse); this
+# re-export keeps the core name for existing consumers with one definition.
 
-    def get_data(
-        self,
-        subscription: Subscription,
-        start,
-        end,
-        use_cache: bool = True,
-        adjustment: str | None = None,
-    ) -> pd.DataFrame:
-        """Fulfill a typed ``(instrument, datatype, cadence)`` subscription.
 
-        Ships the ``bars`` datatype: returns OHLCV bars for the subscription's
-        instrument over ``[start, end]`` at its cadence, with the canonical
-        ``BARS_COLUMNS`` shape on both the backtest and live roots. The
-        ``adjustment`` argument is the equity-bar adjustment space (``"all"`` /
-        ``"raw"``); handlers for instruments without adjustments accept and
-        ignore it. Unsupported datatypes raise.
-        """
-        ...
+# DataHandlerProtocol is imported above (alias of quant.venue.base.DataSourceProtocol)

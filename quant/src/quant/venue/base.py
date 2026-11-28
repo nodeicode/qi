@@ -31,12 +31,16 @@ FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15
 
 @runtime_checkable
 class DataSourceProtocol(Protocol):
-    """Market-data source the engine reads data through (Duck-typed).
+    """The single data seam both the venue's source and a strategy's handler share.
 
-    One canonical typed surface — :meth:`get_data(subscription, ...)` — so a
-    venue's data source and a strategy's data handler satisfy the same shape
-    (parity at the type level) and an extender implements a single method
-    rather than guessing between a typed and a ticker-based spelling.
+    Fulfills a typed ``(instrument, datatype, cadence)`` subscription over
+    ``[start, end]`` with the canonical ``BARS_COLUMNS`` bar shape on both the
+    backtest and live roots. ``adjustment`` selects the equity-bar space
+    (``"all"`` adjusted / ``"raw"``); handlers for instruments without
+    adjustments accept and ignore it; unsupported datatypes raise. extender
+    implements one method and there is no ticker-based spelling to guess
+    between. This is also re-exported by the engine as
+    :class:`quant.core.protocols.DataHandlerProtocol`.
     """
 
     def get_data(
