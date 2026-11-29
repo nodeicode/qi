@@ -448,17 +448,39 @@ class ArrowIpcCache:
                 # envelope: disjoint point fetches (e.g. narrow quote windows)
                 # stay idempotent even when the envelope between their rows is
                 # not itself covered, and a row-spanning gap never suppresses a
-                # rewrite it does not actually claim.
+                # rewrite it does not actually claim. With no ranges declared at
+                # all, nothing is claimed as covered, so the day is always
+                # (re)written rather than silently skipping new rows.
                 data_segments = self._covered_segments(conn, key_id, now_ns, ("data",))
-                data_covered = True
+                any_overlap = False
+                all_overlaps_covered = True
                 for range_start, range_end in ranges:
                     overlap_start = max(self._ns(range_start), day_min)
                     overlap_end = min(self._ns(range_end), day_max)
-                    if overlap_start <= overlap_end and self._coverage_gaps(
-                        data_segments, overlap_start, overlap_end
-                    ):
-                        data_covered = False
-                        break
+                    if overlap_start <= overlap_end:
+                        any_overlap = True
+                        if self._coverage_gaps(
+                            data_segments, overlap_start, overlap_end
+                        ):
+                            all_overlaps_covered = False
+                            break
+                data_covered = any_overlap and all_overlaps_covered
+                if previous is not None and previous_path is None:
+                    # The day's file was lost (deleted or validated away), so
+                    # this replacement contains only the incoming rows. Withdraw
+                    # the day's prior data coverage: those ranges must not stay
+                    # able to authorize skipping rows the replacement does not
+                    # contain. The fresh commit below re-records only what it
+                    # actually supplies.
+                    day_start_ns = self._ns(
+                        pd.Timestamp(datetime.fromisoformat(date_str), tz="UTC")
+                    )
+                    day_end_ns = day_start_ns + 86_400_000_000_000 - 1
+                    conn.execute(
+                        """DELETE FROM coverage_segments WHERE key_id=? AND outcome='data'
+                           AND start_ns <= ? AND end_ns >= ?""",
+                        (key_id, day_end_ns, day_start_ns),
+                    )
                 schema_matches = (
                     previous is not None
                     and previous["schema_fingerprint"] == incoming_fingerprint

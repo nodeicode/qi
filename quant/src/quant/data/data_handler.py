@@ -171,8 +171,12 @@ class AlpacaDataHandler:
             secret_key=os.getenv("ALPACA_API_SECRET", ""),
         )
 
-        # Initialize StockDataCache
-        self._cache = StockDataCache(cache_dir=cache_dir, verbose=True)
+        # Initialize StockDataCache; the provider is part of the cache identity
+        # so an Alpaca-populated cache can never satisfy a Databento request
+        # (and vice versa) from the shared machine-level root.
+        self._cache = StockDataCache(
+            cache_dir=cache_dir, provider=self.provider, verbose=True
+        )
 
         # Rate Limiting
         self.rate_limit_per_min = rate_limit_per_min

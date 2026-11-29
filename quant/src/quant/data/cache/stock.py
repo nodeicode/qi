@@ -25,16 +25,18 @@ class StockCacheStats(TypedDict):
 class StockDataCache:
     """Supported stock cache API; handlers keep this facade private."""
 
-    def __init__(self, cache_dir: str, verbose: bool = False) -> None:
+    def __init__(
+        self, cache_dir: str, provider: str = "alpaca", verbose: bool = False
+    ) -> None:
         del verbose
+        self._provider = provider
         self._engine = ArrowIpcCache(cache_dir)
 
-    @staticmethod
-    def _key(ticker: str, interval: str) -> CacheKey:
+    def _key(self, ticker: str, interval: str) -> CacheKey:
         adjustment = "raw" if interval.endswith("_raw") else "all"
         return CacheKey.build(
             "stock_bars",
-            "market",
+            self._provider,
             "stock",
             {"symbol": ticker.upper()},
             interval.removesuffix("_raw"),
@@ -67,7 +69,14 @@ class StockDataCache:
     def get(
         self, ticker: str, start: datetime, end: datetime, interval: str
     ) -> pd.DataFrame | None:
-        result = self._engine.read_range(self._key(ticker, interval), _BARS, start, end)
+        key = self._key(ticker, interval)
+        result = self._engine.read_range(key, _BARS, start, end)
+        if result is not None and not result.covered and result.table.num_rows == 0:
+            # The read raced a concurrent supersede (a consistent snapshot could
+            # not be opened), so it reports empty + not-covered and must not be
+            # served as cached data. Retry once: the writer's replacement is
+            # fully published by then, and a settled read returns immediately.
+            result = self._engine.read_range(key, _BARS, start, end)
         return table_to_frame(result.table) if result is not None else None
 
     def get_superset(

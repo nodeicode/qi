@@ -462,3 +462,71 @@ def test_reclaim_prunes_rows_with_missing_files(tmp_path) -> None:
     with cache._connect() as conn:
         row_count = conn.execute("SELECT COUNT(*) FROM data_files").fetchone()[0]
     assert row_count == 0
+
+
+def test_commit_with_empty_ranges_still_appends_rows(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    cache.commit_timeseries(
+        _key("E1"), spec, _table(), [(start, start + timedelta(minutes=2))]
+    )
+    # No declared covered ranges: nothing is claimed as covered, so the new row
+    # must be merged and stored, not silently skipped as "already there".
+    more = pa.table(
+        {
+            "timestamp": pd.to_datetime(["2025-01-02 15:00"], utc=True),
+            "close": [9.0],
+        }
+    )
+    cache.commit_timeseries(_key("E1"), spec, more, [])
+
+    res = cache.read_range(
+        _key("E1"),
+        spec,
+        datetime(2025, 1, 2, 14, 0, tzinfo=UTC),
+        datetime(2025, 1, 2, 16, 0, tzinfo=UTC),
+    )
+    assert res is not None and res.table.num_rows == 4
+
+
+def test_partial_rebuild_does_not_authorize_skip_of_lost_rows(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    day = datetime(2025, 1, 2, tzinfo=UTC)
+    t30 = day + timedelta(hours=14, minutes=30)
+    t32 = day + timedelta(hours=14, minutes=32)
+
+    def table_for(stamp, close):
+        return pa.table(
+            {"timestamp": pd.to_datetime([stamp], utc=True), "close": [close]}
+        )
+
+    # 1. commit window A
+    cache.commit_timeseries(_key("RB"), spec, table_for(t30, 1.0), [(t30, t30)])
+    # 2. lose the day partition file
+    for p in cache.data_dir.rglob("*.arrow"):
+        p.unlink()
+    # 3. commit disjoint window B, which rebuilds the day with only B's rows
+    cache.commit_timeseries(_key("RB"), spec, table_for(t32, 2.0), [(t32, t32)])
+    # 4. recommit A: A's data coverage was withdrawn on rebuild, so this must
+    #    rewrite and restore the row, not skip it as covered-but-absent
+    cache.commit_timeseries(_key("RB"), spec, table_for(t30, 1.0), [(t30, t30)])
+
+    res = cache.read_range(_key("RB"), spec, day, day + timedelta(hours=23))
+    assert res is not None
+    ts = res.table.to_pandas()["timestamp"]
+    assert sorted(ts.dt.strftime("%H:%M").tolist()) == ["14:30", "14:32"]
+
+
+def test_stock_cache_key_includes_provider(tmp_path) -> None:
+    from quant.data.cache.stock import StockDataCache
+
+    alpaca_cache = StockDataCache(str(tmp_path / "a"), provider="alpaca")
+    databento_cache = StockDataCache(str(tmp_path / "d"), provider="databento")
+
+    assert alpaca_cache._key("SPY", "1m") != databento_cache._key("SPY", "1m")
+    assert (
+        alpaca_cache._key("SPY", "1m").digest
+        != databento_cache._key("SPY", "1m").digest
+    )
