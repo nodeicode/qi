@@ -318,3 +318,75 @@ def test_mixed_codec_partitions_read_back_identically(tmp_path) -> None:
     assert ra is not None and rb is not None
     assert ra.table.to_pandas().equals(rb.table.to_pandas())
     assert cache.stats()["entries"] == 2
+
+
+def test_cleanup_temporary_files_is_age_aware(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    fresh = cache.root / "fresh.tmp"
+    stale = cache.root / "stale.tmp"
+    fresh.write_bytes(b"x")
+    stale.write_bytes(b"x")
+    old = time.time() - (2 * 3600)
+    os.utime(stale, (old, old))
+
+    cache.cleanup_temporary_files()
+
+    assert fresh.exists()  # recent in-flight tmp survives cleanup
+    assert not stale.exists()  # stale tmp is reclaimed
+
+
+def test_concurrent_readers_observe_only_committed_data(tmp_path) -> None:
+    import threading
+
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, tzinfo=UTC)
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def writer() -> None:
+        for i in range(40):
+            # Non-overlapping 2-second windows: each commit adds exactly 2 new
+            # rows and supersedes the prior day partition, so the day grows by
+            # 2 per commit and every publication unlinks an old generation.
+            t0 = start + timedelta(seconds=2 * i)
+            t1 = start + timedelta(seconds=2 * i + 1)
+            table = pa.table(
+                {
+                    "timestamp": pd.date_range(t0, periods=2, freq="s", tz="UTC"),
+                    "close": [float(i), float(i)],
+                }
+            )
+            cache.commit_timeseries(_key("C1"), spec, table, [(t0, t1)])
+        stop.set()
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                res = cache.read_range(
+                    _key("C1"), spec, start, start + timedelta(minutes=5)
+                )
+                # None (key not yet created) or an empty read (no file published
+                # yet) before the first commit lands are legitimately skipped.
+                if res is None or res.table.num_rows == 0:
+                    continue
+                rows = res.table.to_pandas()["timestamp"].tolist()
+                # Each commit appends exactly 2 rows at a fresh head, so any
+                # consistent snapshot is a strictly increasing, even-length
+                # prefix; a torn/partial publication would break that.
+                if rows != sorted(rows) or len(rows) % 2 != 0:
+                    errors.append(f"inconsistent read of {len(rows)} rows")
+            except Exception as exc:  # pragma: no cover - failure surface
+                errors.append(str(exc))
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    writer()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert errors == []
+    final = cache.read_range(_key("C1"), spec, start, start + timedelta(minutes=5))
+    assert final is not None and final.table.num_rows == 80
+    assert cache.stats()["entries"] == 1  # serialized: one active generation holds all

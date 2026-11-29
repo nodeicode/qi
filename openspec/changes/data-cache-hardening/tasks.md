@@ -87,7 +87,7 @@ docs; existing behavior stays byte-stable (golden/determinism tests in
 
 ## 4. Concurrency and publication
 
-- [ ] 4.1 Restructure `commit_timeseries` into prepare/publish: move the
+- [x] 4.1 Restructure `commit_timeseries` into prepare/publish: move the
       pandas normalize (and per-day frame preparation) outside
       `self._lock`, and re-check the coverage-skip decision inside the lock
       before writing; keep the merge + file write inside the lock for v1;
@@ -96,12 +96,12 @@ docs; existing behavior stays byte-stable (golden/determinism tests in
       `test_golden_regression.py`) and
       `test_later_generation_replaces_partition_and_deduplicates` still
       pass.
-- [ ] 4.2 Make `cleanup_temporary_files()` age-aware: only delete tmps
+- [x] 4.2 Make `cleanup_temporary_files()` age-aware: only delete tmps
       whose mtime is older than a stale threshold (default 1 hour), so an
       in-flight writer's fresh tmp is never removed; verify a test creates a
       fresh tmp and an old tmp, runs cleanup, and asserts only the old one
       is removed.
-- [ ] 4.3 Prove concurrent read/write safety: a test where one thread
+- [x] 4.3 Prove concurrent read/write safety: a test where one thread
       publishes new generations while several reader threads read ranges
       covering and straddling the writes; assert readers only ever receive
       committed rows (never partial data or tmp contents) and the catalog
