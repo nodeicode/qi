@@ -397,9 +397,9 @@ every worktree inherits them.
 
 ### Benchmark record
 
-Run via `uv run python scripts/cache_read_benchmark.py` (this machine,
-macOS arm64, pyarrow 21): 15 contract-like keys × 23,400-row (1s) partitions,
-3 warm-run rounds.
+Measured on this machine (macOS arm64, pyarrow 21) with a synthetic 1-second
+quote cache of 15 contract-like keys × 23,400-row (1s) partitions, 3 warm-run
+rounds (the ad-hoc measurement script used is not shipped).
 
 **Read profile (5.1).** 183 reads parsed 15 distinct partitions — ≈12 parses per
 partition in one warm run — to serve mostly 1-row at-or-before lookups:
