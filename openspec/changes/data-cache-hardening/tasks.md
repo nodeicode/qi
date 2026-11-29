@@ -109,20 +109,20 @@ docs; existing behavior stays byte-stable (golden/determinism tests in
 
 ## 5. Benchmark spike — read path decisions
 
-- [ ] 5.1 Add a read-profile benchmark (under `quant/tests/data/bench/` or
+- [x] 5.1 Add a read-profile benchmark (under `quant/tests/data/bench/` or
       `scripts/`): opens a populated 1-second-style cache, replays a warm
       run's read pattern (whole-day range reads, sparse 1-row lookups), and
       reports distinct partitions touched, parses per partition, total
       parse volume, and wall time; run it and record the numbers under
       the Benchmark record in `design.md` (Appendix, `openspec/changes/
       data-cache-hardening/design.md`).
-- [ ] 5.2 Add a sparse-lookup payload comparison: for a 23,400-row
+- [x] 5.2 Add a sparse-lookup payload comparison: for a 23,400-row
       partition, measure bytes read + wall time for (a) IPC-zstd whole-file
       parse and (b) Parquet-zstd with row-group + column pruning, one or a
       hundred lookups; record results; if Parquet cuts measured read time
       ≥10× on the 5.1 profile, note it as the candidate for a follow-up
       change — otherwise record IPC-zstd as sufficient.
-- [ ] 5.3 Update the design's Benchmark record with the benchmark outcome
+- [x] 5.3 Update the design's Benchmark record with the benchmark outcome
       (page-cache/Parquet accept/reject decision and the evidence) and
       verify it stays consistent with the migration plan.
 
