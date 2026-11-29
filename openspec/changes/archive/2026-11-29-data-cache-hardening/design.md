@@ -94,32 +94,43 @@ no heuristic — no sampling, no cadence inference, no gap guesswork.
 **The skip decision, exactly.** For each incoming commit:
 
 1. Normalize the table (sort, dedupe by `identity_columns`), group rows by
-   UTC calendar day (unchanged bucketing rule).
+   UTC calendar day (unchanged bucketing rule); hash each day's normalized
+   content (schema + column buffers).
 2. Per day, the day's *claimed interval* is the intersection of the
    caller's `covered_ranges` with that day, i.e. what this fetch claims to
    have materialized for the day. Rows are the evidence; ranges are the
-   covenant.
+   covenant. Coverage is recorded at commit and used by `missing_ranges` /
+   `is_covered` for refetch suppression and retry policy — it is a fetch
+   covenant, not a row-content guarantee.
 3. Skip the day iff **all** of:
-   - `missing_ranges(claimed_interval, outcomes=("data",)) == []` — the
-     claimed interval is a subset of previously recorded `data` segments
-     with non-expired freshness (`fresh_until IS NULL OR fresh_until >= now`,
-     the same rule `missing_ranges` already uses),
+   - the incoming day's content digest equals the active partition's
+     stored `content_digest` (written once at publish; a partition whose
+     catalog records no digest — legacy rows — never matches and always
+     rewrites until re-published),
    - the day's **active partition file exists** on disk, and
    - the active partition's catalog `schema_fingerprint` equals the
-     incoming schema's.
-   The second and third conditions are the guard that makes coverage
-   trustworthy: coverage alone says "this range was fetched"; a partition
-   that was later validated-away or deleted would otherwise leave the day
-   `covered=True` with zero rows — a silent-empty read hazard that exists in
-   the current code and that D2 must not perpetuate. All three checks are
-   catalog reads + `os.path.exists` (no partition bytes are read).
+     incoming schema's (the digest covers schema too; kept as a cheap gate).
+   Content equality is the gate because coverage records that a fetch range
+   was fetched successfully, not which rows it returned — a range marked
+   `data` may be sparse, so coverage alone could authorize skipping rows a
+   partition does not contain. The file-exists check additionally prevents
+   a covered-but-missing day from being skipped into a silent-empty read.
+   All checks are catalog reads + `os.path.exists` + an O(incoming) hash —
+   the active partition is never re-read or re-hashed at skip time.
 4. Otherwise the day is written (merge existing active partition rows +
    new rows, dedupe keep=last, one fresh generation, old one GC'd per D3),
    and the caller's `covered_ranges` are recorded as segments (`data` when
    rows were materialized, `empty` when not) in the same transaction.
 
 Only days that actually *grow* (rare — caches fill once) pay a one-day
-rewrite; warm re-runs pay nothing.
+rewrite; warm re-runs (identical content) pay nothing. Out-of-order
+re-commits of a subset window rewrite harmlessly (merge keeps all rows).
+
+When a day's partition file is lost and later rebuilt, only the lost day's
+portion of each overlapping coverage segment is withdrawn (preserving
+neighbor days covered by the same multi-day fetch segment, with their
+freshness); the rebuild's own ranges are re-recorded, so coverage never
+claims rows the replacement lacks.
 
 `is_covered` gains outcome awareness (`outcomes=("data", | "empty" | both)`)
 so callers choose their retry policy: skip data-covered windows but keep
@@ -150,9 +161,12 @@ file. Two regime notes:
   its chunk) stay rejected for boring-first: more files, more index rows,
   multi-file reads, for a case (growing an already-fetched day) that is
   rare in every current workload.
-- **Byte-equality hashing of merged vs active before skip** stays rejected:
-  hashing the merged history is the same full-partition cost the design is
-  removing; exact-fetch coverage is authoritative.
+- **Coverage-based skips (any variant: envelope, per-range, outcome-aware)**
+  were tried and rejected on evidence: coverage is a fetch covenant, not a
+  content guarantee, so it can authorize skipping rows a sparse or partial
+  partition lacks (found by adversarial review + a model-based property
+  test). The shipped skip tests *content equality* via a stored per-partition
+  digest — O(incoming) at skip time, never re-reading the active partition.
 
 ### D3 — GC: unlink on supersede, age-aware sweep as catch-all
 

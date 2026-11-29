@@ -80,6 +80,7 @@ class ArrowIpcCache:
                     bytes INTEGER NOT NULL,
                     checksum TEXT NOT NULL,
                     schema_fingerprint TEXT NOT NULL,
+                    content_digest TEXT,
                     active INTEGER NOT NULL DEFAULT 1,
                     committed_at TEXT NOT NULL
                 );
@@ -110,6 +111,16 @@ class ArrowIpcCache:
                 );
                 """
             )
+            # Migrate catalogs created before content_digest existed: legacy rows
+            # stay NULL and simply never match an incoming digest, so legacy
+            # partitions degrade to always-rewrite (correct, just not idempotent)
+            # until re-published.
+            columns = [
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(data_files)").fetchall()
+            ]
+            if "content_digest" not in columns:
+                conn.execute("ALTER TABLE data_files ADD COLUMN content_digest TEXT")
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (self._CATALOG_VERSION, datetime.now(UTC).isoformat()),
@@ -164,6 +175,23 @@ class ArrowIpcCache:
     @staticmethod
     def _schema_fingerprint(table: pa.Table) -> str:
         return hashlib.sha256(str(table.schema).encode()).hexdigest()
+
+    @staticmethod
+    def _content_digest(table: pa.Table) -> str:
+        """Deterministic hash of a normalized table's rows and schema.
+
+        Used as the idempotent-skip test: two writes with equal digests produce
+        byte-identical partitions, so a recommit of identical content is a
+        no-op. Chunk-agnostic (column buffers are recombined) so a merged
+        table hashes the same as the same rows built differently.
+        """
+        digest = hashlib.sha256()
+        digest.update(str(table.schema).encode())
+        for column in table.itercolumns():
+            for buffer in column.combine_chunks().buffers():
+                if buffer is not None:
+                    digest.update(buffer)
+        return digest.hexdigest()
 
     @staticmethod
     def _checksum(path: Path) -> str:
@@ -366,8 +394,8 @@ class ArrowIpcCache:
         )
         conn.execute(
             """INSERT INTO data_files(key_id, partition_date, generation, path, min_ts_ns, max_ts_ns,
-               rows, bytes, checksum, schema_fingerprint, active, committed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+               rows, bytes, checksum, schema_fingerprint, content_digest, active, committed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
             (
                 key_id,
                 date_str,
@@ -379,6 +407,7 @@ class ArrowIpcCache:
                 byte_count,
                 checksum,
                 fingerprint,
+                self._content_digest(merged),
                 datetime.now(UTC).isoformat(),
             ),
         )
@@ -408,7 +437,7 @@ class ArrowIpcCache:
         # day, and build each day's table. This pandas-heavy work is the
         # dominant per-partition cost, so it runs without holding the
         # single-writer lock to let concurrent writers overlap it.
-        day_groups: list[tuple[str, pa.Table, int, int]] = []
+        day_groups: list[tuple[str, pa.Table, str]] = []
         if normal is not None:
             frame = self._table_to_frame(normal)
             # The normalized column is already tz-aware; grouping by its UTC
@@ -417,76 +446,88 @@ class ArrowIpcCache:
                 frame[spec.timestamp_column].dt.strftime("%Y-%m-%d"), sort=False
             ):
                 new_table = pa.Table.from_pandas(group, preserve_index=False)
-                day_ts = pd.to_datetime(group[spec.timestamp_column], utc=True)
                 day_groups.append(
-                    (
-                        str(date),
-                        new_table,
-                        int(day_ts.min().value),
-                        int(day_ts.max().value),
-                    )
+                    (str(date), new_table, self._content_digest(new_table))
                 )
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             key_id = self._key_id(conn, key)
             orphaned: list[tuple[int, Path]] = []
-            now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
-            for date_str, new_table, day_min, day_max in day_groups:
+            for date_str, new_table, incoming_digest in day_groups:
                 previous = self._active_partition_row(conn, key_id, date_str)
                 if previous is not None and (self.root / previous["path"]).exists():
                     previous_path = self.root / previous["path"]
                 else:
                     previous_path = None
                 # Idempotent skip (re-checked under the lock): rewrite nothing
-                # when this day's window is already data-covered, the active
-                # partition file is present, and its schema fingerprint matches
-                # the incoming schema — all catalog reads + a file-exists test,
-                # no partition bytes parsed. A covered-but-missing partition is
-                # NOT skipped, so it is rewritten rather than reading empty.
-                #
-                # Coverage is judged per declared fetch range, not by the row
-                # envelope: disjoint point fetches (e.g. narrow quote windows)
-                # stay idempotent even when the envelope between their rows is
-                # not itself covered, and a row-spanning gap never suppresses a
-                # rewrite it does not actually claim. With no ranges declared at
-                # all, nothing is claimed as covered, so the day is always
-                # (re)written rather than silently skipping new rows.
-                data_segments = self._covered_segments(conn, key_id, now_ns, ("data",))
-                any_overlap = False
-                all_overlaps_covered = True
-                for range_start, range_end in ranges:
-                    overlap_start = max(self._ns(range_start), day_min)
-                    overlap_end = min(self._ns(range_end), day_max)
-                    if overlap_start <= overlap_end:
-                        any_overlap = True
-                        if self._coverage_gaps(
-                            data_segments, overlap_start, overlap_end
-                        ):
-                            all_overlaps_covered = False
-                            break
-                data_covered = any_overlap and all_overlaps_covered
+                # when the replacement would be byte-identical — the active
+                # partition file is present, its schema fingerprint matches the
+                # incoming schema, and its content digest equals the incoming
+                # table's. Content equality (not range coverage) is the gate:
+                # coverage records that a fetch range was sorted successfully,
+                # not which rows it returned, so it can never authorize
+                # skipping rows a partition does not contain. A covered-but-
+                # missing partition is NOT skipped, so it is rewritten rather
+                # than reading empty. Legacy rows with a NULL digest never
+                # match and always rewrite until re-published.
+                if (
+                    previous is not None
+                    and previous_path is not None
+                    and previous["schema_fingerprint"] == incoming_fingerprint
+                    and previous["content_digest"] == incoming_digest
+                ):
+                    continue
                 if previous is not None and previous_path is None:
                     # The day's file was lost (deleted or validated away), so
                     # this replacement contains only the incoming rows. Withdraw
-                    # the day's prior data coverage: those ranges must not stay
-                    # able to authorize skipping rows the replacement does not
-                    # contain. The fresh commit below re-records only what it
-                    # actually supplies.
+                    # only the lost day's portion of each overlapping data
+                    # segment: ranges that also cover healthy neighbor days
+                    # (a single fetch spans many days' partitions) must keep
+                    # their coverage for those days. Segments are re-inserted
+                    # without the lost-day intersection, preserving freshness;
+                    # the final coalesce re-merges any adjacency.
                     day_start_ns = self._ns(
                         pd.Timestamp(datetime.fromisoformat(date_str), tz="UTC")
                     )
                     day_end_ns = day_start_ns + 86_400_000_000_000 - 1
-                    conn.execute(
-                        """DELETE FROM coverage_segments WHERE key_id=? AND outcome='data'
+                    lost = conn.execute(
+                        """SELECT id, start_ns, end_ns, fresh_until_ns
+                           FROM coverage_segments WHERE key_id=? AND outcome='data'
                            AND start_ns <= ? AND end_ns >= ?""",
                         (key_id, day_end_ns, day_start_ns),
-                    )
-                schema_matches = (
-                    previous is not None
-                    and previous["schema_fingerprint"] == incoming_fingerprint
-                )
-                if data_covered and previous_path is not None and schema_matches:
-                    continue
+                    ).fetchall()
+                    for lost_row in lost:
+                        seg_start = int(lost_row["start_ns"])
+                        seg_end = int(lost_row["end_ns"])
+                        fresh = lost_row["fresh_until_ns"]
+                        conn.execute(
+                            "DELETE FROM coverage_segments WHERE id=?",
+                            (lost_row["id"],),
+                        )
+                        if seg_start < day_start_ns:
+                            conn.execute(
+                                """INSERT INTO coverage_segments(
+                                   key_id, start_ns, end_ns, fresh_until_ns, outcome)
+                                   VALUES (?, ?, ?, ?, 'data')""",
+                                (
+                                    key_id,
+                                    seg_start,
+                                    min(seg_end, day_start_ns - 1),
+                                    fresh,
+                                ),
+                            )
+                        if seg_end > day_end_ns:
+                            conn.execute(
+                                """INSERT INTO coverage_segments(
+                                   key_id, start_ns, end_ns, fresh_until_ns, outcome)
+                                   VALUES (?, ?, ?, ?, 'data')""",
+                                (
+                                    key_id,
+                                    max(seg_start, day_end_ns + 1),
+                                    seg_end,
+                                    fresh,
+                                ),
+                            )
                 if previous_path is not None:
                     merged = self._normalise_table(
                         pa.concat_tables(

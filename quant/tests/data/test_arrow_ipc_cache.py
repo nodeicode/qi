@@ -530,3 +530,119 @@ def test_stock_cache_key_includes_provider(tmp_path) -> None:
         alpaca_cache._key("SPY", "1m").digest
         != databento_cache._key("SPY", "1m").digest
     )
+
+
+def test_rebuild_keeps_neighbor_day_coverage(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    key = _key("MD")
+    ts = pd.to_datetime(
+        ["2025-01-01 14:30", "2025-01-02 14:30", "2025-01-03 14:30"], utc=True
+    )
+    table = pa.table({"timestamp": ts, "close": [1.0, 2.0, 3.0]})
+    start = datetime(2025, 1, 1, 14, 30, tzinfo=UTC)
+    end = datetime(2025, 1, 3, 14, 30, tzinfo=UTC)
+    # One multi-day fetch records a single coverage segment spanning 3 days.
+    cache.commit_timeseries(key, spec, table, [(start, end)])
+
+    # Lose day-2's partition file.
+    day2 = cache.data_dir / key.digest / "date=2025-01-02"
+    for p in day2.glob("*.arrow"):
+        p.unlink()
+    # Rebuild day-2 from a narrower window: only the lost day's portion of the
+    # segment may be withdrawn — day-1 and day-3 keep their coverage.
+    t2 = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    table2 = pa.table(
+        {"timestamp": pd.to_datetime(["2025-01-02 14:30"], utc=True), "close": [2.0]}
+    )
+    cache.commit_timeseries(key, spec, table2, [(t2, t2)])
+
+    assert (
+        cache.is_covered(
+            key, start, datetime(2025, 1, 1, 14, 30, tzinfo=UTC), outcomes=("data",)
+        )
+        is True
+    )
+    assert (
+        cache.is_covered(
+            key, end, datetime(2025, 1, 3, 14, 30, tzinfo=UTC), outcomes=("data",)
+        )
+        is True
+    )
+    res = cache.read_range(key, spec, datetime(2025, 1, 1, 0, 0, tzinfo=UTC), end)
+    assert res is not None and res.table.num_rows == 3
+
+
+def test_property_committed_rows_never_silently_dropped(tmp_path) -> None:
+    """Model-based property: across random commit/lose/rebuild sequences, any
+    day that still has a partition serves every row committed for it since the
+    day's last loss. Guards the skip logic against authorizing rows the
+    partition no longer contains (empty ranges, disjoint ranges, stale
+    coverage after a rebuild)."""
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    key = _key("PR")
+    days = [datetime(2025, 1, 5, tzinfo=UTC) + timedelta(days=1) * i for i in range(3)]
+    stamps = sorted(
+        day + timedelta(hours=9, minutes=m) for day in days for m in (0, 30)
+    )
+    expected: dict[str, set[pd.Timestamp]] = {}
+
+    def stamps_for(date_str: str) -> set[pd.Timestamp]:
+        return expected.setdefault(date_str, set())
+
+    for step in range(80):
+        # 1. Randomly lose a day's partition file (deletion / validation loss).
+        if rng.random() < 0.2:
+            present_days = {
+                p.parent.name
+                for p in cache.data_dir.rglob("*.arrow")
+                if p.parent.name.startswith("date=")
+            }
+            if present_days:
+                victim = present_days.pop()
+                for p in (cache.data_dir / key.digest / victim).glob("*.arrow"):
+                    p.unlink()
+                expected[victim[5:]] = set()  # rows gone until recommitted
+
+        # 2. Commit a small random window: point ranges, one span, or none.
+        picks = sorted(rng.choice(stamps, size=int(rng.integers(1, 4)), replace=False))
+        table = pa.table(
+            {
+                "timestamp": pd.to_datetime(picks, utc=True),
+                "close": [float(i) for i in range(len(picks))],
+            }
+        )
+        roll = rng.random()
+        if roll < 0.2:
+            ranges = []
+        elif roll < 0.6:
+            ranges = [(t, t) for t in picks]
+        else:
+            ranges = [(min(picks), max(picks))]
+        cache.commit_timeseries(key, spec, table, ranges)
+        for t in picks:
+            stamps_for(t.strftime("%Y-%m-%d")).add(t)
+
+        # 3. Any day with a partition must serve all its expected rows.
+        for date_str, marked in expected.items():
+            day_dir = cache.data_dir / key.digest / f"date={date_str}"
+            if not any(day_dir.glob("*.arrow")):
+                continue
+            day_start = pd.Timestamp(date_str, tz="UTC")
+            res = cache.read_range(
+                key,
+                spec,
+                day_start,
+                day_start + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1),
+            )
+            assert res is not None
+            got = set(res.table.to_pandas()["timestamp"])
+            missing = marked - got
+            assert not missing, (
+                f"step {step}: rows {sorted(t.isoformat() for t in missing)} "
+                f"missing from covered read"
+            )
