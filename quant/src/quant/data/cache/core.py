@@ -263,8 +263,11 @@ class ArrowIpcCache:
         outcomes: Iterable[str],
     ) -> list[sqlite3.Row]:
         """Coverage segments of the given outcomes with non-expired freshness."""
-        # Canonicalize: known outcomes only, deduplicated, both when empty.
-        selected = tuple(o for o in _OUTCOMES if o in outcomes) or _OUTCOMES
+        # Canonicalize: known outcomes only, deduplicated, both when empty. The
+        # source iterable may be one-shot, so it is materialized once before the
+        # membership probes below.
+        candidates = tuple(outcomes)
+        selected = tuple(o for o in _OUTCOMES if o in candidates) or _OUTCOMES
         placeholders = ",".join("?" * len(selected))
         # The SQL varies only in the count of parametrized placeholders; every
         # value is passed as a bound parameter, so there is no injection surface.
@@ -426,7 +429,7 @@ class ArrowIpcCache:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             key_id = self._key_id(conn, key)
-            orphaned: list[Path] = []
+            orphaned: list[tuple[int, Path]] = []
             now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
             for date_str, new_table, day_min, day_max in day_groups:
                 previous = self._active_partition_row(conn, key_id, date_str)
@@ -440,11 +443,22 @@ class ArrowIpcCache:
                 # the incoming schema — all catalog reads + a file-exists test,
                 # no partition bytes parsed. A covered-but-missing partition is
                 # NOT skipped, so it is rewritten rather than reading empty.
-                data_covered = not self._coverage_gaps(
-                    self._covered_segments(conn, key_id, now_ns, ("data",)),
-                    day_min,
-                    day_max,
-                )
+                #
+                # Coverage is judged per declared fetch range, not by the row
+                # envelope: disjoint point fetches (e.g. narrow quote windows)
+                # stay idempotent even when the envelope between their rows is
+                # not itself covered, and a row-spanning gap never suppresses a
+                # rewrite it does not actually claim.
+                data_segments = self._covered_segments(conn, key_id, now_ns, ("data",))
+                data_covered = True
+                for range_start, range_end in ranges:
+                    overlap_start = max(self._ns(range_start), day_min)
+                    overlap_end = min(self._ns(range_end), day_max)
+                    if overlap_start <= overlap_end and self._coverage_gaps(
+                        data_segments, overlap_start, overlap_end
+                    ):
+                        data_covered = False
+                        break
                 schema_matches = (
                     previous is not None
                     and previous["schema_fingerprint"] == incoming_fingerprint
@@ -462,8 +476,8 @@ class ArrowIpcCache:
                 else:
                     merged = new_table
                 self._publish_partition(conn, key, spec, key_id, date_str, merged)
-                if previous_path is not None:
-                    orphaned.append(previous_path)
+                if previous is not None and previous_path is not None:
+                    orphaned.append((int(previous["id"]), previous_path))
             expiry = self._ns(fresh_until) if fresh_until is not None else None
             outcome = "data" if normal is not None else "empty"
             conn.executemany(
@@ -475,13 +489,21 @@ class ArrowIpcCache:
             )
             self._coalesce_coverage(conn, key_id)
             conn.commit()
-            for path in orphaned:
-                with contextlib.suppress(OSError):
+            for file_id, path in orphaned:
+                try:
                     path.unlink()
+                    # The old file is confirmed gone: its inactive catalog row is
+                    # dead history and is dropped with it, so supersede does not
+                    # accumulate dead records. On unlink failure the row stays,
+                    # so the maintenance sweep can retry the remove later.
+                    conn.execute("DELETE FROM data_files WHERE id=?", (file_id,))
+                except OSError:
+                    continue
+            conn.commit()
 
     def _collect_active_span(
         self, key_id: int, start_ns: int, end_ns: int
-    ) -> list[pa.Table]:
+    ) -> list[pa.Table] | None:
         """Read active partition files overlapping a key/range, resyncing on race.
 
         A concurrent supersede can unlink the file a catalog snapshot points at
@@ -495,23 +517,28 @@ class ArrowIpcCache:
             "SELECT path FROM data_files WHERE key_id=? AND active=1 "
             "AND max_ts_ns >= ? AND min_ts_ns <= ? ORDER BY partition_date"
         )
-        tables: list[pa.Table] = []
         for _attempt in range(3):
             with self._connect() as conn:
                 rows = conn.execute(query, (key_id, start_ns, end_ns)).fetchall()
-            tables = []
+            tables: list[pa.Table] = []
             ok = True
             for row in rows:
                 path = self.root / row["path"]
                 try:
-                    if path.exists():
-                        tables.append(self._read_file(path))
+                    # Open directly: a file that vanished since the catalog query
+                    # raises here, exactly like one vanishing mid-open, and the
+                    # attempt is discarded for the next (newer) catalog snapshot,
+                    # which points at the fully-published replacement generation.
+                    tables.append(self._read_file(path))
                 except OSError:
                     ok = False
                     break
             if ok:
                 return tables
-        return tables  # last attempt is best-effort
+        # Every attempt raced a concurrent supersede: signal the miss instead of
+        # returning the partial tables opened before the failure, so callers can
+        # never treat a raced read as a covered cache hit.
+        return None
 
     def read_range(
         self,
@@ -527,6 +554,12 @@ class ArrowIpcCache:
             if key_id is None:
                 return None
         tables = self._collect_active_span(key_id, start_ns, end_ns)
+        if tables is None:
+            # Every read attempt raced a concurrent supersede: this is an
+            # explicit miss that must not be treated as covered, so callers
+            # fetch or retry instead of trusting partial data. The next read
+            # observes the settled, fully-published state.
+            return CacheRead(self._empty_like(), False)
         if not tables:
             return CacheRead(self._empty_like(), self.is_covered(key, start, end))
         table = pa.concat_tables(tables, promote_options="default")
@@ -605,35 +638,43 @@ class ArrowIpcCache:
                 path.unlink()
 
     def reclaim_inactive_files(self, older_than: float = 24 * 3600) -> int:
-        """Unlink inactive partition files older than *older_than* seconds and
-        drop their inactive catalog rows, so disk converges to the active set.
+        """Reclaim inactive generations whose files are gone or stale and drop
+        their catalog rows, so disk and catalog converge to the active set.
 
         The primary reclaim path is the on-supersede unlink in
         ``commit_timeseries``; this sweep is the catch-all for files that could
         not be unlinked there (e.g. an open file on platforms that refuse
-        unlink). Only ``active=0`` files older than the threshold are touched,
-        so a concurrent commit's brand-new inactive supersession is never
-        snatched from under an active writer.
+        unlink). A catalog row is deleted only when its file is confirmed
+        absent (already missing or successfully unlinked); on any other
+        unlink failure the row is retained so a later sweep can retry. Only
+        ``active=0`` files older than the threshold are touched, so a
+        concurrent commit's brand-new inactive supersession is never snatched
+        from under an active writer.
         """
         removed = 0
         cutoff = time.time() - older_than
+        pruned: list[int] = []
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, path FROM data_files WHERE active=0"
             ).fetchall()
-            stale: list[tuple[int, Path]] = []
             for row in rows:
                 path = self.root / row["path"]
-                if path.exists() and path.stat().st_mtime < cutoff:
-                    stale.append((int(row["id"]), path))
-            for _, path in stale:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-                    removed += 1
-            if stale:
+                file_id = int(row["id"])
+                if not path.exists():
+                    # The file is confirmed gone: the row is dead history.
+                    pruned.append(file_id)
+                elif path.stat().st_mtime < cutoff:
+                    try:
+                        path.unlink()
+                        removed += 1
+                        pruned.append(file_id)
+                    except OSError:
+                        continue  # keep the row so a later sweep can retry
+            if pruned:
                 conn.executemany(
                     "DELETE FROM data_files WHERE id=?",
-                    [(file_id,) for file_id, _ in stale],
+                    [(file_id,) for file_id in pruned],
                 )
                 conn.commit()
         return removed
