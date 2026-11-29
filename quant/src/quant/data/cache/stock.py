@@ -46,7 +46,7 @@ class StockDataCache:
     ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
         key = self._key(ticker, interval)
         with self._engine._connect() as conn:
-            key_id = self._engine._existing_key_id(conn, key)
+            key_id = self._engine._key_id(conn, key, create=False)
             if key_id is None:
                 return None, None
             row = conn.execute(

@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, overload
 
 import pandas as pd
 import pyarrow as pa
@@ -23,6 +24,9 @@ import pyarrow.ipc as ipc
 
 from .._times import from_ns
 from .models import CacheKey, CacheRead, DatasetSpec
+
+# The two coverage outcomes recorded per fetched range (see coverage_segments).
+_OUTCOMES: tuple[str, ...] = ("data", "empty")
 
 
 class ArrowIpcCache:
@@ -112,20 +116,38 @@ class ArrowIpcCache:
             )
 
     @staticmethod
-    @staticmethod
     def _ns(value) -> int:
-        """Canonical int64 ns from any accepted bound — never exposes aware."""
+        """Canonical int64 ns from a naive or UTC-aware timestamp bound."""
         ts = pd.Timestamp(value)
         if ts.tzinfo is None:
             return int(ts.as_unit("ns").value)
         return int(ts.tz_convert("UTC").tz_localize(None).as_unit("ns").value)
 
-    def _key_id(self, conn: sqlite3.Connection, key: CacheKey) -> int:
+    @overload
+    def _key_id(
+        self, conn: sqlite3.Connection, key: CacheKey, *, create: Literal[True] = True
+    ) -> int: ...
+
+    @overload
+    def _key_id(
+        self,
+        conn: sqlite3.Connection,
+        key: CacheKey,
+        *,
+        create: Literal[False],
+    ) -> int | None: ...
+
+    def _key_id(
+        self, conn: sqlite3.Connection, key: CacheKey, *, create: bool = True
+    ) -> int | None:
+        """Catalog row id for *key*; created on first write when ``create``."""
         row = conn.execute(
             "SELECT id FROM cache_keys WHERE key_hash=?", (key.digest,)
         ).fetchone()
         if row:
             return int(row["id"])
+        if not create:
+            return None
         conn.execute(
             """INSERT INTO cache_keys(key_hash, canonical_key, dataset, schema_version, created_at)
                VALUES (?, ?, ?, ?, ?)""",
@@ -138,12 +160,6 @@ class ArrowIpcCache:
             ),
         )
         return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-
-    def _existing_key_id(self, conn: sqlite3.Connection, key: CacheKey) -> int | None:
-        row = conn.execute(
-            "SELECT id FROM cache_keys WHERE key_hash=?", (key.digest,)
-        ).fetchone()
-        return int(row["id"]) if row else None
 
     @staticmethod
     def _schema_fingerprint(table: pa.Table) -> str:
@@ -207,26 +223,14 @@ class ArrowIpcCache:
         frame = frame.drop_duplicates(list(spec.identity_columns), keep="last")
         return pa.Table.from_pandas(frame, preserve_index=False)
 
-    def _read_active_partition(
-        self, conn: sqlite3.Connection, key_id: int, date: str
-    ) -> tuple[sqlite3.Row, pa.Table] | None:
-        row = conn.execute(
-            "SELECT * FROM data_files WHERE key_id=? AND partition_date=? AND active=1",
-            (key_id, date),
-        ).fetchone()
-        if not row:
-            return None
-        path = self.root / row["path"]
-        if not path.exists():
-            return None
-        return row, self._read_file(path)
-
     def _coalesce_coverage(self, conn: sqlite3.Connection, key_id: int) -> None:
         rows = conn.execute(
             """SELECT start_ns, end_ns, fresh_until_ns, outcome FROM coverage_segments
                WHERE key_id=? ORDER BY outcome, fresh_until_ns, start_ns""",
             (key_id,),
         ).fetchall()
+        # Merge adjacent segments that share outcome and freshness; the +1 ns
+        # adjacency keeps inclusive ranges contiguous at nanosecond precision.
         merged: list[tuple[int, int, int | None, str]] = []
         for row in rows:
             current = (
@@ -259,7 +263,8 @@ class ArrowIpcCache:
         outcomes: Iterable[str],
     ) -> list[sqlite3.Row]:
         """Coverage segments of the given outcomes with non-expired freshness."""
-        selected = tuple(outcomes)
+        # Canonicalize: known outcomes only, deduplicated, both when empty.
+        selected = tuple(o for o in _OUTCOMES if o in outcomes) or _OUTCOMES
         placeholders = ",".join("?" * len(selected))
         # The SQL varies only in the count of parametrized placeholders; every
         # value is passed as a bound parameter, so there is no injection surface.
@@ -272,25 +277,29 @@ class ArrowIpcCache:
         ).fetchall()
 
     @staticmethod
-    def _range_fully_covered(
+    def _coverage_gaps(
         rows: list[sqlite3.Row], start_ns: int, end_ns: int
-    ) -> bool:
-        """True when segments in *rows* (sorted ascending, inclusive) span the range."""
+    ) -> list[tuple[int, int]]:
+        """Uncovered subranges of [start_ns, end_ns] after subtracting ascending
+        inclusive *rows*; an empty list means the range is fully covered."""
         if end_ns < start_ns:
-            return True
+            return []
+        gaps: list[tuple[int, int]] = []
         cursor = start_ns
         for row in rows:
             seg_start, seg_end = int(row["start_ns"]), int(row["end_ns"])
             if seg_end < cursor:
                 continue
             if seg_start > cursor:
-                if seg_start <= end_ns:
-                    return False
-                break
-            cursor = seg_end + 1
+                if seg_start > end_ns:
+                    break
+                gaps.append((cursor, min(end_ns, seg_start - 1)))
+            cursor = max(cursor, seg_end + 1)
             if cursor > end_ns:
-                return True
-        return cursor > end_ns
+                break
+        if cursor <= end_ns:
+            gaps.append((cursor, end_ns))
+        return gaps
 
     def _active_partition_row(
         self, conn: sqlite3.Connection, key_id: int, date: str
@@ -309,29 +318,16 @@ class ArrowIpcCache:
         outcomes: Iterable[str] = ("data", "empty"),
     ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
         start_ns, end_ns = self._ns(start), self._ns(end)
-        selected = tuple(outcomes) or ("data", "empty")
         with self._connect() as conn:
-            key_id = self._existing_key_id(conn, key)
+            key_id = self._key_id(conn, key, create=False)
             if key_id is None:
                 return [(from_ns(start_ns), from_ns(end_ns))]
             now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
-            rows = self._covered_segments(conn, key_id, now_ns, selected)
-        cursor = start_ns
-        missing: list[tuple[pd.Timestamp, pd.Timestamp]] = []
-        for row in rows:
-            seg_start, seg_end = int(row["start_ns"]), int(row["end_ns"])
-            if seg_end < cursor:
-                continue
-            if seg_start > end_ns:
-                break
-            if seg_start > cursor:
-                missing.append((from_ns(cursor), from_ns(min(end_ns, seg_start - 1))))
-            cursor = max(cursor, seg_end + 1)
-            if cursor > end_ns:
-                break
-        if cursor <= end_ns:
-            missing.append((from_ns(cursor), from_ns(end_ns)))
-        return missing
+            rows = self._covered_segments(conn, key_id, now_ns, outcomes)
+        return [
+            (from_ns(gap_start), from_ns(gap_end))
+            for gap_start, gap_end in self._coverage_gaps(rows, start_ns, end_ns)
+        ]
 
     def is_covered(
         self,
@@ -341,6 +337,48 @@ class ArrowIpcCache:
         outcomes: Iterable[str] = ("data", "empty"),
     ) -> bool:
         return not self.missing_ranges(key, start, end, outcomes=outcomes)
+
+    def _publish_partition(
+        self,
+        conn: sqlite3.Connection,
+        key: CacheKey,
+        spec: DatasetSpec,
+        key_id: int,
+        date_str: str,
+        merged: pa.Table,
+    ) -> None:
+        """Write one day's partition as a fresh generation and switch the catalog
+        to it atomically: the new file is written, the previous active row is
+        deactivated, and the new row is inserted, all inside the caller's open
+        transaction, so readers never observe a partial switch."""
+        generation = uuid.uuid4().hex
+        path = self._partition_path(key, date_str, generation)
+        byte_count, checksum, fingerprint = self._write_table(path, merged)
+        ts = pd.to_datetime(
+            self._table_to_frame(merged)[spec.timestamp_column], utc=True
+        )
+        conn.execute(
+            "UPDATE data_files SET active=0 WHERE key_id=? AND partition_date=? AND active=1",
+            (key_id, date_str),
+        )
+        conn.execute(
+            """INSERT INTO data_files(key_id, partition_date, generation, path, min_ts_ns, max_ts_ns,
+               rows, bytes, checksum, schema_fingerprint, active, committed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+            (
+                key_id,
+                date_str,
+                generation,
+                str(path.relative_to(self.root)),
+                int(ts.min().value),
+                int(ts.max().value),
+                merged.num_rows,
+                byte_count,
+                checksum,
+                fingerprint,
+                datetime.now(UTC).isoformat(),
+            ),
+        )
 
     def commit_timeseries(
         self,
@@ -364,15 +402,14 @@ class ArrowIpcCache:
             self._schema_fingerprint(normal) if normal is not None else None
         )
         # Prepare phase (outside the write lock): normalize, group rows by UTC
-        # day, and build each day's table. This is the expensive pandas work
-        # (measured ~3.6 ms of ~5.3 ms per partition) and runs without holding
-        # the single-writer lock so concurrent writers overlap it.
+        # day, and build each day's table. This pandas-heavy work is the
+        # dominant per-partition cost, so it runs without holding the
+        # single-writer lock to let concurrent writers overlap it.
         day_groups: list[tuple[str, pa.Table, int, int]] = []
         if normal is not None:
             frame = self._table_to_frame(normal)
-            frame[spec.timestamp_column] = pd.to_datetime(
-                frame[spec.timestamp_column], utc=True
-            )
+            # The normalized column is already tz-aware; grouping by its UTC
+            # calendar day gives the immutable per-day partition bucketing.
             for date, group in frame.groupby(
                 frame[spec.timestamp_column].dt.strftime("%Y-%m-%d"), sort=False
             ):
@@ -399,12 +436,11 @@ class ArrowIpcCache:
                     previous_path = None
                 # Idempotent skip (re-checked under the lock): rewrite nothing
                 # when this day's window is already data-covered, the active
-                # partition file is present, and its schema fingerprint
-                # matches the incoming schema. These are all catalog reads +
-                # a file-exists test — no partition bytes are parsed. A
-                # covered-but-missing partition is NOT skipped, so it is
-                # rewritten rather than reading empty.
-                data_covered = self._range_fully_covered(
+                # partition file is present, and its schema fingerprint matches
+                # the incoming schema — all catalog reads + a file-exists test,
+                # no partition bytes parsed. A covered-but-missing partition is
+                # NOT skipped, so it is rewritten rather than reading empty.
+                data_covered = not self._coverage_gaps(
                     self._covered_segments(conn, key_id, now_ns, ("data",)),
                     day_min,
                     day_max,
@@ -416,49 +452,16 @@ class ArrowIpcCache:
                 if data_covered and previous_path is not None and schema_matches:
                     continue
                 if previous_path is not None:
-                    existing_for_merge = self._read_active_partition(
-                        conn, key_id, date_str
-                    )
-                    # Previous_path being non-None already proves the active
-                    # row and its file are present, so this cannot be None.
-                    assert existing_for_merge is not None
-                    _, existing_table = existing_for_merge
                     merged = self._normalise_table(
                         pa.concat_tables(
-                            [existing_table, new_table], promote_options="default"
+                            [self._read_file(previous_path), new_table],
+                            promote_options="default",
                         ),
                         spec,
                     )
                 else:
                     merged = new_table
-                generation = uuid.uuid4().hex
-                path = self._partition_path(key, date_str, generation)
-                byte_count, checksum, fingerprint = self._write_table(path, merged)
-                ts = pd.to_datetime(
-                    self._table_to_frame(merged)[spec.timestamp_column], utc=True
-                )
-                conn.execute(
-                    "UPDATE data_files SET active=0 WHERE key_id=? AND partition_date=? AND active=1",
-                    (key_id, date_str),
-                )
-                conn.execute(
-                    """INSERT INTO data_files(key_id, partition_date, generation, path, min_ts_ns, max_ts_ns,
-                       rows, bytes, checksum, schema_fingerprint, active, committed_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
-                    (
-                        key_id,
-                        date_str,
-                        generation,
-                        str(path.relative_to(self.root)),
-                        int(ts.min().value),
-                        int(ts.max().value),
-                        merged.num_rows,
-                        byte_count,
-                        checksum,
-                        fingerprint,
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
+                self._publish_partition(conn, key, spec, key_id, date_str, merged)
                 if previous_path is not None:
                     orphaned.append(previous_path)
             expiry = self._ns(fresh_until) if fresh_until is not None else None
@@ -520,7 +523,7 @@ class ArrowIpcCache:
     ) -> CacheRead | None:
         start_ns, end_ns = self._ns(start), self._ns(end)
         with self._connect() as conn:
-            key_id = self._existing_key_id(conn, key)
+            key_id = self._key_id(conn, key, create=False)
             if key_id is None:
                 return None
         tables = self._collect_active_span(key_id, start_ns, end_ns)
@@ -580,7 +583,7 @@ class ArrowIpcCache:
 
     def get_reference(self, key: CacheKey) -> pa.Table | None:
         with self._connect() as conn:
-            key_id = self._existing_key_id(conn, key)
+            key_id = self._key_id(conn, key, create=False)
             if key_id is None:
                 return None
             row = conn.execute(
@@ -674,16 +677,21 @@ class ArrowIpcCache:
             conn.commit()
         return bad
 
-    def stats(self) -> dict[str, int | float]:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) entries, COALESCE(SUM(rows), 0) rows, COALESCE(SUM(bytes), 0) bytes FROM data_files WHERE active=1"
-            ).fetchone()
+    @staticmethod
+    def _summarize(row: sqlite3.Row) -> dict[str, int | float]:
+        """Public stats shape for one aggregate catalog row."""
         return {
             "entries": int(row["entries"]),
             "rows": int(row["rows"]),
             "size_mb": int(row["bytes"]) / (1024 * 1024),
         }
+
+    def stats(self) -> dict[str, int | float]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) entries, COALESCE(SUM(rows), 0) rows, COALESCE(SUM(bytes), 0) bytes FROM data_files WHERE active=1"
+            ).fetchone()
+        return self._summarize(row)
 
     def dataset_stats(self, dataset: str) -> dict[str, int | float]:
         """Return active-file statistics scoped to one dataset specification."""
@@ -695,11 +703,7 @@ class ArrowIpcCache:
                    WHERE f.active=1 AND k.dataset=?""",
                 (dataset,),
             ).fetchone()
-        return {
-            "entries": int(row["entries"]),
-            "rows": int(row["rows"]),
-            "size_mb": int(row["bytes"]) / (1024 * 1024),
-        }
+        return self._summarize(row)
 
     def purge_before(self, cutoff: datetime | pd.Timestamp | str) -> int:
         """Drop keys whose latest active time-series file predates *cutoff*."""
