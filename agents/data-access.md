@@ -28,6 +28,11 @@ implements it drops into a venue and an engine unchanged.
 5. **Persistent cache is byte-stable.** Fetched history is cached to disk per
    (ticker/interval/adjustment); `use_cache=True` serves cached windows without
    re-fetching and the cached frame equals the one a fetch would return.
+6. **Cache root is machine-level, never repo-local.** The cache lives at one
+   user-writable root shared by all checkouts: `QI_CACHE_DIR` if set, else
+   `~/.qi/cache` (POSIX) or `%LOCALAPPDATA%/qi/cache` (Windows). The default is
+   never inside the repository, so worktrees and clones share one populated
+   cache; an explicit `cache_dir` overrides resolution per handler.
 
 ## Where it lives
 
@@ -35,7 +40,7 @@ implements it drops into a venue and an engine unchanged.
 |---|---|
 | `quant/src/quant/venue/base.py` | `DataSourceProtocol` (the data primitive's contract) |
 | `quant/src/quant/data/data_handler.py` | `AlpacaDataHandler` — live handler: REST + persistent cache + MemBars fast path |
-| `quant/src/quant/data/cache/` | `cache/core.py` — arrow/frame codec + on-disk cache |
+| `quant/src/quant/data/cache/` | `cache/core.py` — arrow/frame codec + on-disk cache; `cache/paths.py` — machine-level cache-root resolution |
 | `quant/src/quant/data/_times.py` | canonical tz-naive UTC timestamp normalization |
 | `quant/src/quant/data/ws/` | live stream admission into the fast-path buckets |
 

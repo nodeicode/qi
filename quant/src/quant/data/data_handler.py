@@ -33,6 +33,7 @@ from quant.utils.time import (
 )
 
 from ._times import assert_canonical_index, parse_naive_utc
+from .cache.paths import resolve_cache_root
 from .cache.stock import StockDataCache
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
@@ -89,8 +90,10 @@ class AlpacaDataHandler:
     ):
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
         if cache_dir is None:
-            # Default to quant/data/data_cache
-            cache_dir = str(Path(__file__).resolve().parent / "data_cache")
+            # Default to the machine-level cache root shared by all checkouts:
+            # QI_CACHE_DIR env override, else ~/.qi/cache — never inside the
+            # repository checkout, so worktrees/clones share one populated cache.
+            cache_dir = str(resolve_cache_root())
 
         self.provider = provider
 

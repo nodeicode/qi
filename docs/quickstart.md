@@ -123,3 +123,11 @@ environment. Expect ~830 tests, all green.
   fully keyless via synthetic bars.
 - **Deterministic:** synthetic bars mean the same invocation yields the same
   result on any machine.
+
+## Cache location
+
+Fetched market data is cached to one machine-level, user-writable root shared
+by every worktree and clone: `QI_CACHE_DIR` if set, else `~/.qi/cache`
+(POSIX) or `%LOCALAPPDATA%/qi/cache` (Windows). A fresh root self-heals — a
+cache miss fetches from the provider and stores the result, so no setup is
+needed before your first run.
