@@ -409,8 +409,8 @@ partition in one warm run — to serve mostly 1-row at-or-before lookups:
 | distinct partitions touched | 15 |
 | reads / partition parses | 183 |
 | parse volume | 501 MB (for ~183 mostly-1-row reads) |
-| wall time (183 reads) | 0.82 s |
-| per-read throughput | ~222 reads/s |
+| wall time (183 reads) | 1.48 s |
+| per-read throughput | ~123 reads/s |
 | avg partition (zstd-3) | 187 KB |
 
 **Sparse-lookup payload comparison (5.2).** One 1-row as-of in a 23,400-row
@@ -418,13 +418,13 @@ partition, per-lookup wall time:
 
 | codec/format | per-lookup |
 |---|---|
-| IPC-zstd (whole-file parse) | 0.32 ms |
-| Parquet-zstd (row-group + column pruning) | 19.8 ms |
+| IPC-zstd (whole-file parse) | 1.12 ms |
+| Parquet-zstd (row-group + column pruning) | 26.8 ms |
 
-**Decision (5.3).** Parquet is ~60× *slower* here, not faster — the row-group
-+ footer metadata cost dominates at the read-granularity this workload uses.
-The ≥10× acceptance rule is not met, so **IPC-zstd is adopted; no Parquet
-migration**. The profile instead shows the real read-path lever is the
+**Decision (5.3).** Parquet is ~24× *slower* here, not faster (and was ~60× on
+an earlier run) — the row-group + footer metadata cost dominates at the
+read-granularity this workload uses. The ≥10× acceptance rule is not met, so
+**IPC-zstd is adopted; no Parquet migration**. The profile instead shows the real read-path lever is the
 repeated-parse pattern (each partition parsed ~12× per warm run to serve
 1-row lookups) — that argues for a **parsed-table read cache** (page cache),
 which remains the benchmark-gated follow-up described in D7, outside this

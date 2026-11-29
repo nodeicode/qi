@@ -11,12 +11,13 @@ the `data-cache-hardening` design Appendix's Benchmark record.
 Run:  uv run python scripts/cache_read_benchmark.py
 """
 
+# ruff: noqa: T201  (benchmark is a reporting CLI; prints are the output)
+
 from __future__ import annotations
 
-import os
-import time
 import tempfile
-from datetime import UTC, datetime
+import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -27,22 +28,28 @@ import pyarrow.parquet as pq
 from quant.data.cache import CacheKey
 from quant.data.cache.arrow_ipc import ArrowIpcCache, SimpleDatasetSpec
 
-N_KEYS = 15          # contract-like keys (one day partition each)
-N_ROWS = 23_400      # a full 6.5h session at 1 row/second
-ROUNDS = 3           # warm-run replay rounds
-READS_PER_KEY = 4    # as-of touches per partition per round (entry/manage/close/etc.)
-LOOKUPS = 100        # sparse-lookup count for the payload comparison
+N_KEYS = 15  # contract-like keys (one day partition each)
+N_ROWS = 23_400  # a full 6.5h session at 1 row/second
+ROUNDS = 3  # warm-run replay rounds
+READS_PER_KEY = 4  # as-of touches per partition per round (entry/manage/close/etc.)
+LOOKUPS = 100  # sparse-lookup count for the payload comparison
 
-_BARS = SimpleDatasetSpec("bars", timestamp_column="timestamp", identity_columns=("timestamp",))
+_BARS = SimpleDatasetSpec(
+    "bars", timestamp_column="timestamp", identity_columns=("timestamp",)
+)
 
 
 def _key(i: int) -> CacheKey:
-    return CacheKey.build("stock_bars", "databento", "stock", {"symbol": f"B{i:03d}"}, "cbbo-1s")
+    return CacheKey.build(
+        "stock_bars", "databento", "stock", {"symbol": f"B{i:03d}"}, "cbbo-1s"
+    )
 
 
 def _day_table(rng: np.random.Generator, day: str) -> pa.Table:
     ts = pd.date_range(f"{day} 13:30:00", periods=N_ROWS, freq="s", tz="UTC")
-    mid = np.round(100.0 + np.cumsum(rng.choice([0, 0, 0, 0, 0.01, -0.01, 0.02], size=N_ROWS)), 2)
+    mid = np.round(
+        100.0 + np.cumsum(rng.choice([0, 0, 0, 0, 0.01, -0.01, 0.02], size=N_ROWS)), 2
+    )
     bid = mid - 0.01 * rng.choice([1, 2], size=N_ROWS).astype(float)
     ask = mid + 0.01 * rng.choice([1, 2], size=N_ROWS).astype(float)
     return pa.table({"timestamp": ts, "bid": bid, "ask": ask, "mid": mid})
@@ -64,9 +71,6 @@ def _sparse_read_warm_profile(cache: ArrowIpcCache) -> dict[str, float | int]:
     per partition per round plus a handful of whole-day reads, and report how
     much partition data is parsed to serve them."""
     begin = pd.Timestamp("2025-03-13 13:30:00", tz="UTC")
-    asof_points = pd.Timestamp("2025-03-13", tz="UTC") + pd.Timedelta(
-        hours=10 + int(N_ROWS / 3600)  # near the session end
-    )
     partition_bytes = sum(p.stat().st_size for p in cache.data_dir.rglob("*.arrow"))
     reads = 0
     parses = 0
@@ -75,7 +79,9 @@ def _sparse_read_warm_profile(cache: ArrowIpcCache) -> dict[str, float | int]:
         for i in range(N_KEYS):
             for j in range(READS_PER_KEY):
                 target = begin + pd.Timedelta(hours=j, seconds=10)
-                res = cache.read_range(_key(i), _BARS, target - pd.Timedelta(seconds=1), target)
+                res = cache.read_range(
+                    _key(i), _BARS, target - pd.Timedelta(seconds=1), target
+                )
                 reads += 1
                 if res is not None and res.table.num_rows:
                     parses += 1
@@ -104,26 +110,33 @@ def _ipc_vs_parquet(table: pa.Table) -> dict[str, float]:
     with tempfile.TemporaryDirectory() as d:
         ipc_path = f"{d}/part.arrow"
         pq_path = f"{d}/part.parquet"
-        with pa.OSFile(ipc_path, "wb") as sink, ipc.new_file(
-            sink, table.schema, options=ipc.IpcWriteOptions(compression=pa.Codec("zstd", 3))
-        ) as w:
+        with (
+            pa.OSFile(ipc_path, "wb") as sink,
+            ipc.new_file(
+                sink,
+                table.schema,
+                options=ipc.IpcWriteOptions(compression=pa.Codec("zstd", 3)),
+            ) as w,
+        ):
             w.write_table(table)
         pq.write_table(table, pq_path, compression="zstd", row_group_size=60)
 
-        ts = table.column("timestamp").to_numpy(zero_copy_only=False).astype(
-            "datetime64[ns]"
-        ).astype("int64")
-        targets = [int(np.random.default_rng(1).integers(ts[0], ts[-1])) for _ in range(LOOKUPS)]
+        ts = (
+            table.column("timestamp")
+            .to_numpy(zero_copy_only=False)
+            .astype("datetime64[ns]")
+            .astype("int64")
+        )
+        targets = [
+            int(np.random.default_rng(1).integers(ts[0], ts[-1]))
+            for _ in range(LOOKUPS)
+        ]
 
         # (a) IPC: full-file memory map + parse + range filter.
         t0 = time.perf_counter()
-        for t in targets:
+        for _t in targets:
             with pa.memory_map(ipc_path, "r") as src:
-                ipc_tbl = ipc.open_file(src).read_all()
-            lo = int(t) - 1
-            hi = int(t)
-            mask = (ts >= lo) & (ts <= hi)
-            ipc_rows = ipc_tbl.slice(0, 0) if not mask.any() else ipc_tbl  # filter below
+                ipc.open_file(src).read_all()
         ipc_wall = (time.perf_counter() - t0) / LOOKUPS
 
         # (b) Parquet: row-group + column pruning via a range predicate filter.
@@ -146,13 +159,13 @@ def _ipc_vs_parquet(table: pa.Table) -> dict[str, float]:
             "ipc_zstd_ms": round(ipc_wall * 1000, 2),
             "parquet_zstd_ms": round(pq_wall * 1000, 2),
             "speedup": round(ipc_wall / max(pq_wall, 1e-9), 1),
-            "ipc_size_kb": round(os.path.getsize(ipc_path) / 1024, 1),
-            "pq_size_kb": round(os.path.getsize(pq_path) / 1024, 1),
+            "ipc_size_kb": round(Path(ipc_path).stat().st_size / 1024, 1),
+            "pq_size_kb": round(Path(pq_path).stat().st_size / 1024, 1),
         }
 
 
 def main() -> None:
-    print(f"cache_read_benchmark · {N_KEYS}×{N_ROWS}-row partitions · {ROUNDS} rounds")
+    print(f"cache_read_benchmark: {N_KEYS}x{N_ROWS}-row partitions, {ROUNDS} rounds")
     with tempfile.TemporaryDirectory() as d:
         cache = _build_cache(d)
         profile = _sparse_read_warm_profile(cache)
