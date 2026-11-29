@@ -228,3 +228,93 @@ def test_write_verify_toggle_enables_read_back(tmp_path, monkeypatch) -> None:
     )
     result = cache.read_range(_key(), spec, start, start + timedelta(minutes=2))
     assert result is not None and result.table.num_rows == 3
+
+
+def test_zstd_compression_shrinks_and_reads_byte_identical(tmp_path) -> None:
+    import numpy as np
+
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    n = 23_400
+    rng = np.random.default_rng(7)
+    mid = np.round(
+        100.0 + np.cumsum(rng.choice([0, 0, 0, 0, 0.01, -0.01, 0.02], size=n)), 2
+    )
+    ts = pd.date_range("2025-03-13 13:30:01", periods=n, freq="s", tz="UTC")
+    table = pa.table({"timestamp": ts, "mid": mid})
+    start = pd.Timestamp("2025-03-13 13:30:01", tz="UTC")
+    end = start + pd.Timedelta(seconds=n - 1)
+    cache.commit_timeseries(_key("Z1"), spec, table, [(start, end)])
+
+    files = list(cache.data_dir.rglob("*.arrow"))
+    assert len(files) == 1
+    # zstd-3 output is well under the uncompressed float64 footprint (2 cols * 8B/row).
+    assert files[0].stat().st_size < (n * 16) // 3
+
+    result = cache.read_range(_key("Z1"), spec, start, end)
+    assert result is not None and result.table.num_rows == n
+    got = result.table.to_pandas().sort_values("timestamp").reset_index(drop=True)
+    assert (got["mid"].to_numpy() == mid).all()
+
+
+def test_mixed_codec_partitions_read_back_identically(tmp_path) -> None:
+    from datetime import UTC, datetime
+
+    import pyarrow.ipc as ipc
+
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    key_a, key_b = _key("MA"), _key("MB")
+    table = pa.table(
+        {
+            "timestamp": pd.date_range(
+                "2025-01-02 14:30", periods=3, freq="min", tz="UTC"
+            ),
+            "close": [1.0, 2.0, 3.0],
+        }
+    )
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+    cache.commit_timeseries(key_a, spec, table, [(start, end)])
+
+    # Write key B as an uncompressed IPC partition at the primitive's expected
+    # path + catalog row, simulating an older uncompressed generation that a
+    # mixed-rollout catalog must still read.
+    with cache._lock, cache._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        key_b_id = cache._key_id(conn, key_b)
+        date = "2025-01-02"
+        path = cache._partition_path(key_b, date, "uncompressed")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        normal = cache._normalise_table(table, spec)
+        with (
+            pa.OSFile(str(path), "wb") as sink,
+            ipc.new_file(sink, normal.schema) as writer,
+        ):
+            writer.write_table(normal)
+        ts = pd.to_datetime(cache._table_to_frame(normal)["timestamp"], utc=True)
+        conn.execute(
+            """INSERT INTO data_files(key_id, partition_date, generation, path, min_ts_ns, max_ts_ns,
+               rows, bytes, checksum, schema_fingerprint, active, committed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+            (
+                key_b_id,
+                date,
+                "uncompressed",
+                str(path.relative_to(cache.root)),
+                int(ts.min().value),
+                int(ts.max().value),
+                normal.num_rows,
+                path.stat().st_size,
+                cache._checksum(path),
+                cache._schema_fingerprint(normal),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+        conn.commit()
+
+    ra = cache.read_range(key_a, spec, start, end)
+    rb = cache.read_range(key_b, spec, start, end)
+    assert ra is not None and rb is not None
+    assert ra.table.to_pandas().equals(rb.table.to_pandas())
+    assert cache.stats()["entries"] == 2

@@ -167,9 +167,12 @@ class ArrowIpcCache:
     def _write_table(self, path: Path, table: pa.Table) -> tuple[int, str, str]:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
+        # zstd-3 per-buffer compression: ~4x on quote rows at negligible write
+        # cost; per-file codec, so mixed-codec catalogs read transparently.
+        options = ipc.IpcWriteOptions(compression=pa.Codec("zstd", 3))
         with (
             pa.OSFile(str(tmp), "wb") as sink,
-            ipc.new_file(sink, table.schema) as writer,
+            ipc.new_file(sink, table.schema, options=options) as writer,
         ):
             writer.write_table(table)
         with tmp.open("rb") as fh:

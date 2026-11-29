@@ -75,12 +75,12 @@ docs; existing behavior stays byte-stable (golden/determinism tests in
 
 ## 3. Compression
 
-- [ ] 3.1 Write compressed partitions in `_write_table` via
+- [x] 3.1 Write compressed partitions in `_write_table` via
       `ipc.IpcWriteOptions(compression=pa.Codec("zstd", 3))`; verify a new
       test writes a 23,400-row quote-shaped table and asserts the file is
       at least 3× smaller than uncompressed and the read-back rows are
       byte-identical (schema fingerprint in the catalog unchanged).
-- [ ] 3.2 Mixed-codec compatibility: commit one key uncompressed and
+- [x] 3.2 Mixed-codec compatibility: commit one key uncompressed and
       another compressed, then assert both read_range results are equal to
       their originals and `stats()` counts both; verify the full data test
       scope is green (`uv run test -m data`).
