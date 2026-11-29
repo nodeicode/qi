@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
@@ -98,3 +100,131 @@ def test_validation_deactivates_corrupted_active_file(tmp_path) -> None:
     res = cache.read_range(_key(), spec, start, start + timedelta(minutes=2))
     assert res is not None
     assert res.table.num_rows == 0
+
+
+def test_outcome_aware_coverage(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, tzinfo=UTC)
+    end = start + timedelta(days=1)
+    cache.commit_timeseries(_key(), spec, None, [(start, end)])
+
+    assert cache.is_covered(_key(), start, end) is True
+    assert cache.is_covered(_key(), start, end, outcomes=("data",)) is False
+    assert cache.is_covered(_key(), start, end, outcomes=("empty",)) is True
+    assert cache.missing_ranges(_key(), start, end, outcomes=("data",)) != []
+    assert cache.missing_ranges(_key(), start, end, outcomes=("empty",)) == []
+
+
+def test_recommit_covered_window_writes_nothing(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+    cache.commit_timeseries(_key(), spec, _table(), [(start, end)])
+    files_before = set(cache.data_dir.rglob("*.arrow"))
+    rows_before = cache.stats()["rows"]
+
+    cache.commit_timeseries(_key(), spec, _table(), [(start, end)])
+
+    assert set(cache.data_dir.rglob("*.arrow")) == files_before
+    assert cache.stats()["rows"] == rows_before
+    assert cache.stats()["entries"] == 1
+
+
+def test_covered_but_missing_partition_rewrites(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+    cache.commit_timeseries(_key(), spec, _table(), [(start, end)])
+    for path in cache.data_dir.rglob("*.arrow"):
+        path.unlink()
+
+    cache.commit_timeseries(_key(), spec, _table(), [(start, end)])
+
+    result = cache.read_range(_key(), spec, start, end)
+    assert result is not None and result.table.num_rows == 3
+
+
+def test_grow_partial_day_and_reclaim_superseded(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    day = datetime(2025, 1, 2, tzinfo=UTC)
+    first = pa.table(
+        {
+            "timestamp": pd.date_range(
+                "2025-01-02 14:30", periods=2, freq="min", tz="UTC"
+            ),
+            "close": [1.0, 2.0],
+        }
+    )
+    second = pa.table(
+        {
+            "timestamp": pd.date_range(
+                "2025-01-02 14:32", periods=2, freq="min", tz="UTC"
+            ),
+            "close": [3.0, 4.0],
+        }
+    )
+    cache.commit_timeseries(
+        _key(),
+        spec,
+        first,
+        [
+            (
+                day + timedelta(hours=14, minutes=30),
+                day + timedelta(hours=14, minutes=31),
+            )
+        ],
+    )
+    cache.commit_timeseries(
+        _key(),
+        spec,
+        second,
+        [
+            (
+                day + timedelta(hours=14, minutes=32),
+                day + timedelta(hours=14, minutes=33),
+            )
+        ],
+    )
+
+    result = cache.read_range(
+        _key(), spec, day + timedelta(hours=14), day + timedelta(hours=15)
+    )
+    assert result is not None and result.table.num_rows == 4
+    # one active partition remains; the superseded generation was unlinked
+    assert len(list(cache.data_dir.rglob("*.arrow"))) == 1
+
+
+def test_reclaim_inactive_files_removes_only_stale(tmp_path) -> None:
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+    cache.commit_timeseries(_key(), spec, _table(), [(start, end)])
+    files = list(cache.data_dir.rglob("*.arrow"))
+    assert len(files) == 1
+    stale = files[0]
+    old = time.time() - (48 * 3600)
+    os.utime(stale, (old, old))
+    with cache._lock, cache._connect() as conn:
+        conn.execute("UPDATE data_files SET active=0")
+        conn.commit()
+
+    assert cache.reclaim_inactive_files(older_than=24 * 3600) == 1
+    assert not stale.exists()
+    assert cache.stats()["entries"] == 0
+
+
+def test_write_verify_toggle_enables_read_back(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QI_CACHE_VERIFY_WRITE", "1")
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    cache.commit_timeseries(
+        _key(), spec, _table(), [(start, start + timedelta(minutes=2))]
+    )
+    result = cache.read_range(_key(), spec, start, start + timedelta(minutes=2))
+    assert result is not None and result.table.num_rows == 3

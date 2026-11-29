@@ -34,14 +34,14 @@ docs; existing behavior stays byte-stable (golden/determinism tests in
 
 ## 2. Write-path convergence (idempotency, GC, integrity)
 
-- [ ] 2.1 Add outcome awareness to coverage queries in
+- [x] 2.1 Add outcome awareness to coverage queries in
       `quant/src/quant/data/cache/core.py`: `is_covered`/`missing_ranges`
       accept an outcome filter (`'data'`, `'empty'`, or both) that pins
       which `coverage_segments` rows count, defaulting to both so existing
       callers are unchanged; verify with tests distinguishing a data-covered
       window from an empty-covered one
       (`quant/tests/data/test_arrow_ipc_cache.py`).
-- [ ] 2.2 Make `commit_timeseries` skip rewrite for already-covered dates:
+- [x] 2.2 Make `commit_timeseries` skip rewrite for already-covered dates:
       per date group, skip only when the claimed interval is `data`-covered
       (non-expired `fresh_until`, outcome filter), the active partition
       file exists on disk, and its catalog schema fingerprint matches the
@@ -53,19 +53,19 @@ docs; existing behavior stays byte-stable (golden/determinism tests in
       (`test_covered_but_missing_partition_rewrites`) asserts a day whose
       partition file was deleted still rewrites on commit instead of
       skipping into a silent-empty read.
-- [ ] 2.3 Grow-partial-day correctness: commit a first half of a session,
+- [x] 2.3 Grow-partial-day correctness: commit a first half of a session,
       then commit the second half, and assert the read returns both halves
       with no duplicated rows and no duplicate copy of the first half on
       disk (superseded generation removed); verify via a new test and the
       existing `test_later_generation_replaces_partition_and_deduplicates`.
-- [ ] 2.4 GC superseded generations: after the catalog transaction commits a
+- [x] 2.4 GC superseded generations: after the catalog transaction commits a
       replacement row, unlink the old partition file within the write lock,
       tolerating `OSError` (Windows) so the maintenance sweep catches
       stragglers; add an age-aware stale-file sweep alongside
       `validate()`/`stats()`; verify a test asserts the old file is gone
       from disk after the commit and `validate()` still deactivates
       corrupted files (`test_validation_deactivates_corrupted_active_file`).
-- [ ] 2.5 Remove the read-back validation from `_write_table`
+- [x] 2.5 Remove the read-back validation from `_write_table`
       (`quant/src/quant/data/cache/core.py`: the
       `pa.memory_map(...).read_all()` block after fsync), keeping fsync +
       atomic rename; add a `QI_CACHE_VERIFY_WRITE=1` debug toggle that

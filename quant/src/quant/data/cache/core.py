@@ -11,6 +11,7 @@ import hashlib
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -173,8 +174,12 @@ class ArrowIpcCache:
             writer.write_table(table)
         with tmp.open("rb") as fh:
             os.fsync(fh.fileno())
-        with pa.memory_map(str(tmp), "r") as source:
-            ipc.open_file(source).read_all()
+        if os.environ.get("QI_CACHE_VERIFY_WRITE") == "1":
+            # Debug writer self-check: parse the tmp back before publishing.
+            # Off by default — fsync + atomic rename already guard crash
+            # safety; integrity lives in validate().
+            with pa.memory_map(str(tmp), "r") as source:
+                ipc.open_file(source).read_all()
         tmp.replace(path)
         return (
             path.stat().st_size,
@@ -243,24 +248,71 @@ class ArrowIpcCache:
             [(key_id, *item) for item in merged],
         )
 
+    @staticmethod
+    def _covered_segments(
+        conn: sqlite3.Connection,
+        key_id: int,
+        now_ns: int,
+        outcomes: Iterable[str],
+    ) -> list[sqlite3.Row]:
+        """Coverage segments of the given outcomes with non-expired freshness."""
+        selected = tuple(outcomes)
+        placeholders = ",".join("?" * len(selected))
+        # The SQL varies only in the count of parametrized placeholders; every
+        # value is passed as a bound parameter, so there is no injection surface.
+        return conn.execute(
+            f"""SELECT start_ns, end_ns FROM coverage_segments
+                WHERE key_id=? AND outcome IN ({placeholders})
+                  AND (fresh_until_ns IS NULL OR fresh_until_ns >= ?)
+                ORDER BY start_ns""",  # noqa: S608
+            (key_id, *selected, now_ns),
+        ).fetchall()
+
+    @staticmethod
+    def _range_fully_covered(
+        rows: list[sqlite3.Row], start_ns: int, end_ns: int
+    ) -> bool:
+        """True when segments in *rows* (sorted ascending, inclusive) span the range."""
+        if end_ns < start_ns:
+            return True
+        cursor = start_ns
+        for row in rows:
+            seg_start, seg_end = int(row["start_ns"]), int(row["end_ns"])
+            if seg_end < cursor:
+                continue
+            if seg_start > cursor:
+                if seg_start <= end_ns:
+                    return False
+                break
+            cursor = seg_end + 1
+            if cursor > end_ns:
+                return True
+        return cursor > end_ns
+
+    def _active_partition_row(
+        self, conn: sqlite3.Connection, key_id: int, date: str
+    ) -> sqlite3.Row | None:
+        """Catalog row for the active partition of one key/date, without reading."""
+        return conn.execute(
+            "SELECT * FROM data_files WHERE key_id=? AND partition_date=? AND active=1",
+            (key_id, date),
+        ).fetchone()
+
     def missing_ranges(
         self,
         key: CacheKey,
         start: datetime | pd.Timestamp | str,
         end: datetime | pd.Timestamp | str,
+        outcomes: Iterable[str] = ("data", "empty"),
     ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
         start_ns, end_ns = self._ns(start), self._ns(end)
+        selected = tuple(outcomes) or ("data", "empty")
         with self._connect() as conn:
             key_id = self._existing_key_id(conn, key)
             if key_id is None:
                 return [(from_ns(start_ns), from_ns(end_ns))]
             now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
-            rows = conn.execute(
-                """SELECT start_ns, end_ns FROM coverage_segments
-                   WHERE key_id=? AND (fresh_until_ns IS NULL OR fresh_until_ns >= ?)
-                   ORDER BY start_ns""",
-                (key_id, now_ns),
-            ).fetchall()
+            rows = self._covered_segments(conn, key_id, now_ns, selected)
         cursor = start_ns
         missing: list[tuple[pd.Timestamp, pd.Timestamp]] = []
         for row in rows:
@@ -283,8 +335,9 @@ class ArrowIpcCache:
         key: CacheKey,
         start: datetime | pd.Timestamp | str,
         end: datetime | pd.Timestamp | str,
+        outcomes: Iterable[str] = ("data", "empty"),
     ) -> bool:
-        return not self.missing_ranges(key, start, end)
+        return not self.missing_ranges(key, start, end, outcomes=outcomes)
 
     def commit_timeseries(
         self,
@@ -304,21 +357,57 @@ class ArrowIpcCache:
             if table is not None and table.num_rows
             else None
         )
+        incoming_fingerprint = (
+            self._schema_fingerprint(normal) if normal is not None else None
+        )
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             key_id = self._key_id(conn, key)
+            orphaned: list[Path] = []
             if normal is not None:
                 frame = self._table_to_frame(normal)
                 frame[spec.timestamp_column] = pd.to_datetime(
                     frame[spec.timestamp_column], utc=True
                 )
+                now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
                 for date, group in frame.groupby(
                     frame[spec.timestamp_column].dt.strftime("%Y-%m-%d"), sort=False
                 ):
+                    date_str = str(date)
                     new_table = pa.Table.from_pandas(group, preserve_index=False)
-                    existing = self._read_active_partition(conn, key_id, str(date))
-                    if existing:
-                        _, existing_table = existing
+                    previous = self._active_partition_row(conn, key_id, date_str)
+                    if previous is not None and (self.root / previous["path"]).exists():
+                        previous_path = self.root / previous["path"]
+                    else:
+                        previous_path = None
+                    # Idempotent skip: rewrite nothing when this day's window is
+                    # already data-covered, the active partition file is present,
+                    # and its schema fingerprint matches the incoming schema. All
+                    # three are catalog reads + a file-exists test — no partition
+                    # bytes are parsed. A covered-but-missing partition is NOT
+                    # skipped, so it is rewritten rather than reading empty.
+                    day_ts = pd.to_datetime(group[spec.timestamp_column], utc=True)
+                    day_min = int(day_ts.min().value)
+                    day_max = int(day_ts.max().value)
+                    data_covered = self._range_fully_covered(
+                        self._covered_segments(conn, key_id, now_ns, ("data",)),
+                        day_min,
+                        day_max,
+                    )
+                    schema_matches = (
+                        previous is not None
+                        and previous["schema_fingerprint"] == incoming_fingerprint
+                    )
+                    if data_covered and previous_path is not None and schema_matches:
+                        continue
+                    if previous_path is not None:
+                        existing_for_merge = self._read_active_partition(
+                            conn, key_id, date_str
+                        )
+                        # Previous_path being non-None already proves the active
+                        # row and its file are present, so this cannot be None.
+                        assert existing_for_merge is not None
+                        _, existing_table = existing_for_merge
                         merged = self._normalise_table(
                             pa.concat_tables(
                                 [existing_table, new_table], promote_options="default"
@@ -328,14 +417,14 @@ class ArrowIpcCache:
                     else:
                         merged = new_table
                     generation = uuid.uuid4().hex
-                    path = self._partition_path(key, str(date), generation)
+                    path = self._partition_path(key, date_str, generation)
                     byte_count, checksum, fingerprint = self._write_table(path, merged)
                     ts = pd.to_datetime(
                         self._table_to_frame(merged)[spec.timestamp_column], utc=True
                     )
                     conn.execute(
                         "UPDATE data_files SET active=0 WHERE key_id=? AND partition_date=? AND active=1",
-                        (key_id, str(date)),
+                        (key_id, date_str),
                     )
                     conn.execute(
                         """INSERT INTO data_files(key_id, partition_date, generation, path, min_ts_ns, max_ts_ns,
@@ -343,7 +432,7 @@ class ArrowIpcCache:
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
                         (
                             key_id,
-                            str(date),
+                            date_str,
                             generation,
                             str(path.relative_to(self.root)),
                             int(ts.min().value),
@@ -355,6 +444,8 @@ class ArrowIpcCache:
                             datetime.now(UTC).isoformat(),
                         ),
                     )
+                    if previous_path is not None:
+                        orphaned.append(previous_path)
             expiry = self._ns(fresh_until) if fresh_until is not None else None
             outcome = "data" if normal is not None else "empty"
             conn.executemany(
@@ -366,6 +457,9 @@ class ArrowIpcCache:
             )
             self._coalesce_coverage(conn, key_id)
             conn.commit()
+            for path in orphaned:
+                with contextlib.suppress(OSError):
+                    path.unlink()
 
     def read_range(
         self,
@@ -466,6 +560,40 @@ class ArrowIpcCache:
         for path in self.data_dir.rglob("*.arrow"):
             with contextlib.suppress(OSError):
                 path.unlink()
+
+    def reclaim_inactive_files(self, older_than: float = 24 * 3600) -> int:
+        """Unlink inactive partition files older than *older_than* seconds and
+        drop their inactive catalog rows, so disk converges to the active set.
+
+        The primary reclaim path is the on-supersede unlink in
+        ``commit_timeseries``; this sweep is the catch-all for files that could
+        not be unlinked there (e.g. an open file on platforms that refuse
+        unlink). Only ``active=0`` files older than the threshold are touched,
+        so a concurrent commit's brand-new inactive supersession is never
+        snatched from under an active writer.
+        """
+        removed = 0
+        cutoff = time.time() - older_than
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, path FROM data_files WHERE active=0"
+            ).fetchall()
+            stale: list[tuple[int, Path]] = []
+            for row in rows:
+                path = self.root / row["path"]
+                if path.exists() and path.stat().st_mtime < cutoff:
+                    stale.append((int(row["id"]), path))
+            for _, path in stale:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                    removed += 1
+            if stale:
+                conn.executemany(
+                    "DELETE FROM data_files WHERE id=?",
+                    [(file_id,) for file_id, _ in stale],
+                )
+                conn.commit()
+        return removed
 
     def cleanup_temporary_files(self) -> int:
         removed = 0
