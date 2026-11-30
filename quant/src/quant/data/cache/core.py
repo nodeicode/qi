@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, overload
+from typing import Literal, NamedTuple, overload
 
 import pandas as pd
 import pyarrow as pa
@@ -25,8 +25,102 @@ import pyarrow.ipc as ipc
 from .._times import from_ns
 from .models import CacheKey, CacheRead, DatasetSpec
 
-# The two coverage outcomes recorded per fetched range (see coverage_segments).
+# Coverage outcomes recorded per fetched range (see coverage_segments).
 _OUTCOMES: tuple[str, ...] = ("data", "empty")
+# One UTC calendar day in nanoseconds, the per-day partition granule.
+_NS_PER_DAY: int = 86_400_000_000_000
+# Bounded resync attempts on a lock-free read that races a supersede unlink.
+_RACE_RESYNC_ATTEMPTS: int = 3
+# Inactive / tmp files older than this many seconds are reclaimable by sweep.
+_INACTIVE_RECLAIM_AGE: int = 24 * 3600
+_TMP_CLEANUP_AGE: int = 3600
+# Default SQLite busy timeout (ms) for cross-process writers.
+_DEFAULT_BUSY_TIMEOUT_MS: int = 5_000
+# Checksum read block size, large enough to amortize syscalls on big files.
+_CHECKSUM_CHUNK_BYTES: int = 1024 * 1024
+
+
+# One prepared day partition: UTC date key, built table, content digest.
+class _DayGroup(NamedTuple):
+    date: str
+    table: pa.Table
+    digest: str
+
+
+# A generation superseded by commit: unlink its file and drop its catalog row.
+class _OrphanedFile(NamedTuple):
+    file_id: int
+    path: Path
+
+
+# Writable state shared by the single-commit pipeline: the open catalog
+# connection, the series identity, and the generations queued for GC.
+class _CommitContext(NamedTuple):
+    conn: sqlite3.Connection
+    key: CacheKey
+    spec: DatasetSpec
+    key_id: int
+    orphaned: list[_OrphanedFile]
+
+
+# Catalog DDL, hoisted out of __init__; runs under executescript (each
+# statement implicit-commits) before the migration below.
+_CATALOG_SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cache_keys (
+    id INTEGER PRIMARY KEY,
+    key_hash TEXT NOT NULL UNIQUE,
+    canonical_key TEXT NOT NULL UNIQUE,
+    dataset TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS data_files (
+    id INTEGER PRIMARY KEY,
+    key_id INTEGER NOT NULL REFERENCES cache_keys(id) ON DELETE CASCADE,
+    partition_date TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    min_ts_ns INTEGER NOT NULL,
+    max_ts_ns INTEGER NOT NULL,
+    rows INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    checksum TEXT NOT NULL,
+    schema_fingerprint TEXT NOT NULL,
+    content_digest TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    committed_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_partition
+    ON data_files(key_id, partition_date) WHERE active=1;
+CREATE INDEX IF NOT EXISTS data_file_range
+    ON data_files(key_id, active, min_ts_ns, max_ts_ns);
+CREATE TABLE IF NOT EXISTS coverage_segments (
+    id INTEGER PRIMARY KEY,
+    key_id INTEGER NOT NULL REFERENCES cache_keys(id) ON DELETE CASCADE,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER NOT NULL,
+    fresh_until_ns INTEGER,
+    outcome TEXT NOT NULL CHECK(outcome IN ('data', 'empty')),
+    CHECK(start_ns <= end_ns)
+);
+CREATE INDEX IF NOT EXISTS coverage_lookup
+    ON coverage_segments(key_id, start_ns, end_ns);
+CREATE TABLE IF NOT EXISTS reference_files (
+    id INTEGER PRIMARY KEY,
+    key_id INTEGER NOT NULL REFERENCES cache_keys(id) ON DELETE CASCADE,
+    path TEXT NOT NULL UNIQUE,
+    checksum TEXT NOT NULL,
+    schema_fingerprint TEXT NOT NULL,
+    fresh_until_ns INTEGER,
+    active INTEGER NOT NULL DEFAULT 1,
+    committed_at TEXT NOT NULL
+);
+"""
 
 
 class ArrowIpcCache:
@@ -34,7 +128,10 @@ class ArrowIpcCache:
 
     _CATALOG_VERSION = 1
 
-    def __init__(self, cache_dir: str | Path, *, busy_timeout_ms: int = 5_000):
+    # ------------------------------------------------------------ construction
+    def __init__(
+        self, cache_dir: str | Path, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS
+    ):
         self.root = Path(cache_dir) / "arrow_ipc_v1"
         self.data_dir = self.root / "data"
         self.db_path = self.root / "catalog.sqlite"
@@ -53,93 +150,33 @@ class ArrowIpcCache:
 
     def _init_catalog(self) -> None:
         with self._connect() as conn:
-            conn.executescript(
-                """
-                PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=FULL;
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS cache_keys (
-                    id INTEGER PRIMARY KEY,
-                    key_hash TEXT NOT NULL UNIQUE,
-                    canonical_key TEXT NOT NULL UNIQUE,
-                    dataset TEXT NOT NULL,
-                    schema_version INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS data_files (
-                    id INTEGER PRIMARY KEY,
-                    key_id INTEGER NOT NULL REFERENCES cache_keys(id) ON DELETE CASCADE,
-                    partition_date TEXT NOT NULL,
-                    generation TEXT NOT NULL,
-                    path TEXT NOT NULL UNIQUE,
-                    min_ts_ns INTEGER NOT NULL,
-                    max_ts_ns INTEGER NOT NULL,
-                    rows INTEGER NOT NULL,
-                    bytes INTEGER NOT NULL,
-                    checksum TEXT NOT NULL,
-                    schema_fingerprint TEXT NOT NULL,
-                    content_digest TEXT,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    committed_at TEXT NOT NULL
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS active_partition
-                    ON data_files(key_id, partition_date) WHERE active=1;
-                CREATE INDEX IF NOT EXISTS data_file_range
-                    ON data_files(key_id, active, min_ts_ns, max_ts_ns);
-                CREATE TABLE IF NOT EXISTS coverage_segments (
-                    id INTEGER PRIMARY KEY,
-                    key_id INTEGER NOT NULL REFERENCES cache_keys(id) ON DELETE CASCADE,
-                    start_ns INTEGER NOT NULL,
-                    end_ns INTEGER NOT NULL,
-                    fresh_until_ns INTEGER,
-                    outcome TEXT NOT NULL CHECK(outcome IN ('data', 'empty')),
-                    CHECK(start_ns <= end_ns)
-                );
-                CREATE INDEX IF NOT EXISTS coverage_lookup
-                    ON coverage_segments(key_id, start_ns, end_ns);
-                CREATE TABLE IF NOT EXISTS reference_files (
-                    id INTEGER PRIMARY KEY,
-                    key_id INTEGER NOT NULL REFERENCES cache_keys(id) ON DELETE CASCADE,
-                    path TEXT NOT NULL UNIQUE,
-                    checksum TEXT NOT NULL,
-                    schema_fingerprint TEXT NOT NULL,
-                    fresh_until_ns INTEGER,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    committed_at TEXT NOT NULL
-                );
-                """
-            )
-            # Migrate catalogs created before content_digest existed: legacy rows
-            # stay NULL and simply never match an incoming digest, so legacy
-            # partitions degrade to always-rewrite (correct, just not idempotent)
-            # until re-published. The check and ALTER run under one write
-            # transaction: a shared root is opened concurrently by many
-            # checkouts, and holding the lock from before the column check lets
-            # a second constructor re-check the already-migrated schema instead
-            # of racing into a duplicate-column error.
-            conn.execute("BEGIN IMMEDIATE")
-            columns = [
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(data_files)").fetchall()
-            ]
-            if "content_digest" not in columns:
-                conn.execute("ALTER TABLE data_files ADD COLUMN content_digest TEXT")
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                (self._CATALOG_VERSION, datetime.now(UTC).isoformat()),
-            )
-            conn.commit()
+            conn.executescript(_CATALOG_SCHEMA)
+            self._migrate_catalog(conn)
 
-    @staticmethod
-    def _ns(value) -> int:
-        """Canonical int64 ns from a naive or UTC-aware timestamp bound."""
-        ts = pd.Timestamp(value)
-        if ts.tzinfo is None:
-            return int(ts.as_unit("ns").value)
-        return int(ts.tz_convert("UTC").tz_localize(None).as_unit("ns").value)
+    def _migrate_catalog(self, conn: sqlite3.Connection) -> None:
+        """Bring an existing predecessor catalog up to this version's schema."""
+        # Migrate catalogs created before content_digest existed: legacy rows
+        # stay NULL and simply never match an incoming digest, so legacy
+        # partitions degrade to always-rewrite (correct, just not idempotent)
+        # until re-published. The check and ALTER run under one write
+        # transaction: a shared root is opened concurrently by many
+        # checkouts, and holding the lock from before the column check lets
+        # a second constructor re-check the already-migrated schema instead
+        # of racing into a duplicate-column error.
+        conn.execute("BEGIN IMMEDIATE")
+        columns = [
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(data_files)").fetchall()
+        ]
+        if "content_digest" not in columns:
+            conn.execute("ALTER TABLE data_files ADD COLUMN content_digest TEXT")
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+            (self._CATALOG_VERSION, datetime.now(UTC).isoformat()),
+        )
+        conn.commit()
 
+    # ---------------------------------------------------------------- keying
     @overload
     def _key_id(
         self, conn: sqlite3.Connection, key: CacheKey, *, create: Literal[True] = True
@@ -178,6 +215,15 @@ class ArrowIpcCache:
         )
         return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
+    # ----------------------------------------------------------- payload primitives
+    @staticmethod
+    def _ns(value) -> int:
+        """Canonical int64 ns from a naive or UTC-aware timestamp bound."""
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            return int(ts.as_unit("ns").value)
+        return int(ts.tz_convert("UTC").tz_localize(None).as_unit("ns").value)
+
     @staticmethod
     def _schema_fingerprint(table: pa.Table) -> str:
         return hashlib.sha256(str(table.schema).encode()).hexdigest()
@@ -203,7 +249,7 @@ class ArrowIpcCache:
     def _checksum(path: Path) -> str:
         digest = hashlib.sha256()
         with path.open("rb") as fh:
-            for block in iter(lambda: fh.read(1024 * 1024), b""):
+            for block in iter(lambda: fh.read(_CHECKSUM_CHUNK_BYTES), b""):
                 digest.update(block)
         return digest.hexdigest()
 
@@ -211,10 +257,17 @@ class ArrowIpcCache:
     def _empty_like(table: pa.Table | None = None) -> pa.Table:
         return table.slice(0, 0) if table is not None else pa.table({})
 
-    def _partition_path(self, key: CacheKey, date: str, generation: str) -> Path:
-        return self.data_dir / key.digest / f"date={date}" / f"{generation}.arrow"
+    @staticmethod
+    def _table_to_frame(table: pa.Table) -> pd.DataFrame:
+        return table.to_pandas(date_as_object=False)
+
+    def _read_file(self, path: Path) -> pa.Table:
+        with pa.memory_map(str(path), "r") as source:
+            return ipc.open_file(source).read_all()
 
     def _write_table(self, path: Path, table: pa.Table) -> tuple[int, str, str]:
+        """Write *table* atomically (tmp + fsync + rename); return (bytes, checksum,
+        schema_fingerprint)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         # zstd-3 per-buffer compression: ~4x on quote rows at negligible write
@@ -240,15 +293,8 @@ class ArrowIpcCache:
             self._schema_fingerprint(table),
         )
 
-    @staticmethod
-    def _table_to_frame(table: pa.Table) -> pd.DataFrame:
-        return table.to_pandas(date_as_object=False)
-
-    def _read_file(self, path: Path) -> pa.Table:
-        with pa.memory_map(str(path), "r") as source:
-            return ipc.open_file(source).read_all()
-
     def _normalise_table(self, table: pa.Table, spec: DatasetSpec) -> pa.Table:
+        """Validate, canonicalize timestamps, sort, and deduplicate row identity."""
         spec.validate(table)
         frame = self._table_to_frame(table)
         ts = pd.to_datetime(frame[spec.timestamp_column], utc=True)
@@ -257,38 +303,10 @@ class ArrowIpcCache:
         frame = frame.drop_duplicates(list(spec.identity_columns), keep="last")
         return pa.Table.from_pandas(frame, preserve_index=False)
 
-    def _coalesce_coverage(self, conn: sqlite3.Connection, key_id: int) -> None:
-        rows = conn.execute(
-            """SELECT start_ns, end_ns, fresh_until_ns, outcome FROM coverage_segments
-               WHERE key_id=? ORDER BY outcome, fresh_until_ns, start_ns""",
-            (key_id,),
-        ).fetchall()
-        # Merge adjacent segments that share outcome and freshness; the +1 ns
-        # adjacency keeps inclusive ranges contiguous at nanosecond precision.
-        merged: list[tuple[int, int, int | None, str]] = []
-        for row in rows:
-            current = (
-                int(row["start_ns"]),
-                int(row["end_ns"]),
-                row["fresh_until_ns"],
-                row["outcome"],
-            )
-            if (
-                merged
-                and merged[-1][3] == current[3]
-                and merged[-1][2] == current[2]
-                and current[0] <= merged[-1][1] + 1
-            ):
-                prior = merged[-1]
-                merged[-1] = (prior[0], max(prior[1], current[1]), prior[2], prior[3])
-            else:
-                merged.append(current)
-        conn.execute("DELETE FROM coverage_segments WHERE key_id=?", (key_id,))
-        conn.executemany(
-            "INSERT INTO coverage_segments(key_id, start_ns, end_ns, fresh_until_ns, outcome) VALUES (?, ?, ?, ?, ?)",
-            [(key_id, *item) for item in merged],
-        )
+    def _partition_path(self, key: CacheKey, date: str, generation: str) -> Path:
+        return self.data_dir / key.digest / f"date={date}" / f"{generation}.arrow"
 
+    # ---------------------------------------------------------- coverage model
     @staticmethod
     def _covered_segments(
         conn: sqlite3.Connection,
@@ -338,6 +356,39 @@ class ArrowIpcCache:
             gaps.append((cursor, end_ns))
         return gaps
 
+    def _coalesce_coverage(self, conn: sqlite3.Connection, key_id: int) -> None:
+        """Merge adjacent equal-outcome/freshness coverage segments into one."""
+        rows = conn.execute(
+            """SELECT start_ns, end_ns, fresh_until_ns, outcome FROM coverage_segments
+               WHERE key_id=? ORDER BY outcome, fresh_until_ns, start_ns""",
+            (key_id,),
+        ).fetchall()
+        # Merge adjacent segments that share outcome and freshness; the +1 ns
+        # adjacency keeps inclusive ranges contiguous at nanosecond precision.
+        merged: list[tuple[int, int, int | None, str]] = []
+        for row in rows:
+            current = (
+                int(row["start_ns"]),
+                int(row["end_ns"]),
+                row["fresh_until_ns"],
+                row["outcome"],
+            )
+            if (
+                merged
+                and merged[-1][3] == current[3]
+                and merged[-1][2] == current[2]
+                and current[0] <= merged[-1][1] + 1
+            ):
+                prior = merged[-1]
+                merged[-1] = (prior[0], max(prior[1], current[1]), prior[2], prior[3])
+            else:
+                merged.append(current)
+        conn.execute("DELETE FROM coverage_segments WHERE key_id=?", (key_id,))
+        conn.executemany(
+            "INSERT INTO coverage_segments(key_id, start_ns, end_ns, fresh_until_ns, outcome) VALUES (?, ?, ?, ?, ?)",
+            [(key_id, *item) for item in merged],
+        )
+
     def _active_partition_row(
         self, conn: sqlite3.Connection, key_id: int, date: str
     ) -> sqlite3.Row | None:
@@ -347,47 +398,118 @@ class ArrowIpcCache:
             (key_id, date),
         ).fetchone()
 
-    def missing_ranges(
-        self,
-        key: CacheKey,
-        start: datetime | pd.Timestamp | str,
-        end: datetime | pd.Timestamp | str,
-        outcomes: Iterable[str] = ("data", "empty"),
-    ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
-        start_ns, end_ns = self._ns(start), self._ns(end)
-        with self._connect() as conn:
-            key_id = self._key_id(conn, key, create=False)
-            if key_id is None:
-                return [(from_ns(start_ns), from_ns(end_ns))]
-            now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
-            rows = self._covered_segments(conn, key_id, now_ns, outcomes)
-        return [
-            (from_ns(gap_start), from_ns(gap_end))
-            for gap_start, gap_end in self._coverage_gaps(rows, start_ns, end_ns)
-        ]
+    # ------------------------------------------------------------- commit path
+    def _build_day_groups(
+        self, normal: pa.Table | None, spec: DatasetSpec
+    ) -> list[_DayGroup]:
+        """Split a normalized table into per-UTC-day partitions (prepared ahead of
+        the write lock); empty list when *normal* is None (empty-outcome commit)."""
+        groups: list[_DayGroup] = []
+        if normal is None:
+            return groups
+        frame = self._table_to_frame(normal)
+        # The normalized column is already tz-aware; grouping by its UTC
+        # calendar day gives the immutable per-day partition bucketing.
+        for date, group in frame.groupby(
+            frame[spec.timestamp_column].dt.strftime("%Y-%m-%d"), sort=False
+        ):
+            new_table = pa.Table.from_pandas(group, preserve_index=False)
+            groups.append(
+                _DayGroup(str(date), new_table, self._content_digest(new_table))
+            )
+        return groups
 
-    def is_covered(
+    def _should_skip(
         self,
-        key: CacheKey,
-        start: datetime | pd.Timestamp | str,
-        end: datetime | pd.Timestamp | str,
-        outcomes: Iterable[str] = ("data", "empty"),
+        previous: sqlite3.Row | None,
+        previous_path: Path | None,
+        incoming_fingerprint: str | None,
+        incoming_digest: str,
     ) -> bool:
-        return not self.missing_ranges(key, start, end, outcomes=outcomes)
+        """Idempotent skip (re-checked under the lock): rewrite nothing when the
+        replacement would be byte-identical — the active partition file is
+        present, its schema fingerprint matches the incoming schema, and its
+        content digest equals the incoming table's. Content equality (not range
+        coverage) is the gate: coverage records that a fetch range was sorted
+        successfully, not which rows it returned, so it can never authorize
+        skipping rows a partition does not contain. A covered-but-missing
+        partition is NOT skipped, so it is rewritten rather than reading empty.
+        Legacy rows with a NULL digest never match and always rewrite until
+        re-published."""
+        return (
+            previous is not None
+            and previous_path is not None
+            and previous["schema_fingerprint"] == incoming_fingerprint
+            and previous["content_digest"] == incoming_digest
+        )
+
+    def _withdraw_lost_day_coverage(self, ctx: _CommitContext, date_str: str) -> None:
+        """Withdraw a lost day's portion of each overlapping data coverage segment.
+
+        The day's file was lost (deleted or validated away), so this replacement
+        holds only the incoming rows; only the lost day's slice of each segment is
+        removed, keeping healthy neighbor days (a single fetch spans several days'
+        partitions) covered and preserving freshness. Coalesce re-merges later.
+        """
+        conn, key_id = ctx.conn, ctx.key_id
+        day_start_ns = self._ns(
+            pd.Timestamp(datetime.fromisoformat(date_str), tz="UTC")
+        )
+        day_end_ns = day_start_ns + _NS_PER_DAY - 1
+        lost = conn.execute(
+            """SELECT id, start_ns, end_ns, fresh_until_ns
+               FROM coverage_segments WHERE key_id=? AND outcome='data'
+               AND start_ns <= ? AND end_ns >= ?""",
+            (key_id, day_end_ns, day_start_ns),
+        ).fetchall()
+        for lost_row in lost:
+            seg_start = int(lost_row["start_ns"])
+            seg_end = int(lost_row["end_ns"])
+            fresh = lost_row["fresh_until_ns"]
+            conn.execute("DELETE FROM coverage_segments WHERE id=?", (lost_row["id"],))
+            if seg_start < day_start_ns:
+                conn.execute(
+                    """INSERT INTO coverage_segments(
+                       key_id, start_ns, end_ns, fresh_until_ns, outcome)
+                       VALUES (?, ?, ?, ?, 'data')""",
+                    (
+                        key_id,
+                        seg_start,
+                        min(seg_end, day_start_ns - 1),
+                        fresh,
+                    ),
+                )
+            if seg_end > day_end_ns:
+                conn.execute(
+                    """INSERT INTO coverage_segments(
+                       key_id, start_ns, end_ns, fresh_until_ns, outcome)
+                       VALUES (?, ?, ?, ?, 'data')""",
+                    (
+                        key_id,
+                        max(seg_start, day_end_ns + 1),
+                        seg_end,
+                        fresh,
+                    ),
+                )
+
+    def _merge_with_previous(
+        self, previous_path: Path, new_table: pa.Table, spec: DatasetSpec
+    ) -> pa.Table:
+        """Grow a still-valid generation with incoming rows, re-normalized."""
+        merged = pa.concat_tables(
+            [self._read_file(previous_path), new_table],
+            promote_options="default",
+        )
+        return self._normalise_table(merged, spec)
 
     def _publish_partition(
-        self,
-        conn: sqlite3.Connection,
-        key: CacheKey,
-        spec: DatasetSpec,
-        key_id: int,
-        date_str: str,
-        merged: pa.Table,
+        self, ctx: _CommitContext, date_str: str, merged: pa.Table
     ) -> None:
         """Write one day's partition as a fresh generation and switch the catalog
         to it atomically: the new file is written, the previous active row is
         deactivated, and the new row is inserted, all inside the caller's open
         transaction, so readers never observe a partial switch."""
+        conn, key, spec, key_id = ctx.conn, ctx.key, ctx.spec, ctx.key_id
         generation = uuid.uuid4().hex
         path = self._partition_path(key, date_str, generation)
         byte_count, checksum, fingerprint = self._write_table(path, merged)
@@ -418,6 +540,83 @@ class ArrowIpcCache:
             ),
         )
 
+    def _commit_day(
+        self,
+        ctx: _CommitContext,
+        date_str: str,
+        new_table: pa.Table,
+        incoming_digest: str,
+        incoming_fingerprint: str | None,
+    ) -> None:
+        """Prepare-and-publish one day partition inside the caller's transaction."""
+        conn, key_id = ctx.conn, ctx.key_id
+        previous = self._active_partition_row(conn, key_id, date_str)
+        previous_path = None
+        if previous is not None:
+            prior_path = self.root / previous["path"]
+            if prior_path.exists():
+                previous_path = prior_path
+        if self._should_skip(
+            previous, previous_path, incoming_fingerprint, incoming_digest
+        ):
+            return
+        if previous is not None and previous_path is None:
+            self._withdraw_lost_day_coverage(ctx, date_str)
+        merged = (
+            self._merge_with_previous(previous_path, new_table, ctx.spec)
+            if previous_path is not None
+            else new_table
+        )
+        self._publish_partition(ctx, date_str, merged)
+        if previous is None:
+            return
+        if previous_path is None:
+            # The old row's file was already confirmed absent, so the deactivated
+            # record is dead history: prune it now instead of leaving it for the
+            # maintenance sweep.
+            conn.execute("DELETE FROM data_files WHERE id=?", (previous["id"],))
+        else:
+            ctx.orphaned.append(_OrphanedFile(int(previous["id"]), previous_path))
+
+    def _record_coverage(
+        self,
+        ctx: _CommitContext,
+        ranges: list[
+            tuple[datetime | pd.Timestamp | str, datetime | pd.Timestamp | str]
+        ],
+        fresh_until: datetime | pd.Timestamp | str | None,
+        normal: pa.Table | None,
+    ) -> None:
+        """Insert all declared covered ranges (outcome-aware), then coalesce."""
+        conn, key_id = ctx.conn, ctx.key_id
+        expiry = self._ns(fresh_until) if fresh_until is not None else None
+        outcome = "data" if normal is not None else "empty"
+        conn.executemany(
+            "INSERT INTO coverage_segments(key_id, start_ns, end_ns, fresh_until_ns, outcome) VALUES (?, ?, ?, ?, ?)",
+            [
+                (key_id, self._ns(start), self._ns(end), expiry, outcome)
+                for start, end in ranges
+            ],
+        )
+        self._coalesce_coverage(conn, key_id)
+
+    @staticmethod
+    def _unlink_orphaned(
+        conn: sqlite3.Connection, orphaned: list[_OrphanedFile]
+    ) -> None:
+        """Unlink superseded generation files after commit; drop rows only on
+        confirmed success."""
+        for file_id, path in orphaned:
+            try:
+                path.unlink()
+                # The old file is confirmed gone: its inactive catalog row is dead
+                # history and is dropped with it, so supersede does not accumulate
+                # dead records. On unlink failure the row stays, so the
+                # maintenance sweep can retry the remove later.
+                conn.execute("DELETE FROM data_files WHERE id=?", (file_id,))
+            except OSError:
+                continue
+
     def commit_timeseries(
         self,
         key: CacheKey,
@@ -443,137 +642,49 @@ class ArrowIpcCache:
         # day, and build each day's table. This pandas-heavy work is the
         # dominant per-partition cost, so it runs without holding the
         # single-writer lock to let concurrent writers overlap it.
-        day_groups: list[tuple[str, pa.Table, str]] = []
-        if normal is not None:
-            frame = self._table_to_frame(normal)
-            # The normalized column is already tz-aware; grouping by its UTC
-            # calendar day gives the immutable per-day partition bucketing.
-            for date, group in frame.groupby(
-                frame[spec.timestamp_column].dt.strftime("%Y-%m-%d"), sort=False
-            ):
-                new_table = pa.Table.from_pandas(group, preserve_index=False)
-                day_groups.append(
-                    (str(date), new_table, self._content_digest(new_table))
-                )
+        day_groups = self._build_day_groups(normal, spec)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             key_id = self._key_id(conn, key)
-            orphaned: list[tuple[int, Path]] = []
+            orphaned: list[_OrphanedFile] = []
+            ctx = _CommitContext(conn, key, spec, key_id, orphaned)
             for date_str, new_table, incoming_digest in day_groups:
-                previous = self._active_partition_row(conn, key_id, date_str)
-                if previous is not None and (self.root / previous["path"]).exists():
-                    previous_path = self.root / previous["path"]
-                else:
-                    previous_path = None
-                # Idempotent skip (re-checked under the lock): rewrite nothing
-                # when the replacement would be byte-identical — the active
-                # partition file is present, its schema fingerprint matches the
-                # incoming schema, and its content digest equals the incoming
-                # table's. Content equality (not range coverage) is the gate:
-                # coverage records that a fetch range was sorted successfully,
-                # not which rows it returned, so it can never authorize
-                # skipping rows a partition does not contain. A covered-but-
-                # missing partition is NOT skipped, so it is rewritten rather
-                # than reading empty. Legacy rows with a NULL digest never
-                # match and always rewrite until re-published.
-                if (
-                    previous is not None
-                    and previous_path is not None
-                    and previous["schema_fingerprint"] == incoming_fingerprint
-                    and previous["content_digest"] == incoming_digest
-                ):
-                    continue
-                if previous is not None and previous_path is None:
-                    # The day's file was lost (deleted or validated away), so
-                    # this replacement contains only the incoming rows. Withdraw
-                    # only the lost day's portion of each overlapping data
-                    # segment: ranges that also cover healthy neighbor days
-                    # (a single fetch spans many days' partitions) must keep
-                    # their coverage for those days. Segments are re-inserted
-                    # without the lost-day intersection, preserving freshness;
-                    # the final coalesce re-merges any adjacency.
-                    day_start_ns = self._ns(
-                        pd.Timestamp(datetime.fromisoformat(date_str), tz="UTC")
-                    )
-                    day_end_ns = day_start_ns + 86_400_000_000_000 - 1
-                    lost = conn.execute(
-                        """SELECT id, start_ns, end_ns, fresh_until_ns
-                           FROM coverage_segments WHERE key_id=? AND outcome='data'
-                           AND start_ns <= ? AND end_ns >= ?""",
-                        (key_id, day_end_ns, day_start_ns),
-                    ).fetchall()
-                    for lost_row in lost:
-                        seg_start = int(lost_row["start_ns"])
-                        seg_end = int(lost_row["end_ns"])
-                        fresh = lost_row["fresh_until_ns"]
-                        conn.execute(
-                            "DELETE FROM coverage_segments WHERE id=?",
-                            (lost_row["id"],),
-                        )
-                        if seg_start < day_start_ns:
-                            conn.execute(
-                                """INSERT INTO coverage_segments(
-                                   key_id, start_ns, end_ns, fresh_until_ns, outcome)
-                                   VALUES (?, ?, ?, ?, 'data')""",
-                                (
-                                    key_id,
-                                    seg_start,
-                                    min(seg_end, day_start_ns - 1),
-                                    fresh,
-                                ),
-                            )
-                        if seg_end > day_end_ns:
-                            conn.execute(
-                                """INSERT INTO coverage_segments(
-                                   key_id, start_ns, end_ns, fresh_until_ns, outcome)
-                                   VALUES (?, ?, ?, ?, 'data')""",
-                                (
-                                    key_id,
-                                    max(seg_start, day_end_ns + 1),
-                                    seg_end,
-                                    fresh,
-                                ),
-                            )
-                if previous_path is not None:
-                    merged = self._normalise_table(
-                        pa.concat_tables(
-                            [self._read_file(previous_path), new_table],
-                            promote_options="default",
-                        ),
-                        spec,
-                    )
-                else:
-                    merged = new_table
-                self._publish_partition(conn, key, spec, key_id, date_str, merged)
-                if previous is not None and previous_path is None:
-                    # The old row's file was already confirmed absent, so the
-                    # deactivated record is dead history: prune it now instead
-                    # of leaving it for the maintenance sweep.
-                    conn.execute("DELETE FROM data_files WHERE id=?", (previous["id"],))
-                if previous is not None and previous_path is not None:
-                    orphaned.append((int(previous["id"]), previous_path))
-            expiry = self._ns(fresh_until) if fresh_until is not None else None
-            outcome = "data" if normal is not None else "empty"
-            conn.executemany(
-                "INSERT INTO coverage_segments(key_id, start_ns, end_ns, fresh_until_ns, outcome) VALUES (?, ?, ?, ?, ?)",
-                [
-                    (key_id, self._ns(start), self._ns(end), expiry, outcome)
-                    for start, end in ranges
-                ],
-            )
-            self._coalesce_coverage(conn, key_id)
+                self._commit_day(
+                    ctx, date_str, new_table, incoming_digest, incoming_fingerprint
+                )
+            self._record_coverage(ctx, ranges, fresh_until, normal)
             conn.commit()
-            for file_id, path in orphaned:
-                try:
-                    path.unlink()
-                    # The old file is confirmed gone: its inactive catalog row is
-                    # dead history and is dropped with it, so supersede does not
-                    # accumulate dead records. On unlink failure the row stays,
-                    # so the maintenance sweep can retry the remove later.
-                    conn.execute("DELETE FROM data_files WHERE id=?", (file_id,))
-                except OSError:
-                    continue
+            self._unlink_orphaned(conn, orphaned)
             conn.commit()
+
+    # ----------------------------------------------------------------- reads
+    def missing_ranges(
+        self,
+        key: CacheKey,
+        start: datetime | pd.Timestamp | str,
+        end: datetime | pd.Timestamp | str,
+        outcomes: Iterable[str] = ("data", "empty"),
+    ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+        start_ns, end_ns = self._ns(start), self._ns(end)
+        with self._connect() as conn:
+            key_id = self._key_id(conn, key, create=False)
+            if key_id is None:
+                return [(from_ns(start_ns), from_ns(end_ns))]
+            now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
+            rows = self._covered_segments(conn, key_id, now_ns, outcomes)
+        return [
+            (from_ns(gap_start), from_ns(gap_end))
+            for gap_start, gap_end in self._coverage_gaps(rows, start_ns, end_ns)
+        ]
+
+    def is_covered(
+        self,
+        key: CacheKey,
+        start: datetime | pd.Timestamp | str,
+        end: datetime | pd.Timestamp | str,
+        outcomes: Iterable[str] = ("data", "empty"),
+    ) -> bool:
+        return not self.missing_ranges(key, start, end, outcomes=outcomes)
 
     def _collect_active_span(
         self, key_id: int, start_ns: int, end_ns: int
@@ -591,7 +702,7 @@ class ArrowIpcCache:
             "SELECT path FROM data_files WHERE key_id=? AND active=1 "
             "AND max_ts_ns >= ? AND min_ts_ns <= ? ORDER BY partition_date"
         )
-        for _attempt in range(3):
+        for _attempt in range(_RACE_RESYNC_ATTEMPTS):
             with self._connect() as conn:
                 rows = conn.execute(query, (key_id, start_ns, end_ns)).fetchall()
             tables: list[pa.Table] = []
@@ -663,6 +774,7 @@ class ArrowIpcCache:
             self.is_covered(key, start, end),
         )
 
+    # ------------------------------------------------------------- references
     def put_reference(
         self,
         key: CacheKey,
@@ -710,6 +822,7 @@ class ArrowIpcCache:
         path = self.root / row["path"]
         return self._read_file(path) if path.exists() else None
 
+    # ---------------------------------------------------------- maintenance/GC
     def clear(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -719,7 +832,25 @@ class ArrowIpcCache:
             with contextlib.suppress(OSError):
                 path.unlink()
 
-    def reclaim_inactive_files(self, older_than: float = 24 * 3600) -> int:
+    def cleanup_temporary_files(self, older_than: float = _TMP_CLEANUP_AGE) -> int:
+        """Remove temp files older than *older_than* seconds (default 1 hour).
+
+        Only stale tmps are targeted so a concurrent writer's fresh in-flight
+        tmp is never deleted mid-write — the delete-everything behavior caused
+        a rename race with an active writer on a shared catalog.
+        """
+        removed = 0
+        cutoff = time.time() - older_than
+        for path in self.root.rglob("*.tmp"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def reclaim_inactive_files(self, older_than: float = _INACTIVE_RECLAIM_AGE) -> int:
         """Reclaim inactive generations whose files are gone or stale and drop
         their catalog rows, so disk and catalog converge to the active set.
 
@@ -761,24 +892,6 @@ class ArrowIpcCache:
                 conn.commit()
         return removed
 
-    def cleanup_temporary_files(self, older_than: float = 3600) -> int:
-        """Remove temp files older than *older_than* seconds (default 1 hour).
-
-        Only stale tmps are targeted so a concurrent writer's fresh in-flight
-        tmp is never deleted mid-write — the delete-everything behavior caused
-        a rename race with an active writer on a shared catalog.
-        """
-        removed = 0
-        cutoff = time.time() - older_than
-        for path in self.root.rglob("*.tmp"):
-            try:
-                if path.stat().st_mtime < cutoff:
-                    path.unlink()
-                    removed += 1
-            except OSError:
-                continue
-        return removed
-
     def validate(self) -> list[str]:
         """Return invalid active file paths and deactivate them in the catalog."""
         bad: list[str] = []
@@ -800,6 +913,7 @@ class ArrowIpcCache:
             conn.commit()
         return bad
 
+    # --------------------------------------------------------------- stats/purge
     @staticmethod
     def _summarize(row: sqlite3.Row) -> dict[str, int | float]:
         """Public stats shape for one aggregate catalog row."""

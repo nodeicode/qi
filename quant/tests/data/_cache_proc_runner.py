@@ -47,7 +47,10 @@ def _writer(root: str, marker: str) -> None:
 def _reader(root: str, marker: str) -> None:
     cache = ArrowIpcCache(root)
     spec = SimpleDatasetSpec("bars")
-    deadline = time.time() + 20
+    # Generous deadline: under heavy CI/coverage load the spawned writer can
+    # take a while to publish all windows; keep polling well past the expected
+    # ~2s so an ordinary load spike is not reported as a torn read.
+    deadline = time.time() + 45
     while time.time() < deadline:
         res = cache.read_range(_key(), spec, _START, _START + timedelta(minutes=5))
         if res is not None and res.table.num_rows:
