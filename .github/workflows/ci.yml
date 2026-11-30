@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Lint + Test
+  verify:
+    name: Verify (lint / types / tests)
     runs-on: ubuntu-latest
 
     steps:
@@ -37,6 +37,13 @@ jobs:
 
       - name: Ruff format
         run: uv run ruff format --check .
+
+      - name: Type check (ty)
+        # ty checks unannotated function bodies by default (like mypy
+        # --check-untyped-defs); scoped to production source so the strict
+        # gate verifies the primitives, not test scaffolding.
+        working-directory: quant
+        run: uv run ty check src/quant
 
       - name: Run tests
         # The runner (quant/tests/_runner.py) runs the engine/data/backtest

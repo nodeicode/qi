@@ -43,6 +43,7 @@ from quant.data.subscription import Subscription
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
     BacktestExecutionClient,
+    DataSourceProtocol,
     registered_venues,
     venue_by_name,
     venue_registered,
@@ -250,7 +251,7 @@ class Backtester(BaseBacktester):
             for idx in frame.index:
                 ts = to_utc_naive(pd.Timestamp(idx))
                 if ts >= start:
-                    stamps.add(ts)
+                    stamps.add(pd.Timestamp(ts))
         return sorted(stamps)
 
     def _simulate(self) -> None:
@@ -271,7 +272,7 @@ class Backtester(BaseBacktester):
         for sub, frame in self._sub_frames:
             data_handler.seed(sub, frame)
         self.engine.data_handler = cast("DataHandlerProtocol", data_handler)
-        self._venue.data_source = data_handler
+        self._venue.data_source = cast("DataSourceProtocol", data_handler)
         self._venue.execution_client = self._build_execution_client()
 
         for ts in self._timeline():

@@ -253,8 +253,10 @@ class BacktestExecutionClient:
             return None
         key = (order.venue, order.instrument.symbol)
         existing = self.portfolio.position(*key)
+        # Pre-close facts captured before the fill mutates the position; None
+        # only when there was no open position (and never settled below).
+        pre: tuple | None = None
         if existing is not None:
-            # Capture pre-close facts before the fill mutates the position.
             pre = (
                 existing.entry_time,
                 existing.entry_price,

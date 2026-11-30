@@ -134,13 +134,14 @@ prerelease = "if-necessary"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v --tb=short --cov=quant --cov-branch --cov-report=term-missing --cov-report=html:htmlcov --cov-fail-under=60 --import-mode=importlib"
+addopts = "-v --tb=short --cov=quant --cov-branch --cov-report=term-missing --cov-report=html:htmlcov --cov-fail-under=78 --import-mode=importlib"
 
 # NOTE: quant/strategies/ is intentionally excluded from coverage.
 # Strategy modules compose utilities and ML primitives that are individually
 # tested; correctness is validated end-to-end via rigorous walk-forward
 # backtests rather than unit tests.
-# TODO(public): raise coverage gate toward 90% as src coverage is rebuilt once we have a critical mass of tests there.
+# Coverage gate: 78% today, tracked toward 90% as the decision primitives'
+# error/warm paths (core.engine, venue/live branches) gain tests.
 [tool.coverage.report]
 omit = ["*/strategies/*", "*/tests/*", "*/utils/*", "*/data/*", "*/backtest/*"]
 

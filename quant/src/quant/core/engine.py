@@ -265,7 +265,7 @@ class TradingEngine:
         if get_data is None:
             return pd.DataFrame()
         try:
-            window = get_data(sub, start, end)  # ty: ignore[no-untyped-call]
+            window = get_data(sub, start, end)
         except Exception as e:  # pragma: no cover - defensive boundary
             self._log.exception(
                 "[%s] data source error serving %s: %s",
