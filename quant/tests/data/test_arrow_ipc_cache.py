@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 import pyarrow as pa
@@ -100,6 +101,9 @@ def test_validation_deactivates_corrupted_active_file(tmp_path) -> None:
     res = cache.read_range(_key(), spec, start, start + timedelta(minutes=2))
     assert res is not None
     assert res.table.num_rows == 0
+    # A deactivated partition with data-outcome coverage is a miss, never an
+    # empty result marked covered (callers must fetch, not serve loss).
+    assert res.covered is False
 
 
 def test_outcome_aware_coverage(tmp_path) -> None:
@@ -646,6 +650,12 @@ def test_property_committed_rows_never_silently_dropped(tmp_path) -> None:
                 f"step {step}: rows {sorted(t.isoformat() for t in missing)} "
                 f"missing from covered read"
             )
+            # Nothing extra either: a partition must contain exactly the rows
+            # committed for it since its last loss (no leaked neighbor rows).
+            stray = got - marked
+            assert not stray, (
+                f"step {step}: unexpected rows {sorted(t.isoformat() for t in stray)}"
+            )
 
 
 def test_content_digest_and_commit_distinguish_dictionary_values(tmp_path) -> None:
@@ -739,3 +749,26 @@ def test_stock_get_missing_partition_propagates_miss(tmp_path) -> None:
     empty_cache.update_coverage("SPY", "1m", start, end)  # empty outcome
     df = empty_cache.get("SPY", start, end, "1m")
     assert df is not None and df.empty  # empty-covered is a legit empty, not a miss
+
+
+def test_cross_process_shared_root_concurrent_reads(tmp_path) -> None:
+    """Two OS processes sharing one cache root: readers observe only committed
+    data while the writer publishes — the machine-level shared root is safe
+    across checkouts, not just across threads."""
+    import subprocess
+    import sys as _sys
+
+    marker = tmp_path / "writer.done"
+    runner = Path(__file__).resolve().parent / "_cache_proc_runner.py"
+    repo_root = str(Path(__file__).resolve().parents[3])
+    cmds = [
+        [_sys.executable, str(runner), "writer", str(tmp_path), str(marker)],
+        [_sys.executable, str(runner), "reader", str(tmp_path), str(marker)],
+    ]
+    procs = [subprocess.Popen(cmd, cwd=repo_root) for cmd in cmds]  # noqa: S603 — argv list, no shell
+    writer_rc = procs[0].wait(timeout=60)
+    reader_rc = procs[1].wait(timeout=60)
+    assert writer_rc == 0, "writer process failed"
+    assert reader_rc == 0, (
+        "reader observed torn or inconsistent data while the writer published"
+    )

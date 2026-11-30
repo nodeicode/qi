@@ -545,6 +545,11 @@ class ArrowIpcCache:
                 else:
                     merged = new_table
                 self._publish_partition(conn, key, spec, key_id, date_str, merged)
+                if previous is not None and previous_path is None:
+                    # The old row's file was already confirmed absent, so the
+                    # deactivated record is dead history: prune it now instead
+                    # of leaving it for the maintenance sweep.
+                    conn.execute("DELETE FROM data_files WHERE id=?", (previous["id"],))
                 if previous is not None and previous_path is not None:
                     orphaned.append((int(previous["id"]), previous_path))
             expiry = self._ns(fresh_until) if fresh_until is not None else None
@@ -630,7 +635,15 @@ class ArrowIpcCache:
             # observes the settled, fully-published state.
             return CacheRead(self._empty_like(), False)
         if not tables:
-            return CacheRead(self._empty_like(), self.is_covered(key, start, end))
+            # No partition materialized: only a span whose coverage is entirely
+            # empty-outcome is a legitimate covered empty (a no-quote day never
+            # writes a file). If data-outcome coverage exists without any file
+            # (e.g. a partition validate() deactivated), this is a miss, not a
+            # covered empty — never serve loss as an empty cache hit.
+            return CacheRead(
+                self._empty_like(),
+                self.is_covered(key, start, end, outcomes=("empty",)),
+            )
         table = pa.concat_tables(tables, promote_options="default")
         frame = self._table_to_frame(table)
         ts = pd.to_datetime(frame[spec.timestamp_column], utc=True)
