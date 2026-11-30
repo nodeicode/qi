@@ -5,7 +5,6 @@ import threading
 import time
 import warnings
 from collections import deque
-from datetime import UTC
 from pathlib import Path
 from typing import ClassVar
 
@@ -14,9 +13,7 @@ import pandas as pd
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.requests import (
-    OptionBarsRequest,
     StockBarsRequest,
-    StockSnapshotRequest,
 )
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
@@ -1141,72 +1138,6 @@ class AlpacaDataHandler:
         else:
             self._cache.clear_cache()
 
-    def get_option_history(
-        self, symbol: str, start_dt, end_dt, interval: str = "1m"
-    ) -> pd.DataFrame:
-        """
-        Fetch historical bars for a known OCC symbol.
-        """
-        try:
-            timeframe = self._map_interval_to_timeframe(interval)
-
-            req_start = (
-                pd.to_datetime(start_dt).to_pydatetime()
-                if isinstance(start_dt, (str, pd.Timestamp))
-                else start_dt
-            )
-            req_end = (
-                pd.to_datetime(end_dt).to_pydatetime()
-                if isinstance(end_dt, (str, pd.Timestamp))
-                else end_dt
-            )
-
-            if req_start.tzinfo is None:
-                req_start = req_start.replace(tzinfo=UTC)
-            if req_end.tzinfo is None:
-                req_end = req_end.replace(tzinfo=UTC)
-
-            req = OptionBarsRequest(
-                symbol_or_symbols=[symbol],
-                timeframe=timeframe,
-                start=req_start,
-                end=req_end,
-            )
-
-            bars_dict = self.option_historical_client.get_option_bars(req)
-            if symbol not in bars_dict or len(bars_dict[symbol]) == 0:
-                return pd.DataFrame()
-
-            bar_list = bars_dict[symbol]
-            data = [
-                {
-                    "timestamp": bar.timestamp,
-                    "open": bar.open,
-                    "high": bar.high,
-                    "low": bar.low,
-                    "close": bar.close,
-                    "volume": bar.volume,
-                }
-                for bar in bar_list
-            ]
-
-            df = pd.DataFrame(data)
-            df = df.set_index("timestamp")
-            df = df.sort_index()
-
-            # Synthesize mid/bid/ask
-            df["mid"] = (df["high"] + df["low"]) / 2.0
-            spread_pct = 0.05
-            spread = df["mid"] * spread_pct
-            df["bid"] = df["mid"] - spread / 2.0
-            df["ask"] = df["mid"] + spread / 2.0
-
-            return df
-
-        except Exception as e:
-            self.logger.error("Error fetching option history for %s: %s", symbol, e)
-            return pd.DataFrame()
-
     def get_option_expirations(
         self, ticker: str, exp_gte: str, exp_lte: str, limit: int = 10
     ) -> list[str]:
@@ -1242,58 +1173,3 @@ class AlpacaDataHandler:
         except Exception as e:
             self.logger.warning("Alpaca expiration lookup failed for %s: %s", ticker, e)
         return []
-
-    def get_latest_stock_quotes(self, symbols: list) -> pd.DataFrame:
-        """
-        Fetches latest stock snapshots (price/bid/ask) for a list of symbols.
-        Returns a DataFrame indexed by Symbol with columns ['bid', 'ask', 'mid', 'price'].
-        """
-        if not symbols:
-            return pd.DataFrame()
-
-        try:
-            req = StockSnapshotRequest(symbol_or_symbols=symbols)
-            snapshots = self.stock_client.get_stock_snapshot(req)
-
-            data = []
-            for symbol, snap in snapshots.items():
-                price = 0.0
-                bid = 0.0
-                ask = 0.0
-
-                # Check for latest trade
-                if snap.latest_trade:
-                    price = snap.latest_trade.price
-
-                # Check for latest quote
-                if snap.latest_quote:
-                    bid = snap.latest_quote.bid_price
-                    ask = snap.latest_quote.ask_price
-
-                # Fallback if quote is zero/missing but we have a trade price
-                if bid == 0 and price > 0:
-                    bid = price
-                if ask == 0 and price > 0:
-                    ask = price
-
-                mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else price
-
-                if mid > 0 or price > 0:
-                    data.append(
-                        {
-                            "symbol": symbol,
-                            "price": price,
-                            "bid": bid,
-                            "ask": ask,
-                            "mid": mid,
-                        }
-                    )
-
-            df = pd.DataFrame(data)
-            if not df.empty:
-                df = df.set_index("symbol")
-            return df
-
-        except Exception as e:
-            self.logger.error("Error fetching stock snapshots: %s", e)
-            return pd.DataFrame()
