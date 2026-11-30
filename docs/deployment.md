@@ -93,6 +93,7 @@ QI_CONFIG_BACKEND=ssm QI_AWS_REGION=us-east-1 python run_trader.py
 | `QI_CONFIG_JSON` | inline JSON config for the env backend |
 | `QI_AWS_REGION` | SSM region override (default: IMDS) |
 | `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Alpaca credentials (paper or live) |
+| `QI_CACHE_DIR` | Override the machine-level market-data cache root (default `~/.qi/cache` on POSIX, `%LOCALAPPDATA%/qi/cache` on Windows) |
 
 ## Security
 

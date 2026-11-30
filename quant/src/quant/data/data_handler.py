@@ -33,6 +33,7 @@ from quant.utils.time import (
 )
 
 from ._times import assert_canonical_index, parse_naive_utc
+from .cache.paths import resolve_cache_root
 from .cache.stock import StockDataCache
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
@@ -89,8 +90,10 @@ class AlpacaDataHandler:
     ):
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
         if cache_dir is None:
-            # Default to quant/data/data_cache
-            cache_dir = str(Path(__file__).resolve().parent / "data_cache")
+            # Default to the machine-level cache root shared by all checkouts:
+            # QI_CACHE_DIR env override, else ~/.qi/cache — never inside the
+            # repository checkout, so worktrees/clones share one populated cache.
+            cache_dir = str(resolve_cache_root())
 
         self.provider = provider
 
@@ -168,8 +171,12 @@ class AlpacaDataHandler:
             secret_key=os.getenv("ALPACA_API_SECRET", ""),
         )
 
-        # Initialize StockDataCache
-        self._cache = StockDataCache(cache_dir=cache_dir, verbose=True)
+        # Initialize StockDataCache; the provider is part of the cache identity
+        # so an Alpaca-populated cache can never satisfy a Databento request
+        # (and vice versa) from the shared machine-level root.
+        self._cache = StockDataCache(
+            cache_dir=cache_dir, provider=self.provider, verbose=True
+        )
 
         # Rate Limiting
         self.rate_limit_per_min = rate_limit_per_min
@@ -871,8 +878,21 @@ class AlpacaDataHandler:
                 )
 
                 if not needs_head and not needs_tail:
-                    # Fully covered
+                    # Fully covered: the cache read may still come back as a
+                    # miss (every retry raced a concurrent supersede, or the
+                    # day's partition is missing) — fetch and re-cache instead
+                    # of serving empty as a covered cache hit.
                     df = self._cache.get(ticker, start_dt, end_dt, cache_interval)
+                    if df is None:
+                        df = self._fetch_api_data(
+                            ticker,
+                            start,
+                            end,
+                            interval,
+                            adjustment,
+                            use_cache=True,
+                            cache_interval=cache_interval,
+                        )
                     if df is None:
                         df = pd.DataFrame()
                     if not df.empty:

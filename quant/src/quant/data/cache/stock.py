@@ -25,16 +25,18 @@ class StockCacheStats(TypedDict):
 class StockDataCache:
     """Supported stock cache API; handlers keep this facade private."""
 
-    def __init__(self, cache_dir: str, verbose: bool = False) -> None:
+    def __init__(
+        self, cache_dir: str, provider: str = "alpaca", verbose: bool = False
+    ) -> None:
         del verbose
+        self._provider = provider
         self._engine = ArrowIpcCache(cache_dir)
 
-    @staticmethod
-    def _key(ticker: str, interval: str) -> CacheKey:
+    def _key(self, ticker: str, interval: str) -> CacheKey:
         adjustment = "raw" if interval.endswith("_raw") else "all"
         return CacheKey.build(
             "stock_bars",
-            "market",
+            self._provider,
             "stock",
             {"symbol": ticker.upper()},
             interval.removesuffix("_raw"),
@@ -46,7 +48,7 @@ class StockDataCache:
     ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
         key = self._key(ticker, interval)
         with self._engine._connect() as conn:
-            key_id = self._engine._existing_key_id(conn, key)
+            key_id = self._engine._key_id(conn, key, create=False)
             if key_id is None:
                 return None, None
             row = conn.execute(
@@ -67,8 +69,23 @@ class StockDataCache:
     def get(
         self, ticker: str, start: datetime, end: datetime, interval: str
     ) -> pd.DataFrame | None:
-        result = self._engine.read_range(self._key(ticker, interval), _BARS, start, end)
-        return table_to_frame(result.table) if result is not None else None
+        key = self._key(ticker, interval)
+        result = self._engine.read_range(key, _BARS, start, end)
+        if result is not None and not result.covered and result.table.num_rows == 0:
+            # The read raced a concurrent supersede (a consistent snapshot could
+            # not be opened), so it reports empty + not-covered and must not be
+            # served as cached data. Retry once: the writer's replacement is
+            # fully published by then, and a settled read returns immediately.
+            result = self._engine.read_range(key, _BARS, start, end)
+        if result is None:
+            return None
+        if not result.covered and result.table.num_rows == 0:
+            # No rows materialized and no covered claim (the day's partition is
+            # missing, or every retry raced): propagate a miss so callers fetch
+            # instead of serving empty as cached data. A legitimate
+            # empty-outcome window reads covered=True and keeps its empty frame.
+            return None
+        return table_to_frame(result.table)
 
     def get_superset(
         self, ticker: str, start: datetime, end: datetime, interval: str
