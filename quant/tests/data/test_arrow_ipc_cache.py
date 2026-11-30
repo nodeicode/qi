@@ -714,3 +714,28 @@ def test_concurrent_constructors_migrate_legacy_catalog_once(tmp_path) -> None:
     with caches[0]._connect() as conn:
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(data_files)")]
     assert "content_digest" in columns
+
+
+def test_stock_get_missing_partition_propagates_miss(tmp_path) -> None:
+    """A read that cannot materialize covered rows must surface as a miss
+    (None) through the facade, never an empty frame a consumer serves as a
+    cache hit; a legitimately empty-covered window stays an empty frame."""
+    from quant.data.cache.stock import StockDataCache
+
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+
+    cache = StockDataCache(str(tmp_path))
+    frame = pd.DataFrame(
+        {"close": [1.0, 2.0, 3.0]},
+        index=pd.date_range("2025-01-02 14:30", periods=3, freq="min", tz="UTC"),
+    )
+    cache.put("SPY", start, end, "1m", frame)
+    for p in cache._engine.data_dir.rglob("*.arrow"):
+        p.unlink()
+    assert cache.get("SPY", start, end, "1m") is None  # raced/missing => miss
+
+    empty_cache = StockDataCache(str(tmp_path / "empty"))
+    empty_cache.update_coverage("SPY", "1m", start, end)  # empty outcome
+    df = empty_cache.get("SPY", start, end, "1m")
+    assert df is not None and df.empty  # empty-covered is a legit empty, not a miss

@@ -878,8 +878,21 @@ class AlpacaDataHandler:
                 )
 
                 if not needs_head and not needs_tail:
-                    # Fully covered
+                    # Fully covered: the cache read may still come back as a
+                    # miss (every retry raced a concurrent supersede, or the
+                    # day's partition is missing) — fetch and re-cache instead
+                    # of serving empty as a covered cache hit.
                     df = self._cache.get(ticker, start_dt, end_dt, cache_interval)
+                    if df is None:
+                        df = self._fetch_api_data(
+                            ticker,
+                            start,
+                            end,
+                            interval,
+                            adjustment,
+                            use_cache=True,
+                            cache_interval=cache_interval,
+                        )
                     if df is None:
                         df = pd.DataFrame()
                     if not df.empty:

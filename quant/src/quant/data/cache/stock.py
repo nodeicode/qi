@@ -77,7 +77,15 @@ class StockDataCache:
             # served as cached data. Retry once: the writer's replacement is
             # fully published by then, and a settled read returns immediately.
             result = self._engine.read_range(key, _BARS, start, end)
-        return table_to_frame(result.table) if result is not None else None
+        if result is None:
+            return None
+        if not result.covered and result.table.num_rows == 0:
+            # No rows materialized and no covered claim (the day's partition is
+            # missing, or every retry raced): propagate a miss so callers fetch
+            # instead of serving empty as cached data. A legitimate
+            # empty-outcome window reads covered=True and keeps its empty frame.
+            return None
+        return table_to_frame(result.table)
 
     def get_superset(
         self, ticker: str, start: datetime, end: datetime, interval: str
