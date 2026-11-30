@@ -1,6 +1,7 @@
 # Security Policy
 
-Qi is a public, MIT-licensed SDK. It is a read-only foundation: the live
+Qi is a public SDK under the PolyForm Internal Use License 1.0.0. It is a
+read-only foundation: the live
 trading deployment (credentials, EC2, SSM) lives in a private superset that is
 not part of this repository.
 

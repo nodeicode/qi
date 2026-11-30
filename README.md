@@ -1,6 +1,6 @@
 <p align="center"><strong>Qi</strong> — <em>Quantitative Intelligence</em> primitives to model, research, and deploy mathematical rules in open markets.</p>
 
-Qi is a lean, boring-Python SDK for quantitative research → backtest → paper → live, with a single decision pipeline shared byte-for-byte across environments so research results are truthful previews of live behavior *(research/live parity by construction, not by duplication)*.
+Qi is a lean, boring-Python SDK for quantitative research → backtest → paper → live, with a single decision pipeline shared byte-for-byte across environments so research results are truthful previews of live behavior _(research/live parity by construction, not by duplication)_.
 
 It is the opposite of a heavyweight trading framework: no platform, no event-loop kernel, no internal message bus, no async-first core. Protocol-based seams — a strategy is one file + one registry line; a venue wires data + session + execution into one swappable unit; a portfolio is a position state machine — with sensible defaults (Alpaca, local config, pure-pandas) so the baseline install needs **zero** system dependencies and **zero** cloud.
 
@@ -67,10 +67,11 @@ src/quant/            # the SDK — one distribution
 - **Add an executor / asset class** → one executor pair (backtest + live) behind the same interface.
 - **Add a strategy pack** → register via the `quant.strategies` entry-point group; no fork.
 
-## Status
-
-Qi is the public foundation cut from a private production superset (the private alpha and options/IC machinery stay private). Equity-first: futures/options paths are documented seams, not shipped v1. Building in public — watch for portfolio primitives, venue backends, and the agent-context docs.
-
 ## License
 
-MIT
+Qi is licensed under the **PolyForm Internal Use License 1.0.0** — see [LICENSE](LICENSE) for full terms.
+
+- **Allowed:** Clone, modify, backtest, and trade live for your own personal or internal business operations.
+- **Not allowed:** Reselling, redistributing, bundling into commercial products, or offering Qi as a hosted service/SaaS.
+
+For commercial redistribution or licensing inquiries, contact `lohitaryan20@gmail.com`.

@@ -4,7 +4,7 @@ For human contributors **and** AI agents. Read this before changing anything.
 
 ## 0. What this repo is
 
-**Qi** (`nodeicode/qi`, public, MIT) is a lean, boring-Python SDK for
+**Qi** (`nodeicode/qi`, public, PolyForm Internal Use 1.0.0) is a lean, boring-Python SDK for
 quantitative research → backtest → paper → live. One decision pipeline
 (`quant.core.engine.process_strategy`) runs byte-for-byte identically in
 backtest and live — only the executor differs — so research results are
