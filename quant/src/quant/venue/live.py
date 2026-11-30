@@ -70,10 +70,10 @@ class LiveExecutionClient:
     def __init__(
         self,
         *,
-        venue=None,
+        venue: Any | None = None,  # noqa: ANN401 (duck Venue / id)
         clients: dict[str, Any] | None = None,
         strategies: list[Any] | None = None,
-        portfolio: Any | None = None,
+        portfolio: Any | None = None,  # noqa: ANN401 (duck portfolio collector)
         logger: logging.Logger | None = None,
         lock: threading.RLock | None = None,
         fill_resolver: Callable[[str, Order, Any], FillReport] | None = None,
@@ -98,7 +98,7 @@ class LiveExecutionClient:
         self,
         order: Order,
         *,
-        now=None,
+        now: datetime.datetime | None = None,
         cadence: str | None = None,
         reference_price: float | None = None,
     ) -> Fill | None:
@@ -146,7 +146,9 @@ class LiveExecutionClient:
         return self._reports.get(order_id)
 
     # ── Internals ─────────────────────────────────────────────────────────
-    def _gate_allows(self, order: Order, now) -> tuple[bool, str]:
+    def _gate_allows(
+        self, order: Order, now: datetime.datetime | None
+    ) -> tuple[bool, str]:
         """True when the venue session permits an entry at *now*.
 
         Fails closed: when the session lookup itself errors (calendar down),
@@ -174,7 +176,7 @@ class LiveExecutionClient:
         return True, ""
 
     def _place_and_reconcile(
-        self, order: Order, now, reference_price: float | None
+        self, order: Order, now: datetime.datetime | None, reference_price: float | None
     ) -> Fill:
         """Place the order on the broker and apply its reconciled fill."""
         client = self._client_for_order(order)
@@ -226,7 +228,7 @@ class LiveExecutionClient:
             self._portfolio.apply_fill(fill)
         return fill
 
-    def _submit_to_broker(self, order: Order, client: Any) -> str:
+    def _submit_to_broker(self, order: Order, client: Any) -> str:  # noqa: ANN401 (broker client)
         """Place the (market or limit) order; return the broker order id."""
         from alpaca.trading.requests import (  # heavy import — keep lazy
             LimitOrderRequest,
@@ -257,14 +259,14 @@ class LiveExecutionClient:
             )
         return order_id
 
-    def _client_for(self, strategy) -> Any | None:
+    def _client_for(self, strategy: Any) -> Any | None:  # noqa: ANN401 (duck strategy / client)
         """Broker client bound to *strategy*'s declared account, or None."""
         name = getattr(strategy, "client_name", None)
         if name is None:
             return None
         return self._clients.get(name)
 
-    def _client_for_order(self, order: Order) -> Any | None:
+    def _client_for_order(self, order: Order) -> Any | None:  # noqa: ANN401 (broker client)
         """Broker client for an order's declaring strategy (first-client fallback)."""
         if order.strategy is not None:
             for s in self._strategies:
@@ -279,7 +281,7 @@ class LiveExecutionClient:
         venue = self._venue_or_none()
         return getattr(venue, "id", "alpaca") if venue is not None else "alpaca"
 
-    def _venue_or_none(self):
+    def _venue_or_none(self) -> Any:  # noqa: ANN401 (duck Venue / id)
         """The live venue currently bound (swap-able for a session stub)."""
         return self.venue
 

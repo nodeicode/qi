@@ -68,7 +68,7 @@ class SSMConfigSource(BaseConfigSource):
         self._ssm: Any = None  # lazy boto3 SSM client
         self._cached_value: str | None = None
 
-    def _client(self) -> Any:
+    def _client(self) -> Any:  # noqa: ANN401 (lazy boto3 client)
         """Lazily create the boto3 SSM client (never at import time)."""
         if self._ssm is None:
             import boto3  # quant[ssm] extra; base install never needs it

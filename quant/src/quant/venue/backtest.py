@@ -86,7 +86,7 @@ class BacktestExecutionClient:
         starting_equity: float = 0.0,
         running_equity: float = 0.0,
         collateral_in_use: float = 0.0,
-        portfolio: Any = None,
+        portfolio: Any = None,  # noqa: ANN401 (duck portfolio collector)
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
@@ -140,7 +140,7 @@ class BacktestExecutionClient:
         return self._collateral_in_use
 
     @property
-    def _fill_config(self) -> Any:
+    def _fill_config(self) -> Any:  # noqa: ANN401 (duck config knobs)
         """Strategy config the fill path reads fill knobs from.
 
         The backtest fill path prices and clocks fills from strategy-owned
@@ -163,9 +163,9 @@ class BacktestExecutionClient:
         self,
         order: Order,
         *,
-        now=None,
+        now: pd.Timestamp | None = None,
         cadence: str | None = None,
-        reference_price=None,
+        reference_price: float | None = None,
     ) -> Fill | None:
         """Simulate a fill for *order*, or ``None`` when it cannot fill.
 
@@ -276,11 +276,12 @@ class BacktestExecutionClient:
         self,
         order: Order,
         fill: Fill,
-        pre,
+        pre: tuple | None,
         *,
         forced: bool,
     ) -> None:
         """Append one realized trade-log entry + update running equity."""
+        assert pre is not None  # only settled when a pre-close tuple exists
         entry_time, entry_price, qty, direction, signal = pre
         qty = float(qty or 0.0)
         if qty <= 0:
@@ -306,7 +307,7 @@ class BacktestExecutionClient:
         self.trade_log.append(trade)
         self._update_reason_stats(trade)
 
-    def _force_close(self, position) -> None:
+    def _force_close(self, position: Any) -> None:  # noqa: ANN401 (duck Position)
         """Close one open position at the last available tradable bar."""
         if self.df_manage.empty or self.portfolio is None:
             return
@@ -345,7 +346,7 @@ class BacktestExecutionClient:
         )
         self._apply_fill(order, fill)
 
-    def _instrument_for_symbol(self, symbol: str):
+    def _instrument_for_symbol(self, symbol: str) -> Any:  # noqa: ANN401 (Instrument | None)
         """Best-effort typed instrument for a symbol (venue-scoped)."""
         if not symbol:
             return None
@@ -371,7 +372,11 @@ class BacktestExecutionClient:
             self._force_close(pos)
 
     # ── Shared helpers ─────────────────────────────────────────────────────
-    def _slice_manage(self, start=None, end=None) -> pd.DataFrame:
+    def _slice_manage(
+        self,
+        start: str | pd.Timestamp | None = None,
+        end: str | pd.Timestamp | None = None,
+    ) -> pd.DataFrame:
         """Slice manage-resolution data for a time window."""
         if self.df_manage.empty:
             return self.df_manage
@@ -399,7 +404,7 @@ class BacktestVenue(BaseVenue):
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,
+        execution_client: Any = None,  # noqa: ANN401 (duck execution client)
         logger: logging.Logger | None = None,
         open_time: time = time(13, 30),
         close_time: time = time(20, 0),

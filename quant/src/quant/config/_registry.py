@@ -24,7 +24,7 @@ def register_source(name: str, factory: type[ConfigSource]) -> None:
     _REGISTRY[name] = factory
 
 
-def config_source_by_name(name: str, **overrides: Any) -> ConfigSource:
+def config_source_by_name(name: str, **overrides: Any) -> ConfigSource:  # noqa: ANN401 (backend kwargs)
     """Resolve a config backend by name (built-ins ``file``/``env``; ``ssm`` lazily)."""
     if name == "ssm" and "ssm" not in _REGISTRY:
         from quant.config.ssm import SSMConfigSource  # lazy: quant[ssm] extra

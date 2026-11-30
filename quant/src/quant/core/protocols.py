@@ -31,7 +31,9 @@ class StrategyProtocol(Protocol):
     subscriptions: list[Any]
     venue: str
 
-    def decide(self, events, portfolio) -> list[Any]: ...
+    # ``events`` and ``portfolio`` are the engine-injected author surfaces; a
+    # strategy types them locally, so the protocol keeps them structural.
+    def decide(self, events: Any, portfolio: Any) -> list[Any]: ...  # noqa: ANN401
 
 
 # The strategy-facing ``DataHandlerProtocol`` is the same get_data(subscription,

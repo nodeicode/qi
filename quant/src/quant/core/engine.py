@@ -24,9 +24,11 @@ from typing import Any
 
 import pandas as pd
 
+from quant.data.subscription import Subscription
 from quant.observability import MonitorEmit, Span, SpanName
 from quant.order import Order
 from quant.portfolio import Portfolio as _Portfolio
+from quant.portfolio.base import Fill
 from quant.strategies.base import (  # layering-ok (author items the engine routes)
     ExitIntent,
 )
@@ -50,7 +52,7 @@ def _is_daily_cadence(cadence: str) -> bool:
     return unit in {"d", "w", "m"}
 
 
-def _iso(value) -> str:
+def _iso(value: Any) -> str:  # noqa: ANN401 (lenient transcript/ISO normalizer)
     """Deterministic ISO string for transcript/tests (tz-naive or naive-UTC).
 
     Normalizes through the venue boundary helper, the only sanctioned tz
@@ -72,12 +74,14 @@ class Events:
     lone frame or, for a multi-subscription strategy, a dict keyed by symbol.
     """
 
-    def __init__(self, buffers: dict[str, pd.DataFrame]):
+    def __init__(self, buffers: dict[str, pd.DataFrame]) -> None:
         # ``buffers`` is the engine's per-symbol closed-bar cache (shared
         # reference) so manage-only ticks read the last served frame.
         self._buffers = buffers
 
-    def bars(self, symbol: str | None = None):
+    def bars(
+        self, symbol: str | None = None
+    ) -> pd.DataFrame | dict[str, pd.DataFrame] | None:
         """Closed adjusted bars for *symbol* (or the lone/symbol-keyed frame)."""
         if symbol is None:
             if len(self._buffers) == 1:
@@ -114,7 +118,7 @@ def _exit_record(intent: ExitIntent) -> dict:
     }
 
 
-def _item_record(item) -> dict:
+def _item_record(item: Order | ExitIntent) -> dict:
     """Transcript record for one decision item (typed Order / ExitIntent / other)."""
     if isinstance(item, Order):
         return _order_record(item)
@@ -123,7 +127,7 @@ def _item_record(item) -> dict:
     return {"kind": "other", "value": str(item)}
 
 
-def _fill_record(fill) -> dict | None:
+def _fill_record(fill: Fill | None) -> dict | None:
     """Deterministic transcript record for one reported fill (or ``None``)."""
     if fill is None:
         return None
@@ -152,12 +156,12 @@ class TradingEngine:
 
     def __init__(
         self,
-        strategy,
-        data_handler=None,
+        strategy: Any,  # noqa: ANN401 (author object; typed by the strategy base)
+        data_handler: Any | None = None,  # noqa: ANN401 (duck data provider)
         *,
         monitor_emit: MonitorEmit | None = None,
         portfolio: _Portfolio | None = None,
-    ):
+    ) -> None:
         config = getattr(strategy, "config", None)
         if not isinstance(config, BaseStrategyConfig):
             raise TypeError(
@@ -197,7 +201,10 @@ class TradingEngine:
     # Declared surface resolution
     # ─────────────────────────────────────────────────────────────────
 
-    def _resolve_subscriptions(self, strategy=None) -> list[Any]:
+    def _resolve_subscriptions(
+        self,
+        strategy: Any | None = None,  # noqa: ANN401 (author object)
+    ) -> list[Any]:
         """The strategy's declared ``(instrument, datatype, cadence)`` list.
 
         Config is the source of truth, falling back to the strategy class/all
@@ -249,7 +256,12 @@ class TradingEngine:
     # Closed-bar serving
     # ─────────────────────────────────────────────────────────────────
 
-    def _serve_window(self, sub, now: pd.Timestamp, venue) -> pd.DataFrame:
+    def _serve_window(
+        self,
+        sub: Subscription,
+        now: pd.Timestamp,
+        venue: Any,  # noqa: ANN401 (duck Venue)
+    ) -> pd.DataFrame:
         """Serve *sub*'s closed adjusted bars through ``closed_bar_asof(now)``.
 
         Reads through the venue's wired data source (or the engine's handler)
@@ -298,7 +310,12 @@ class TradingEngine:
     # Top-level orchestration (live + backtest entrypoint)
     # ─────────────────────────────────────────────────────────────────
 
-    def process_strategy(self, strategy, now, venue) -> None:
+    def process_strategy(
+        self,
+        strategy: Any,  # noqa: ANN401 (author object)
+        now: Any,  # noqa: ANN401 (fill-clock timestamp)
+        venue: Any,  # noqa: ANN401 (duck Venue)
+    ) -> None:
         """Run one processing tick for *strategy* at *now* through *venue*.
 
         ``venue`` is the wired ``Venue`` (backtest or live): its session
@@ -369,7 +386,7 @@ class TradingEngine:
             }
         )
 
-    def _portfolio_for_decision(self):
+    def _portfolio_for_decision(self) -> Any:  # noqa: ANN401 (read-only view)
         """The read-only portfolio the author body receives for this tick."""
         portfolio = self.portfolio
         if portfolio is None:
@@ -386,11 +403,11 @@ class TradingEngine:
 
     def submit_decisions(
         self,
-        venue: Any,
-        portfolio,
+        venue: Any,  # noqa: ANN401 (duck Venue)
+        portfolio: Any,  # noqa: ANN401 (read-only portfolio view)
         decisions: list[Any],
         *,
-        now=None,
+        now: Any | None = None,  # noqa: ANN401 (fill-clock timestamp)
         cadence: str | None = None,
     ) -> list[Any]:
         """Submit the author body's decisions to *venue* and report fills.
@@ -451,7 +468,7 @@ class TradingEngine:
             return None
         return instrument.make_order(side, qty, strategy=intent.strategy)
 
-    def _instrument_for(self, position) -> Any:
+    def _instrument_for(self, position: Any) -> Any:  # noqa: ANN401 (duck Position)
         """Resolve a position's typed instrument from the strategy declarations."""
         symbol = getattr(position, "symbol", None) or getattr(position, "Ticker", None)
         if not symbol:

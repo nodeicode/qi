@@ -56,7 +56,7 @@ class ConfigSource(Protocol):
         ...
 
 
-def validate_config(config: Any) -> bool:
+def validate_config(config: Any) -> bool:  # noqa: ANN401 (JSON payload)
     """Schema guard: a dict with a ``strategies`` list of ``{name: str, ...}``.
 
     An empty ``strategies`` list is valid — a "pause all" payload. Reference
@@ -74,7 +74,7 @@ def validate_config(config: Any) -> bool:
     )
 
 
-def parse_config(raw: Any) -> dict[str, Any]:
+def parse_config(raw: Any) -> dict[str, Any]:  # noqa: ANN401 (backend payload)
     """Coerce a backend payload to a validated config dict.
 
     Accepts a JSON ``str``/``bytes`` payload or an already-parsed dict; raises
@@ -106,7 +106,7 @@ class BaseConfigSource:
         self._last_version: Any = None
 
     @property
-    def last_version(self) -> Any | None:
+    def last_version(self) -> Any | None:  # noqa: ANN401 (backend opaque value)
         """The backend version last seen (``None`` before the first poll)."""
         return self._last_version
 

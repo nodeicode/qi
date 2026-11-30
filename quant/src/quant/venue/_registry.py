@@ -36,7 +36,7 @@ def registered_venues() -> list[str]:
     return sorted(_REGISTRY)
 
 
-def venue_by_name(name: str, **overrides: Any) -> Venue:
+def venue_by_name(name: str, **overrides: Any) -> Venue:  # noqa: ANN401 (venue kwargs)
     """Resolve a venue by name (built-ins ``alpaca``/``backtest``; extras registered)."""
     factory = _REGISTRY.get(name)
     if factory is None:

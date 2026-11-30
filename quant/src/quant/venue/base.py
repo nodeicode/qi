@@ -46,8 +46,8 @@ class DataSourceProtocol(Protocol):
     def get_data(
         self,
         subscription: Subscription,
-        start,
-        end,
+        start: str | pd.Timestamp,
+        end: str | pd.Timestamp,
         use_cache: bool = True,
         adjustment: str | None = None,
     ) -> pd.DataFrame: ...
@@ -149,7 +149,7 @@ class BaseVenue:
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,
+        execution_client: Any = None,  # noqa: ANN401 (duck execution client)
         logger: logging.Logger | None = None,
         default_open: time = DEFAULT_OPEN,
         default_close: time = DEFAULT_CLOSE,

@@ -109,7 +109,7 @@ class Span:
 
     def __call__(self, fn: Callable) -> Callable:
         @functools.wraps(fn)
-        def _wrap(*args, **kwargs):
+        def _wrap(*args: object, **kwargs: object) -> object:
             with self:
                 return fn(*args, **kwargs)
 

@@ -33,7 +33,7 @@ class AlpacaCalendar(CalendarProtocol):
     entry is a market closure — returns ``None``.
     """
 
-    def __init__(self, client: Any, *, logger: logging.Logger | None = None) -> None:
+    def __init__(self, client: Any, *, logger: logging.Logger | None = None) -> None:  # noqa: ANN401 (broker client)
         self._client = client
         self._logger = logger or logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ class AlpacaVenue(BaseVenue):
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,
+        execution_client: Any = None,  # noqa: ANN401 (duck execution client)
         logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(

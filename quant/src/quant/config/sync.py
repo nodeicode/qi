@@ -52,7 +52,7 @@ class ConfigSync:
         self.logger = logger or _LOG
 
     @property
-    def last_version(self) -> Any | None:
+    def last_version(self) -> Any | None:  # noqa: ANN401 (backend opaque value)
         """Last backend version seen (``None`` before the first adoption)."""
         return getattr(self.source, "last_version", None)
 
@@ -62,7 +62,7 @@ class ConfigSync:
         backend: str,
         *,
         logger: logging.Logger | None = None,
-        **overrides: Any,
+        **overrides: Any,  # noqa: ANN401 (backend kwargs)
     ) -> ConfigSync:
         """Select the config backend by name (spec `runtime-config` scenario)."""
         return cls(source=config_source_by_name(backend, **overrides), logger=logger)
@@ -77,7 +77,7 @@ class ConfigSync:
         return config
 
     @staticmethod
-    def validate(config: Any) -> bool:
+    def validate(config: Any) -> bool:  # noqa: ANN401 (JSON payload)
         """Schema guard, kept from the original SSM poller surface."""
         return validate_config(config)
 
