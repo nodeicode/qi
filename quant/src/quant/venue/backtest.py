@@ -29,7 +29,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import time
-from typing import cast
 
 import pandas as pd
 
@@ -356,7 +355,7 @@ class BacktestExecutionClient:
         try:
             from quant.instruments import EquityInstrument
 
-            return cast("Instrument", EquityInstrument(symbol=symbol, venue=self.venue))
+            return EquityInstrument(symbol=symbol, venue=self.venue)
         except Exception:
             return None
 
