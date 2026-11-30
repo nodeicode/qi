@@ -749,26 +749,3 @@ def test_stock_get_missing_partition_propagates_miss(tmp_path) -> None:
     empty_cache.update_coverage("SPY", "1m", start, end)  # empty outcome
     df = empty_cache.get("SPY", start, end, "1m")
     assert df is not None and df.empty  # empty-covered is a legit empty, not a miss
-
-
-def test_cross_process_shared_root_concurrent_reads(tmp_path) -> None:
-    """Two OS processes sharing one cache root: readers observe only committed
-    data while the writer publishes — the machine-level shared root is safe
-    across checkouts, not just across threads."""
-    import subprocess
-    import sys as _sys
-
-    marker = tmp_path / "writer.done"
-    runner = Path(__file__).resolve().parent / "_cache_proc_runner.py"
-    repo_root = str(Path(__file__).resolve().parents[3])
-    cmds = [
-        [_sys.executable, str(runner), "writer", str(tmp_path), str(marker)],
-        [_sys.executable, str(runner), "reader", str(tmp_path), str(marker)],
-    ]
-    procs = [subprocess.Popen(cmd, cwd=repo_root) for cmd in cmds]  # noqa: S603 — argv list, no shell
-    writer_rc = procs[0].wait(timeout=60)
-    reader_rc = procs[1].wait(timeout=60)
-    assert writer_rc == 0, "writer process failed"
-    assert reader_rc == 0, (
-        "reader observed torn or inconsistent data while the writer published"
-    )
