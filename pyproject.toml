@@ -134,13 +134,14 @@ prerelease = "if-necessary"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v --tb=short --cov=quant --cov-branch --cov-report=term-missing --cov-report=html:htmlcov --cov-fail-under=60 --import-mode=importlib"
+addopts = "-v --tb=short --cov=quant --cov-branch --cov-report=term-missing --cov-report=html:htmlcov --cov-fail-under=78 --import-mode=importlib"
 
 # NOTE: quant/strategies/ is intentionally excluded from coverage.
 # Strategy modules compose utilities and ML primitives that are individually
 # tested; correctness is validated end-to-end via rigorous walk-forward
 # backtests rather than unit tests.
-# TODO(public): raise coverage gate toward 90% as src coverage is rebuilt once we have a critical mass of tests there.
+# Coverage gate: 78% today, tracked toward 90% as the decision primitives'
+# error/warm paths (core.engine, venue/live branches) gain tests.
 [tool.coverage.report]
 omit = ["*/strategies/*", "*/tests/*", "*/utils/*", "*/data/*", "*/backtest/*"]
 
@@ -154,6 +155,7 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = [
+    "ANN",  # flake8-annotations — enforce type annotations (feeds ty checking)
     "E",    # pycodestyle errors
     "W",    # pycodestyle warnings
     "F",    # pyflakes — undefined names, unused imports
@@ -205,23 +207,28 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # test files: mock fixtures use assert, magic numbers, print, and os.path
-"quant/tests/**" = ["B", "F401", "S105", "S106", "T20", "PLW0603", "E402", "PERF401", "PTH100", "PTH110", "PTH118", "PTH120"]
+"quant/tests/**" = ["ANN", "B", "F401", "S105", "S106", "T20", "PLW0603", "E402", "PERF401", "PTH100", "PTH110", "PTH118", "PTH120"]
 # Numba-heavy indicator library: many args/locals/branches are unavoidable
 "quant/src/quant/utils/indicators.py" = ["N802"]
-# data handlers: debug prints acceptable; many ctor params are by design
-"quant/src/quant/data/**" = ["T20"]
+# data handlers: debug prints acceptable; many ctor params are by design;
+# annotation breadth (ANN) deferred to a dedicated data pass.
+"quant/src/quant/data/**" = ["ANN", "T20"]
 # live layer (ported from the old python/) — pre-existing debt surfaced by this
 # (stricter) config: os.path usage (PTH*), conftest IMDS/urllib fetch (S1xx),
 # loop-append (PERF401). Revisit during SDK cleanup (group 3/4/7); do NOT copy
 # these into new code.
-"quant/src/quant/live/**" = ["PTH101", "PTH105", "PTH110", "PTH120", "PTH123", "S105", "S110", "S310", "PERF401"]
+"quant/src/quant/live/**" = ["ANN", "PTH101", "PTH105", "PTH110", "PTH120", "PTH123", "S105", "S110", "S310", "PERF401"]
 # ssm config backend: the IMDSv2 region probe uses a fixed private http:// IP
 # (169.254.169.254) by design — never a user-controlled URL.
 "quant/src/quant/config/ssm.py" = ["S105", "S310"]
-# strategies: .at[] is intentional for scalar perf; _v2 naming is public API
-"quant/src/quant/strategies/**" = ["PD008", "N801"]
+# strategies: .at[] is intentional for scalar perf; _v2 naming is public API;
+# annotation breadth (ANN) deferred to a dedicated strategies pass.
+"quant/src/quant/strategies/**" = ["ANN", "PD008", "N801"]
+# backtest + utils: terminal/leaf consumers; annotation breadth (ANN) deferred.
+"quant/src/quant/backtest/**" = ["ANN"]
+"quant/src/quant/utils/**" = ["ANN"]
 # standalone gc benchmark: stdout IS the result
-"scripts/bench_gc.py" = ["T201"]
+"scripts/bench_gc.py" = ["ANN", "T201"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["quant"]

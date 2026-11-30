@@ -34,10 +34,14 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from quant.order import Order, OrderPriceType
-from quant.portfolio import Fill, Side
+from quant.portfolio import Fill, Portfolio, Side
+from quant.venue.base import Venue
+
+if TYPE_CHECKING:
+    from alpaca.trading.client import TradingClient
 
 
 @dataclass(frozen=True)
@@ -70,16 +74,16 @@ class LiveExecutionClient:
     def __init__(
         self,
         *,
-        venue=None,
-        clients: dict[str, Any] | None = None,
+        venue: Venue | None = None,
+        clients: dict[str, TradingClient] | None = None,
         strategies: list[Any] | None = None,
-        portfolio: Any | None = None,
+        portfolio: Portfolio | None = None,
         logger: logging.Logger | None = None,
         lock: threading.RLock | None = None,
-        fill_resolver: Callable[[str, Order, Any], FillReport] | None = None,
+        fill_resolver: Callable[[str, Order, TradingClient], FillReport] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
     ) -> None:
-        self.venue = venue
+        self.venue: Venue | None = venue
         # Shared collections are kept by reference (when passed) so the trader's
         # live mutation (config-sync strategy churn) flows through the same
         # objects instead of silently forking.
@@ -98,7 +102,7 @@ class LiveExecutionClient:
         self,
         order: Order,
         *,
-        now=None,
+        now: datetime.datetime | None = None,
         cadence: str | None = None,
         reference_price: float | None = None,
     ) -> Fill | None:
@@ -146,7 +150,9 @@ class LiveExecutionClient:
         return self._reports.get(order_id)
 
     # ── Internals ─────────────────────────────────────────────────────────
-    def _gate_allows(self, order: Order, now) -> tuple[bool, str]:
+    def _gate_allows(
+        self, order: Order, now: datetime.datetime | None
+    ) -> tuple[bool, str]:
         """True when the venue session permits an entry at *now*.
 
         Fails closed: when the session lookup itself errors (calendar down),
@@ -174,7 +180,7 @@ class LiveExecutionClient:
         return True, ""
 
     def _place_and_reconcile(
-        self, order: Order, now, reference_price: float | None
+        self, order: Order, now: datetime.datetime | None, reference_price: float | None
     ) -> Fill:
         """Place the order on the broker and apply its reconciled fill."""
         client = self._client_for_order(order)
@@ -226,7 +232,7 @@ class LiveExecutionClient:
             self._portfolio.apply_fill(fill)
         return fill
 
-    def _submit_to_broker(self, order: Order, client: Any) -> str:
+    def _submit_to_broker(self, order: Order, client: TradingClient) -> str:
         """Place the (market or limit) order; return the broker order id."""
         from alpaca.trading.requests import (  # heavy import — keep lazy
             LimitOrderRequest,
@@ -257,18 +263,18 @@ class LiveExecutionClient:
             )
         return order_id
 
-    def _client_for(self, strategy) -> Any | None:
+    def _client_for(self, strategy: object) -> TradingClient | None:
         """Broker client bound to *strategy*'s declared account, or None."""
         name = getattr(strategy, "client_name", None)
-        if name is None:
+        if not isinstance(name, str):
             return None
         return self._clients.get(name)
 
-    def _client_for_order(self, order: Order) -> Any | None:
+    def _client_for_order(self, order: Order) -> TradingClient | None:
         """Broker client for an order's declaring strategy (first-client fallback)."""
         if order.strategy is not None:
             for s in self._strategies:
-                if s.name == order.strategy:
+                if getattr(s, "name", None) == order.strategy:
                     return self._client_for(s)
         # Unknown strategy name (tests / ad-hoc declarative orders) routes to
         # the first registered client; an empty ledger fails loudly upstream.
@@ -279,7 +285,7 @@ class LiveExecutionClient:
         venue = self._venue_or_none()
         return getattr(venue, "id", "alpaca") if venue is not None else "alpaca"
 
-    def _venue_or_none(self):
+    def _venue_or_none(self) -> Venue | None:
         """The live venue currently bound (swap-able for a session stub)."""
         return self.venue
 

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from quant.config.base import ConfigSource
 from quant.config.env import EnvConfigSource
 from quant.config.file import FileConfigSource
@@ -24,7 +22,7 @@ def register_source(name: str, factory: type[ConfigSource]) -> None:
     _REGISTRY[name] = factory
 
 
-def config_source_by_name(name: str, **overrides: Any) -> ConfigSource:
+def config_source_by_name(name: str, **overrides: object) -> ConfigSource:
     """Resolve a config backend by name (built-ins ``file``/``env``; ``ssm`` lazily)."""
     if name == "ssm" and "ssm" not in _REGISTRY:
         from quant.config.ssm import SSMConfigSource  # lazy: quant[ssm] extra

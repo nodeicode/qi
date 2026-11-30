@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from quant.venue.alpaca import AlpacaVenue
 from quant.venue.backtest import BacktestVenue
 from quant.venue.base import Venue
@@ -36,7 +34,7 @@ def registered_venues() -> list[str]:
     return sorted(_REGISTRY)
 
 
-def venue_by_name(name: str, **overrides: Any) -> Venue:
+def venue_by_name(name: str, **overrides: object) -> Venue:
     """Resolve a venue by name (built-ins ``alpaca``/``backtest``; extras registered)."""
     factory = _REGISTRY.get(name)
     if factory is None:

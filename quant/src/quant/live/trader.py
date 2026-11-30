@@ -24,7 +24,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -594,10 +594,13 @@ class UnifiedTrader:
         finally:
             # Live position bookkeeping: mirror the Portfolio's open positions
             # for this strategy into the persisted broker-facing schema.
-            self.active_positions[strategy.name] = [
-                _live_position_dict(p)
-                for p in self.portfolio.open_positions(strategy.name)
-            ]
+            self.active_positions[strategy.name] = cast(
+                "list[LivePositionDict]",
+                [
+                    _live_position_dict(p)
+                    for p in self.portfolio.open_positions(strategy.name)
+                ],
+            )
         return []
 
     def _process_strategy_timed(

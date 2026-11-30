@@ -45,7 +45,7 @@ def set_tick_dispatch_ns(value: int) -> None:
     _tick_dispatch_ctx.set(max(0, int(value)))
 
 
-def _trim_incomplete_daily_bar(df: pd.DataFrame, end_dt) -> pd.DataFrame:
+def _trim_incomplete_daily_bar(df: pd.DataFrame, end_dt: pd.Timestamp) -> pd.DataFrame:
     """Drop the trailing daily bar when the query stops before 4 PM ET.
 
     Alpaca daily bars use the same timestamp every day, so we decide from the

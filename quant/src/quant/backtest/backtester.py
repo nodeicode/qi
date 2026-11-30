@@ -31,14 +31,12 @@ Usage
 from __future__ import annotations
 
 import logging
-from typing import cast
 
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
 from quant.core.engine import TradingEngine
-from quant.core.protocols import DataHandlerProtocol
 from quant.data.subscription import Subscription
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
@@ -129,9 +127,7 @@ class Backtester(BaseBacktester):
 
         # Per-run data handler: seeded once with the subscription replay
         # buffers, then serves window slices with no re-parse per bar.
-        self.engine = TradingEngine(
-            self.strategy, cast("DataHandlerProtocol", self.data_handler)
-        )
+        self.engine = TradingEngine(self.strategy, self.data_handler)
         self.engine.portfolio = self.portfolio
 
         # Raw 1h manage frame the execution client prices fills from (tradable).
@@ -250,7 +246,7 @@ class Backtester(BaseBacktester):
             for idx in frame.index:
                 ts = to_utc_naive(pd.Timestamp(idx))
                 if ts >= start:
-                    stamps.add(ts)
+                    stamps.add(pd.Timestamp(ts))
         return sorted(stamps)
 
     def _simulate(self) -> None:
@@ -270,14 +266,15 @@ class Backtester(BaseBacktester):
         # ``_prefetch_data``) so the engine window reads them with no re-parse.
         for sub, frame in self._sub_frames:
             data_handler.seed(sub, frame)
-        self.engine.data_handler = cast("DataHandlerProtocol", data_handler)
+        self.engine.data_handler = data_handler
         self._venue.data_source = data_handler
-        self._venue.execution_client = self._build_execution_client()
+        execution_client = self._build_execution_client()
+        self._venue.execution_client = execution_client
 
         for ts in self._timeline():
             self.engine.process_strategy(self.strategy, ts, self._venue)
 
         # Close positions still active at end of the backtest window.
-        self._venue.execution_client.force_close_remaining()
+        execution_client.force_close_remaining()
         # Sync ledger results back to the backtester.
-        self._running_equity = self._venue.execution_client.running_equity
+        self._running_equity = execution_client.running_equity

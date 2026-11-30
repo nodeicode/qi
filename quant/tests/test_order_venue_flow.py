@@ -103,7 +103,7 @@ class TestOrderReachesVenue:
         venue = BacktestVenue(execution_client=_spy_client(submitted))
         engine = _engine()
 
-        engine.submit_decisions(venue, None, decisions)
+        engine.submit_decisions(venue, decisions)
 
         assert len(submitted) == 1
         assert submitted[0].side is Side.BUY
@@ -121,7 +121,7 @@ class TestOrderReachesVenue:
                 return None  # a rejected order still consumes the submit slot
 
         fills = _engine().submit_decisions(
-            BacktestVenue(execution_client=_Client()), None, strategy.decide([], None)
+            BacktestVenue(execution_client=_Client()), strategy.decide([], None)
         )
         assert len(fills) == 1 and fills[0] is None
 
@@ -140,7 +140,7 @@ class TestFillFeedsPortfolio:
         venue = BacktestVenue(execution_client=client)
         order = _ES.make_order("BUY", 8, strategy="order_strategy")
 
-        fills = _engine().submit_decisions(venue, pf, [order])
+        fills = _engine().submit_decisions(venue, [order])
         assert len(fills) == 1 and fills[0] is not None
 
         pos = pf.position("backtest", "ES")
@@ -157,7 +157,7 @@ class TestFillFeedsPortfolio:
         )
         order = _SPY.make_order("SELL", 10, strategy="order_strategy")
 
-        _engine().submit_decisions(BacktestVenue(execution_client=client), pf, [order])
+        _engine().submit_decisions(BacktestVenue(execution_client=client), [order])
         pos = pf.position("backtest", "SPY")
         assert pos is not None and pos.direction == -1 and pos.qty == 10
 

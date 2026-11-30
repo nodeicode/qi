@@ -29,18 +29,19 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import time
-from typing import Any
 
 import pandas as pd
 
+from quant.instruments.base import Instrument
 from quant.order import Order, OrderPriceType
-from quant.portfolio import Fill, Side
+from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue.base import (
     BaseVenue,
     CalendarProtocol,
     DataSourceProtocol,
+    ExecutionClientProtocol,
 )
 
 
@@ -86,7 +87,7 @@ class BacktestExecutionClient:
         starting_equity: float = 0.0,
         running_equity: float = 0.0,
         collateral_in_use: float = 0.0,
-        portfolio: Any = None,
+        portfolio: Portfolio | None = None,
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
@@ -140,13 +141,12 @@ class BacktestExecutionClient:
         return self._collateral_in_use
 
     @property
-    def _fill_config(self) -> Any:
+    def _fill_config(self) -> BaseStrategyConfig | None:
         """Strategy config the fill path reads fill knobs from.
 
         The backtest fill path prices and clocks fills from strategy-owned
         knobs (``DATA_DELAY``) plus the entry/exit tick cadence the engine
-        passes per submission; ``Any`` keeps the duck surface honest for
-        configs that opt into the legacy ``DATA_DELAY`` spelling.
+        passes per submission; ``None`` when no strategy config is attached.
         """
         return self.config
 
@@ -163,9 +163,9 @@ class BacktestExecutionClient:
         self,
         order: Order,
         *,
-        now=None,
+        now: pd.Timestamp | None = None,
         cadence: str | None = None,
-        reference_price=None,
+        reference_price: float | None = None,
     ) -> Fill | None:
         """Simulate a fill for *order*, or ``None`` when it cannot fill.
 
@@ -184,6 +184,9 @@ class BacktestExecutionClient:
         del reference_price
         now_ts = pd.Timestamp(now) if now is not None else None
         if now_ts is not None:
+            fill_config = self._fill_config
+            if fill_config is None:
+                return None  # pricing a tick fill requires the strategy config
             cadence = cadence or self._cadence or "1h"
             fill_time = calculate_fill_time(now_ts, cadence, self._data_delay())
             df_entry = self._slice_manage(start=fill_time)
@@ -193,9 +196,7 @@ class BacktestExecutionClient:
             if raw_market is None or raw_market <= 0:
                 return None
             direction = 1 if order.side is Side.BUY else -1
-            market = apply_slippage(
-                self._fill_config, raw_market, direction, is_entry=True
-            )
+            market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
             fill_price = self._resolve_fill_price(order, market)
             if fill_price is None or fill_price <= 0:
                 return None
@@ -253,8 +254,10 @@ class BacktestExecutionClient:
             return None
         key = (order.venue, order.instrument.symbol)
         existing = self.portfolio.position(*key)
+        # Pre-close facts captured before the fill mutates the position; None
+        # only when there was no open position (and never settled below).
+        pre: tuple | None = None
         if existing is not None:
-            # Capture pre-close facts before the fill mutates the position.
             pre = (
                 existing.entry_time,
                 existing.entry_price,
@@ -274,11 +277,12 @@ class BacktestExecutionClient:
         self,
         order: Order,
         fill: Fill,
-        pre,
+        pre: tuple | None,
         *,
         forced: bool,
     ) -> None:
         """Append one realized trade-log entry + update running equity."""
+        assert pre is not None  # only settled when a pre-close tuple exists
         entry_time, entry_price, qty, direction, signal = pre
         qty = float(qty or 0.0)
         if qty <= 0:
@@ -304,30 +308,31 @@ class BacktestExecutionClient:
         self.trade_log.append(trade)
         self._update_reason_stats(trade)
 
-    def _force_close(self, position) -> None:
+    def _force_close(self, position: Position) -> None:
         """Close one open position at the last available tradable bar."""
         if self.df_manage.empty or self.portfolio is None:
             return
-        instrument = getattr(position, "instrument", None)
-        if instrument is None:
-            instrument = self._instrument_for_symbol(getattr(position, "symbol", ""))
+        instrument = position.instrument or self._instrument_for_symbol(position.symbol)
         if instrument is None:
             return
-        direction = int(getattr(position, "direction", 1) or 1)
+        direction = int(position.direction or 1)
         side = Side.SELL if direction > 0 else Side.BUY
         order = instrument.make_order(
             side,
-            float(getattr(position, "qty", 0.0) or 0.0),
+            float(position.qty or 0.0),
             tag="Force_Close",
-            strategy=getattr(position, "strategy", None),
+            strategy=position.strategy,
         )
         if order.quantity <= 0:
+            return
+        fill_config = self._fill_config
+        if fill_config is None:
             return
         exit_row = self.df_manage.iloc[-1]
         exit_time = pd.Timestamp(exit_row.name)
         raw_market = tradable_close_at(exit_row)
         side_dir = 1 if side is Side.BUY else -1
-        market = apply_slippage(self._fill_config, raw_market, side_dir, is_entry=False)
+        market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
         fill_price = self._resolve_fill_price(order, market)
         if fill_price is None or fill_price <= 0:
             return
@@ -343,7 +348,7 @@ class BacktestExecutionClient:
         )
         self._apply_fill(order, fill)
 
-    def _instrument_for_symbol(self, symbol: str):
+    def _instrument_for_symbol(self, symbol: str) -> Instrument | None:
         """Best-effort typed instrument for a symbol (venue-scoped)."""
         if not symbol:
             return None
@@ -369,7 +374,11 @@ class BacktestExecutionClient:
             self._force_close(pos)
 
     # ── Shared helpers ─────────────────────────────────────────────────────
-    def _slice_manage(self, start=None, end=None) -> pd.DataFrame:
+    def _slice_manage(
+        self,
+        start: str | pd.Timestamp | None = None,
+        end: str | pd.Timestamp | None = None,
+    ) -> pd.DataFrame:
         """Slice manage-resolution data for a time window."""
         if self.df_manage.empty:
             return self.df_manage
@@ -397,7 +406,7 @@ class BacktestVenue(BaseVenue):
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,
+        execution_client: ExecutionClientProtocol | None = None,
         logger: logging.Logger | None = None,
         open_time: time = time(13, 30),
         close_time: time = time(20, 0),

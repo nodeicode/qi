@@ -84,12 +84,12 @@ def _inst_from_schema(schema: dict) -> Instrument:
     return cls(**fields)
 
 
-def _ts_to_str(ts) -> str | None:
+def _ts_to_str(ts: datetime | None) -> str | None:
     """Serialize a timestamp to an ISO string (or None) for the schema."""
     return None if ts is None else ts.isoformat()
 
 
-def _ts_from_str(ts: str | None):
+def _ts_from_str(ts: str | None) -> datetime | None:
     """Deserialize an ISO string (or None) back into a timestamp."""
     return None if ts is None else datetime.fromisoformat(ts)
 
@@ -115,9 +115,11 @@ class Order:
     price: float | None = None
     tag: str | None = None
     strategy: str | None = None
-    created_at: object = dataclasses.field(default_factory=lambda: datetime.now(UTC))
-    submitted_at: object = None
-    filled_at: object = None
+    created_at: datetime | None = dataclasses.field(
+        default_factory=lambda: datetime.now(UTC)
+    )
+    submitted_at: datetime | None = None
+    filled_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.quantity is None or self.quantity < 0:
