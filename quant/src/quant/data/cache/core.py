@@ -114,7 +114,12 @@ class ArrowIpcCache:
             # Migrate catalogs created before content_digest existed: legacy rows
             # stay NULL and simply never match an incoming digest, so legacy
             # partitions degrade to always-rewrite (correct, just not idempotent)
-            # until re-published.
+            # until re-published. The check and ALTER run under one write
+            # transaction: a shared root is opened concurrently by many
+            # checkouts, and holding the lock from before the column check lets
+            # a second constructor re-check the already-migrated schema instead
+            # of racing into a duplicate-column error.
+            conn.execute("BEGIN IMMEDIATE")
             columns = [
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(data_files)").fetchall()
@@ -125,6 +130,7 @@ class ArrowIpcCache:
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (self._CATALOG_VERSION, datetime.now(UTC).isoformat()),
             )
+            conn.commit()
 
     @staticmethod
     def _ns(value) -> int:
@@ -178,20 +184,20 @@ class ArrowIpcCache:
 
     @staticmethod
     def _content_digest(table: pa.Table) -> str:
-        """Deterministic hash of a normalized table's rows and schema.
+        """Deterministic hash of a normalized table's complete content.
 
         Used as the idempotent-skip test: two writes with equal digests produce
         byte-identical partitions, so a recommit of identical content is a
-        no-op. Chunk-agnostic (column buffers are recombined) so a merged
-        table hashes the same as the same rows built differently.
+        no-op. The hash covers a full IPC serialization of the combined-chunk
+        table — including dictionary-encoded column values, which plain buffer
+        hashing omits — so distinct content (category tables, nulls, values)
+        can never collide on the same digest.
         """
-        digest = hashlib.sha256()
-        digest.update(str(table.schema).encode())
-        for column in table.itercolumns():
-            for buffer in column.combine_chunks().buffers():
-                if buffer is not None:
-                    digest.update(buffer)
-        return digest.hexdigest()
+        table = table.combine_chunks()
+        sink = pa.BufferOutputStream()
+        with ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        return hashlib.sha256(sink.getvalue()).hexdigest()
 
     @staticmethod
     def _checksum(path: Path) -> str:

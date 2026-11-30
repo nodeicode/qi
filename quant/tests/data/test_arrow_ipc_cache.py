@@ -646,3 +646,71 @@ def test_property_committed_rows_never_silently_dropped(tmp_path) -> None:
                 f"step {step}: rows {sorted(t.isoformat() for t in missing)} "
                 f"missing from covered read"
             )
+
+
+def test_content_digest_and_commit_distinguish_dictionary_values(tmp_path) -> None:
+    """Dictionary-encoded columns with identical codes but different values
+    must not collide on the digest, or a real data update would be skipped."""
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+
+    def table_for(values):
+        return pa.table(
+            {
+                "timestamp": pd.date_range(
+                    "2025-01-02 14:30", periods=3, freq="min", tz="UTC"
+                ),
+                "kind": pa.array(values, type=pa.dictionary(pa.int8(), pa.string())),
+            }
+        )
+
+    first = table_for(["a", "a", "b"])
+    second = table_for(["x", "x", "y"])
+    assert cache._content_digest(first) != cache._content_digest(second)
+
+    cache.commit_timeseries(
+        _key("D1"), spec, first, [(start, start + timedelta(minutes=2))]
+    )
+    cache.commit_timeseries(
+        _key("D1"), spec, second, [(start, start + timedelta(minutes=2))]
+    )
+    res = cache.read_range(_key("D1"), spec, start, start + timedelta(minutes=2))
+    assert res is not None
+    assert res.table.to_pandas()["kind"].tolist() == ["x", "x", "y"]
+
+
+def test_concurrent_constructors_migrate_legacy_catalog_once(tmp_path) -> None:
+    """Two constructors opening the same legacy catalog (no content_digest) must
+    serialize the schema migration instead of racing into a duplicate column."""
+    import sqlite3 as raw_sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = tmp_path / "arrow_ipc_v1"
+    root.mkdir(parents=True)
+    with raw_sqlite3.connect(root / "catalog.sqlite") as conn:
+        conn.executescript(
+            """
+            CREATE TABLE cache_keys(id INTEGER PRIMARY KEY, key_hash TEXT UNIQUE,
+                canonical_key TEXT UNIQUE, dataset TEXT, schema_version INTEGER,
+                created_at TEXT);
+            CREATE TABLE data_files(id INTEGER PRIMARY KEY, key_id INTEGER,
+                partition_date TEXT, generation TEXT, path TEXT, min_ts_ns INTEGER,
+                max_ts_ns INTEGER, rows INTEGER, bytes INTEGER, checksum TEXT,
+                schema_fingerprint TEXT, active INTEGER DEFAULT 1, committed_at TEXT);
+            CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL);
+            CREATE TABLE coverage_segments(id INTEGER PRIMARY KEY, key_id INTEGER,
+                start_ns INTEGER, end_ns INTEGER, fresh_until_ns INTEGER, outcome TEXT);
+            CREATE TABLE reference_files(id INTEGER PRIMARY KEY, key_id INTEGER,
+                path TEXT, checksum TEXT, schema_fingerprint TEXT, fresh_until_ns INTEGER,
+                active INTEGER DEFAULT 1, committed_at TEXT);
+            """
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        caches = list(pool.map(lambda _: ArrowIpcCache(tmp_path), range(4)))
+    assert len(caches) == 4
+    with caches[0]._connect() as conn:
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(data_files)")]
+    assert "content_digest" in columns
