@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import pandas as pd
 
@@ -48,6 +48,7 @@ class DataSourceProtocol(Protocol):
         subscription: Subscription,
         start: str | pd.Timestamp,
         end: str | pd.Timestamp,
+        *,
         use_cache: bool = True,
         adjustment: str | None = None,
     ) -> pd.DataFrame: ...
@@ -125,11 +126,14 @@ class Venue(Protocol):
     """
 
     id: str
+    # Both seams may be absent at construction: hosts attach them after the
+    # venue is built (backtester ``_simulate``, trader live wiring).
     data_source: DataSourceProtocol | None
-    execution_client: Any
+    execution_client: ExecutionClientProtocol | None
 
     def session_for(self, now: datetime | pd.Timestamp) -> SessionDay: ...
     def is_open_at(self, now: datetime | pd.Timestamp) -> bool: ...
+    def allows_entry_at(self, now: datetime | pd.Timestamp) -> bool: ...
 
 
 class BaseVenue:
@@ -149,7 +153,7 @@ class BaseVenue:
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,  # noqa: ANN401 (duck execution client)
+        execution_client: ExecutionClientProtocol | None = None,
         logger: logging.Logger | None = None,
         default_open: time = DEFAULT_OPEN,
         default_close: time = DEFAULT_CLOSE,

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
@@ -21,7 +21,11 @@ from quant.venue.base import (
     BaseVenue,
     CalendarProtocol,
     DataSourceProtocol,
+    ExecutionClientProtocol,
 )
+
+if TYPE_CHECKING:
+    from alpaca.trading.client import TradingClient
 
 
 class AlpacaCalendar(CalendarProtocol):
@@ -33,11 +37,15 @@ class AlpacaCalendar(CalendarProtocol):
     entry is a market closure — returns ``None``.
     """
 
-    def __init__(self, client: Any, *, logger: logging.Logger | None = None) -> None:  # noqa: ANN401 (broker client)
+    def __init__(
+        self, client: TradingClient | None, *, logger: logging.Logger | None = None
+    ) -> None:
         self._client = client
         self._logger = logger or logging.getLogger(__name__)
 
     def open_close_for(self, on: date) -> tuple[datetime, datetime] | None:
+        if self._client is None:
+            return None
         from alpaca.trading.requests import GetCalendarRequest
 
         req = GetCalendarRequest(start=on, end=on)
@@ -68,7 +76,7 @@ class AlpacaVenue(BaseVenue):
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,  # noqa: ANN401 (duck execution client)
+        execution_client: ExecutionClientProtocol | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(

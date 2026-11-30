@@ -273,12 +273,13 @@ class Backtester(BaseBacktester):
             data_handler.seed(sub, frame)
         self.engine.data_handler = cast("DataHandlerProtocol", data_handler)
         self._venue.data_source = cast("DataSourceProtocol", data_handler)
-        self._venue.execution_client = self._build_execution_client()
+        execution_client = self._build_execution_client()
+        self._venue.execution_client = execution_client
 
         for ts in self._timeline():
             self.engine.process_strategy(self.strategy, ts, self._venue)
 
         # Close positions still active at end of the backtest window.
-        self._venue.execution_client.force_close_remaining()
+        execution_client.force_close_remaining()
         # Sync ledger results back to the backtester.
-        self._running_equity = self._venue.execution_client.running_equity
+        self._running_equity = execution_client.running_equity

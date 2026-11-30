@@ -5,9 +5,8 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
-from typing import Any
 
-from quant.config.base import BaseConfigSource
+from quant.config.base import BaseConfigSource, ConfigVersion
 
 _ENV_KEY = "QI_CONFIG_JSON"
 
@@ -33,7 +32,7 @@ class EnvConfigSource(BaseConfigSource):
         self._env = os.environ if env is None else env
         self._key = key
 
-    def scan(self) -> tuple[Any, Any] | None:
+    def scan(self) -> tuple[ConfigVersion, str | None] | None:
         value = self._env.get(self._key)
         if value is None:
             return None  # unset -> silent no-config (zero-AWS)

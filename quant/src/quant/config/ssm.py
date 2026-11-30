@@ -16,9 +16,20 @@ from __future__ import annotations
 
 import logging
 import urllib.request
-from typing import Any
+from typing import Any, Protocol
 
-from quant.config.base import BaseConfigSource
+from quant.config.base import BaseConfigSource, ConfigVersion
+
+
+class _SSMClient(Protocol):
+    """The lazy boto3 SSM client surface the backend drives.
+
+    Declared as a structural protocol (not a concrete boto3 type) so the
+    lazy ``quant[ssm]`` extra never has to be imported to type this module.
+    """
+
+    def get_parameter(self, Name: str, WithDecryption: bool) -> dict[str, Any]: ...
+
 
 _IMDS_TOKEN_URL = "http://169.254.169.254/latest/api/token"
 _IMDS_REGION_URL = "http://169.254.169.254/latest/meta-data/placement/region"
@@ -65,10 +76,10 @@ class SSMConfigSource(BaseConfigSource):
         super().__init__(logger=logger)
         self._param_name = param_name
         self._region_name = region_name
-        self._ssm: Any = None  # lazy boto3 SSM client
+        self._ssm: _SSMClient | None = None  # lazy boto3 SSM client
         self._cached_value: str | None = None
 
-    def _client(self) -> Any:  # noqa: ANN401 (lazy boto3 client)
+    def _client(self) -> _SSMClient:
         """Lazily create the boto3 SSM client (never at import time)."""
         if self._ssm is None:
             import boto3  # quant[ssm] extra; base install never needs it
@@ -77,7 +88,7 @@ class SSMConfigSource(BaseConfigSource):
             self._ssm = boto3.client("ssm", region_name=region)
         return self._ssm
 
-    def scan(self) -> tuple[Any, Any] | None:
+    def scan(self) -> tuple[ConfigVersion, str | None] | None:
         try:
             response = self._client().get_parameter(
                 Name=self._param_name, WithDecryption=False

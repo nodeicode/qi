@@ -5,9 +5,8 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any
 
-from quant.config.base import BaseConfigSource
+from quant.config.base import BaseConfigSource, ConfigVersion
 
 
 class FileConfigSource(BaseConfigSource):
@@ -29,12 +28,12 @@ class FileConfigSource(BaseConfigSource):
         super().__init__(logger=logger)
         self._path = Path(path)
 
-    def scan(self) -> tuple[Any, Any] | None:
+    def scan(self) -> tuple[ConfigVersion, str | None] | None:
         try:
             st = self._path.stat()
         except OSError:
             return None  # missing/unreadable -> silent no-config (zero-AWS grace)
-        version = (st.st_mtime_ns, st.st_size)
+        version: ConfigVersion = (st.st_mtime_ns, st.st_size)
         if version == self._last_version:
             return version, None  # unchanged -> shell short-circuits, nothing re-read
         try:

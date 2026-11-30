@@ -24,17 +24,20 @@ from typing import Any
 
 import pandas as pd
 
+from quant.core.protocols import StrategyProtocol
 from quant.data.subscription import Subscription
+from quant.instruments.base import Instrument
 from quant.observability import MonitorEmit, Span, SpanName
 from quant.order import Order
 from quant.portfolio import Portfolio as _Portfolio
-from quant.portfolio.base import Fill
+from quant.portfolio.base import Fill, Position
+from quant.portfolio.portfolio import _ReadOnlyPortfolio
 from quant.strategies.base import (  # layering-ok (author items the engine routes)
     ExitIntent,
 )
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
-from quant.venue.base import to_utc_naive
+from quant.venue.base import DataSourceProtocol, Venue, to_utc_naive
 
 __all__ = ["Events", "TradingEngine"]
 
@@ -52,11 +55,13 @@ def _is_daily_cadence(cadence: str) -> bool:
     return unit in {"d", "w", "m"}
 
 
-def _iso(value: Any) -> str:  # noqa: ANN401 (lenient transcript/ISO normalizer)
+def _iso(value: datetime.datetime | pd.Timestamp) -> str:
     """Deterministic ISO string for transcript/tests (tz-naive or naive-UTC).
 
     Normalizes through the venue boundary helper, the only sanctioned tz
-    conversion on the decision path — never re-derived inline here.
+    conversion on the decision path — never re-derived inline here. The
+    ``str`` fallback keeps the transcript resilient to stray non-timestamp
+    values without weakening the parameter type.
     """
     try:
         return to_utc_naive(pd.Timestamp(value)).isoformat()
@@ -156,8 +161,8 @@ class TradingEngine:
 
     def __init__(
         self,
-        strategy: Any,  # noqa: ANN401 (author object; typed by the strategy base)
-        data_handler: Any | None = None,  # noqa: ANN401 (duck data provider)
+        strategy: StrategyProtocol,
+        data_handler: DataSourceProtocol | None = None,
         *,
         monitor_emit: MonitorEmit | None = None,
         portfolio: _Portfolio | None = None,
@@ -177,6 +182,8 @@ class TradingEngine:
         self._lookback_days: int = int(config.BARS_LOOKBACK_DAYS)
         # Data handler fulfilling ``get_data(subscription, ...)`` (live
         # AlpacaDataHandler, or the seeded BacktestDataHandler in backtest).
+        # ``None`` is a real mode: bars then come from the venue's own
+        # ``data_source`` (``_serve_window`` falls back per-tick).
         self.data_handler = data_handler
         self._monitor_emit = monitor_emit
         self._log = logging.getLogger(
@@ -201,16 +208,12 @@ class TradingEngine:
     # Declared surface resolution
     # ─────────────────────────────────────────────────────────────────
 
-    def _resolve_subscriptions(
-        self,
-        strategy: Any | None = None,  # noqa: ANN401 (author object)
-    ) -> list[Any]:
+    def _resolve_subscriptions(self, strategy: StrategyProtocol) -> list[Any]:
         """The strategy's declared ``(instrument, datatype, cadence)`` list.
 
         Config is the source of truth, falling back to the strategy class/all
         instance attributes (the declarative ``Strategy`` base surface).
         """
-        strategy = strategy or self.strategy
         config = getattr(strategy, "config", None)
         subs = list(getattr(config, "subscriptions", None) or [])
         if not subs:
@@ -237,7 +240,7 @@ class TradingEngine:
             return False
         end = pd.Timestamp(now)
         warmed = False
-        for sub in self._resolve_subscriptions():
+        for sub in self._resolve_subscriptions(self.strategy):
             start = end - pd.Timedelta(days=self._lookback_days)
             try:
                 window = get_data(sub, start, end)
@@ -260,7 +263,7 @@ class TradingEngine:
         self,
         sub: Subscription,
         now: pd.Timestamp,
-        venue: Any,  # noqa: ANN401 (duck Venue)
+        venue: Venue,
     ) -> pd.DataFrame:
         """Serve *sub*'s closed adjusted bars through ``closed_bar_asof(now)``.
 
@@ -312,9 +315,9 @@ class TradingEngine:
 
     def process_strategy(
         self,
-        strategy: Any,  # noqa: ANN401 (author object)
-        now: Any,  # noqa: ANN401 (fill-clock timestamp)
-        venue: Any,  # noqa: ANN401 (duck Venue)
+        strategy: StrategyProtocol,
+        now: datetime.datetime | pd.Timestamp,
+        venue: Venue,
     ) -> None:
         """Run one processing tick for *strategy* at *now* through *venue*.
 
@@ -373,9 +376,7 @@ class TradingEngine:
 
         # Record the deterministic transcript, then submit to the venue.
         cadence = due[0].cadence if hasattr(due[0], "cadence") else "1h"
-        fills = self.submit_decisions(
-            venue, self.portfolio, decisions, now=now_ts, cadence=cadence
-        )
+        fills = self.submit_decisions(venue, decisions, now=now_ts, cadence=cadence)
         self.transcript.append(
             {
                 "now": _iso(now_ts),
@@ -386,7 +387,7 @@ class TradingEngine:
             }
         )
 
-    def _portfolio_for_decision(self) -> Any:  # noqa: ANN401 (read-only view)
+    def _portfolio_for_decision(self) -> _ReadOnlyPortfolio:
         """The read-only portfolio the author body receives for this tick."""
         portfolio = self.portfolio
         if portfolio is None:
@@ -403,13 +404,12 @@ class TradingEngine:
 
     def submit_decisions(
         self,
-        venue: Any,  # noqa: ANN401 (duck Venue)
-        portfolio: Any,  # noqa: ANN401 (read-only portfolio view)
-        decisions: list[Any],
+        venue: Venue,
+        decisions: list[Order | ExitIntent],
         *,
-        now: Any | None = None,  # noqa: ANN401 (fill-clock timestamp)
+        now: datetime.datetime | pd.Timestamp | None = None,
         cadence: str | None = None,
-    ) -> list[Any]:
+    ) -> list[Fill | None]:
         """Submit the author body's decisions to *venue* and report fills.
 
         Every typed ``Order`` is submitted to the venue's execution client;
@@ -429,7 +429,7 @@ class TradingEngine:
             )
             return [None] * len(decisions)
 
-        fills: list[Any] = []
+        fills: list[Fill | None] = []
         for item in decisions:
             if isinstance(item, ExitIntent):
                 order = self._exit_to_order(item)
@@ -468,9 +468,9 @@ class TradingEngine:
             return None
         return instrument.make_order(side, qty, strategy=intent.strategy)
 
-    def _instrument_for(self, position: Any) -> Any:  # noqa: ANN401 (duck Position)
+    def _instrument_for(self, position: Position) -> Instrument | None:
         """Resolve a position's typed instrument from the strategy declarations."""
-        symbol = getattr(position, "symbol", None) or getattr(position, "Ticker", None)
+        symbol = position.symbol
         if not symbol:
             return None
         for inst in self._declared_instruments():
@@ -478,15 +478,15 @@ class TradingEngine:
                 return inst
         return None
 
-    def _declared_instruments(self) -> list[Any]:
-        infra: list[Any] = []
+    def _declared_instruments(self) -> list[Instrument]:
+        infra: list[Instrument] = []
         config = getattr(self.strategy, "config", None)
         insts = list(getattr(config, "instruments", None) or [])
         if not insts:
             insts = list(getattr(self.strategy, "instruments", None) or [])
-        infra = [sub.instrument for sub in self._resolve_subscriptions()]
-        merged = list(insts) + infra
-        out: list[Any] = []
+        infra = [sub.instrument for sub in self._resolve_subscriptions(self.strategy)]
+        merged = [*insts, *infra]
+        out: list[Instrument] = []
         seen: set[tuple] = set()
         for i in merged:
             key = i.key()

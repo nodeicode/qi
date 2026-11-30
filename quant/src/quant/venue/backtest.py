@@ -29,18 +29,20 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import time
-from typing import Any
+from typing import cast
 
 import pandas as pd
 
+from quant.instruments.base import Instrument
 from quant.order import Order, OrderPriceType
-from quant.portfolio import Fill, Side
+from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue.base import (
     BaseVenue,
     CalendarProtocol,
     DataSourceProtocol,
+    ExecutionClientProtocol,
 )
 
 
@@ -86,7 +88,7 @@ class BacktestExecutionClient:
         starting_equity: float = 0.0,
         running_equity: float = 0.0,
         collateral_in_use: float = 0.0,
-        portfolio: Any = None,  # noqa: ANN401 (duck portfolio collector)
+        portfolio: Portfolio | None = None,
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
@@ -140,13 +142,12 @@ class BacktestExecutionClient:
         return self._collateral_in_use
 
     @property
-    def _fill_config(self) -> Any:  # noqa: ANN401 (duck config knobs)
+    def _fill_config(self) -> BaseStrategyConfig | None:
         """Strategy config the fill path reads fill knobs from.
 
         The backtest fill path prices and clocks fills from strategy-owned
         knobs (``DATA_DELAY``) plus the entry/exit tick cadence the engine
-        passes per submission; ``Any`` keeps the duck surface honest for
-        configs that opt into the legacy ``DATA_DELAY`` spelling.
+        passes per submission; ``None`` when no strategy config is attached.
         """
         return self.config
 
@@ -184,6 +185,9 @@ class BacktestExecutionClient:
         del reference_price
         now_ts = pd.Timestamp(now) if now is not None else None
         if now_ts is not None:
+            fill_config = self._fill_config
+            if fill_config is None:
+                return None  # pricing a tick fill requires the strategy config
             cadence = cadence or self._cadence or "1h"
             fill_time = calculate_fill_time(now_ts, cadence, self._data_delay())
             df_entry = self._slice_manage(start=fill_time)
@@ -193,9 +197,7 @@ class BacktestExecutionClient:
             if raw_market is None or raw_market <= 0:
                 return None
             direction = 1 if order.side is Side.BUY else -1
-            market = apply_slippage(
-                self._fill_config, raw_market, direction, is_entry=True
-            )
+            market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
             fill_price = self._resolve_fill_price(order, market)
             if fill_price is None or fill_price <= 0:
                 return None
@@ -307,30 +309,31 @@ class BacktestExecutionClient:
         self.trade_log.append(trade)
         self._update_reason_stats(trade)
 
-    def _force_close(self, position: Any) -> None:  # noqa: ANN401 (duck Position)
+    def _force_close(self, position: Position) -> None:
         """Close one open position at the last available tradable bar."""
         if self.df_manage.empty or self.portfolio is None:
             return
-        instrument = getattr(position, "instrument", None)
-        if instrument is None:
-            instrument = self._instrument_for_symbol(getattr(position, "symbol", ""))
+        instrument = position.instrument or self._instrument_for_symbol(position.symbol)
         if instrument is None:
             return
-        direction = int(getattr(position, "direction", 1) or 1)
+        direction = int(position.direction or 1)
         side = Side.SELL if direction > 0 else Side.BUY
         order = instrument.make_order(
             side,
-            float(getattr(position, "qty", 0.0) or 0.0),
+            float(position.qty or 0.0),
             tag="Force_Close",
-            strategy=getattr(position, "strategy", None),
+            strategy=position.strategy,
         )
         if order.quantity <= 0:
+            return
+        fill_config = self._fill_config
+        if fill_config is None:
             return
         exit_row = self.df_manage.iloc[-1]
         exit_time = pd.Timestamp(exit_row.name)
         raw_market = tradable_close_at(exit_row)
         side_dir = 1 if side is Side.BUY else -1
-        market = apply_slippage(self._fill_config, raw_market, side_dir, is_entry=False)
+        market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
         fill_price = self._resolve_fill_price(order, market)
         if fill_price is None or fill_price <= 0:
             return
@@ -346,14 +349,14 @@ class BacktestExecutionClient:
         )
         self._apply_fill(order, fill)
 
-    def _instrument_for_symbol(self, symbol: str) -> Any:  # noqa: ANN401 (Instrument | None)
+    def _instrument_for_symbol(self, symbol: str) -> Instrument | None:
         """Best-effort typed instrument for a symbol (venue-scoped)."""
         if not symbol:
             return None
         try:
             from quant.instruments import EquityInstrument
 
-            return EquityInstrument(symbol=symbol, venue=self.venue)
+            return cast("Instrument", EquityInstrument(symbol=symbol, venue=self.venue))
         except Exception:
             return None
 
@@ -404,7 +407,7 @@ class BacktestVenue(BaseVenue):
         data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
-        execution_client: Any = None,  # noqa: ANN401 (duck execution client)
+        execution_client: ExecutionClientProtocol | None = None,
         logger: logging.Logger | None = None,
         open_time: time = time(13, 30),
         close_time: time = time(20, 0),

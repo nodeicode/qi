@@ -25,6 +25,7 @@ from typing import Any
 from quant.config._registry import config_source_by_name
 from quant.config.base import (
     ConfigSource,
+    ConfigVersion,
     parse_config,
     validate_config,
 )
@@ -52,9 +53,9 @@ class ConfigSync:
         self.logger = logger or _LOG
 
     @property
-    def last_version(self) -> Any | None:  # noqa: ANN401 (backend opaque value)
+    def last_version(self) -> ConfigVersion | None:
         """Last backend version seen (``None`` before the first adoption)."""
-        return getattr(self.source, "last_version", None)
+        return self.source.last_version
 
     @classmethod
     def from_backend(
@@ -62,7 +63,7 @@ class ConfigSync:
         backend: str,
         *,
         logger: logging.Logger | None = None,
-        **overrides: Any,  # noqa: ANN401 (backend kwargs)
+        **overrides: object,
     ) -> ConfigSync:
         """Select the config backend by name (spec `runtime-config` scenario)."""
         return cls(source=config_source_by_name(backend, **overrides), logger=logger)
@@ -77,7 +78,7 @@ class ConfigSync:
         return config
 
     @staticmethod
-    def validate(config: Any) -> bool:  # noqa: ANN401 (JSON payload)
+    def validate(config: object) -> bool:
         """Schema guard, kept from the original SSM poller surface."""
         return validate_config(config)
 

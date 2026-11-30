@@ -27,7 +27,8 @@ from typing import Any, Protocol, runtime_checkable
 _LOG = logging.getLogger(__name__)
 
 # Backend version token: int (SSM Version), (mtime_ns, size) (file), str (env).
-ConfigVersion = Any
+# Concrete union so the poll machinery and `last_version` are typed, not opaque.
+ConfigVersion = int | tuple[int, int] | str
 
 
 class ConfigPayloadError(ValueError):
@@ -47,7 +48,12 @@ class ConfigSource(Protocol):
 
     name: str
 
-    def scan(self) -> tuple[Any, Any] | None:
+    @property
+    def last_version(self) -> ConfigVersion | None:
+        """The backend version last seen (``None`` before the first poll)."""
+        ...
+
+    def scan(self) -> tuple[ConfigVersion, str | None] | None:
         """Return ``(current_version, raw_payload)`` or ``None`` on poll error."""
         ...
 
@@ -56,7 +62,7 @@ class ConfigSource(Protocol):
         ...
 
 
-def validate_config(config: Any) -> bool:  # noqa: ANN401 (JSON payload)
+def validate_config(config: object) -> bool:
     """Schema guard: a dict with a ``strategies`` list of ``{name: str, ...}``.
 
     An empty ``strategies`` list is valid — a "pause all" payload. Reference
@@ -65,20 +71,25 @@ def validate_config(config: Any) -> bool:  # noqa: ANN401 (JSON payload)
     """
     if not isinstance(config, dict):
         return False
-    strategies = config.get("strategies")
+    d = dict(config)
+    strategies = d.get("strategies")
     if not isinstance(strategies, list):
         return False
-    return all(
-        isinstance(entry, dict) and isinstance(entry.get("name"), str)
-        for entry in strategies
-    )
+    for entry in strategies:
+        if not isinstance(entry, dict):
+            return False
+        if not isinstance(dict(entry).get("name"), str):
+            return False
+    return True
 
 
-def parse_config(raw: Any) -> dict[str, Any]:  # noqa: ANN401 (backend payload)
+def parse_config(raw: object) -> dict[str, Any]:
     """Coerce a backend payload to a validated config dict.
 
     Accepts a JSON ``str``/``bytes`` payload or an already-parsed dict; raises
-    :class:`ConfigPayloadError` on any parse or schema failure.
+    :class:`ConfigPayloadError` on any parse or schema failure. The raw value
+    is intentionally broad (``object``) because a backend payload is opaque
+    until it is decoded and validated here.
     """
     if isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw).decode("utf-8")
@@ -89,7 +100,12 @@ def parse_config(raw: Any) -> dict[str, Any]:  # noqa: ANN401 (backend payload)
             raise ConfigPayloadError(f"JSON parse error: {e}") from e
     if not validate_config(raw):
         raise ConfigPayloadError("payload failed schema validation")
-    return raw
+    if not isinstance(raw, dict):
+        raise ConfigPayloadError("payload failed schema validation")
+    # Rebuild as a homogeneously-typed dict: ``raw`` was validated as a
+    # dict-of-anything, but the decoder does not narrow it further, so a fresh
+    # ``dict[str, Any]`` is constructed from its items.
+    return {str(k): v for k, v in raw.items()}
 
 
 class BaseConfigSource:
@@ -103,14 +119,14 @@ class BaseConfigSource:
 
     def __init__(self, *, logger: logging.Logger | None = None) -> None:
         self._config_logger = logger
-        self._last_version: Any = None
+        self._last_version: ConfigVersion | None = None
 
     @property
-    def last_version(self) -> Any | None:  # noqa: ANN401 (backend opaque value)
+    def last_version(self) -> ConfigVersion | None:
         """The backend version last seen (``None`` before the first poll)."""
         return self._last_version
 
-    def scan(self) -> tuple[Any, Any] | None:  # pragma: no cover - abstract
+    def scan(self) -> tuple[ConfigVersion, str | None] | None:  # pragma: no cover
         raise NotImplementedError
 
     def poll(self, logger: logging.Logger | None = None) -> dict[str, Any] | None:

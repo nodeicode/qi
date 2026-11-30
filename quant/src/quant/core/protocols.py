@@ -32,8 +32,10 @@ class StrategyProtocol(Protocol):
     venue: str
 
     # ``events`` and ``portfolio`` are the engine-injected author surfaces; a
-    # strategy types them locally, so the protocol keeps them structural.
-    def decide(self, events: Any, portfolio: Any) -> list[Any]: ...  # noqa: ANN401
+    # strategy types them locally, so the protocol keeps them structural. The
+    # concrete decision items a body returns are ``Order``/exit intents, but the
+    # protocol leaves the element type as ``Any`` because authors extend locally.
+    def decide(self, events: object, portfolio: object) -> list[Any]: ...
 
 
 # The strategy-facing ``DataHandlerProtocol`` is the same get_data(subscription,
