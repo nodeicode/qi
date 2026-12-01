@@ -58,9 +58,19 @@ class TestCalculateMetrics:
         bench = pd.Series(rng.normal(0.0003, 0.008, len(idx)), index=idx)
         metrics = calculate_metrics(returns, bench)
         expected = [
-            "Total_Return", "Benchmark_Return", "Annual_Return", "CAGR",
-            "Volatility", "Sharpe_Ratio", "Sortino_Ratio", "Max_Drawdown",
-            "Calmar_Ratio", "Beta", "Alpha", "Exposure", "Win_Rate",
+            "Total_Return",
+            "Benchmark_Return",
+            "Annual_Return",
+            "CAGR",
+            "Volatility",
+            "Sharpe_Ratio",
+            "Sortino_Ratio",
+            "Max_Drawdown",
+            "Calmar_Ratio",
+            "Beta",
+            "Alpha",
+            "Exposure",
+            "Win_Rate",
         ]
         for key in expected:
             assert key in metrics, f"missing metric key {key}"
@@ -68,9 +78,7 @@ class TestCalculateMetrics:
             assert np.isfinite(value), f"{key} is not finite: {value}"
 
     def test_empty_inputs_return_zero_without_raising(self):
-        metrics = calculate_metrics(
-            pd.Series(dtype=float), pd.Series(dtype=float)
-        )
+        metrics = calculate_metrics(pd.Series(dtype=float), pd.Series(dtype=float))
         for value in metrics.values():
             assert value == 0.0
 

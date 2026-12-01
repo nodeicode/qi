@@ -74,9 +74,7 @@ def calculate_metrics(
                 else 0.0
             )
             rf_daily = 0.04 / 252
-            expected = rf_daily + metrics["Beta"] * (
-                aligned["bench"].mean() - rf_daily
-            )
+            expected = rf_daily + metrics["Beta"] * (aligned["bench"].mean() - rf_daily)
             metrics["Alpha"] = (aligned["ret"].mean() - expected) * 252
         else:
             metrics["Beta"] = 0.0
