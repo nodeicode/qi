@@ -1,0 +1,59 @@
+name: "CodeQL"
+
+# Static security/correctness analysis, tuned from docs/DX_health_report.md.
+#
+# Split of responsibilities:
+#   - This workflow: correctness + security that static analysis can see
+#     (silent exception swallows, resource/lock handling, injection, crypto).
+#   - The DX health report + ruff/ty: self-containedness, magic-literals,
+#     duplication, readability — things a code analyzer cannot assess.
+# CodeQL is scoped to quant/src (see .github/codeql.yml) so vendor/docs/tests
+# never inflate signal, exactly the scope the report grades.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Weekly: Monday 03:00 UTC — catches drift on merged code without a PR.
+    - cron: "0 3 * * 1"
+
+permissions:
+  security-events: write
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.base_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ python ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          # security-and-quality = default security suite + extended
+          # correctness/quality queries — the half of the DX report that a
+          # static analyzer can actually hold the line on.
+          queries: security-and-quality
+          config-file: .github/codeql.yml
+
+      # Python needs no compile step; autobuild is effectively a no-op that
+      # prepares the environment for analysis.
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3

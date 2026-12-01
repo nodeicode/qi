@@ -1,0 +1,17 @@
+# CodeQL configuration — tuned from docs/DX_health_report.md.
+#
+# Scope analysis to production source only (the surface the report grades),
+# mirroring how CI already type/lint-gates quant/src rather than the whole
+# tree. Tests, docs, and the lockfile are deliberately excluded so query
+# results reflect shipped code, not scaffolding.
+
+name: "Qi CodeQL config"
+
+paths:
+  - quant/src
+
+paths-ignore:
+  - quant/tests
+  - docs
+  - infrastructure
+  - .venv
