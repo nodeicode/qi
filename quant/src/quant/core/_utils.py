@@ -1,24 +1,15 @@
 """
 Engine leaf helpers (strategy-dataflow).
 
-The legacy signal-string routing vocabulary (`SignalType`, `AssetClass`,
-`SignalRegistry`/`SIGNAL_REGISTRY`, `signal_asset_class`, `signal_direction`)
-is removed — routing starts from typed instruments and the author body owns
-decisions, sizing, and risk exits, so no signal string determines who
-executes (spec `execution` `Asset-class routing` REMOVED).
+Small, dependency-leaf helpers shared across the engine/live layers. Decisions,
+sizing, and risk exits are owned by the author body, which reads typed
+instruments + the injected Portfolio; these helpers carry only the
+engine-internal bookkeeping the shared decision path needs.
 
-What remains here:
 * ``tick_dispatch_ns`` / ``set_tick_dispatch_ns`` — the trader's dispatch-jitter
   context read by the monitor plane.
 * ``_trim_incomplete_daily_bar`` — the backtest data handler's daily-closure
   trim.
-
-The deleted engine machinery (``fetch_data`` / ``fetch_manage_data`` /
-``check_entry_gate`` / ``evaluate_manage_exit`` / ``call_manage_trade`` /
-``inject_indicators``/``DEFAULT_INDICATOR_COLUMNS`` / the manage-telemetry
-contexts) is gone with the methods it served; the author body now sizes and
-evaluates exits from instrument contract facts + the injected Portfolio, and
-contract facts moved to the typed instruments (``quant.instruments``).
 """
 
 from __future__ import annotations

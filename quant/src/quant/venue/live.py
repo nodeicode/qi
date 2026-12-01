@@ -288,10 +288,3 @@ class LiveExecutionClient:
     def _venue_or_none(self) -> Venue | None:
         """The live venue currently bound (swap-able for a session stub)."""
         return self.venue
-
-    @staticmethod
-    def _coerce_now(now: datetime.datetime) -> datetime.datetime:
-        """Canonicalise a scalar timestamp to tz-naive UTC (engine contract)."""
-        if getattr(now, "tzinfo", None) is not None:
-            return now.astimezone(datetime.UTC).replace(tzinfo=None)
-        return now

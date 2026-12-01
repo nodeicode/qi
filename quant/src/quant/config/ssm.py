@@ -77,7 +77,6 @@ class SSMConfigSource(BaseConfigSource):
         self._param_name = param_name
         self._region_name = region_name
         self._ssm: _SSMClient | None = None  # lazy boto3 SSM client
-        self._cached_value: str | None = None
 
     def _client(self) -> _SSMClient:
         """Lazily create the boto3 SSM client (never at import time)."""
@@ -96,8 +95,6 @@ class SSMConfigSource(BaseConfigSource):
             param = response["Parameter"]
             version: int = int(param["Version"])
             value: str = param["Value"]
-            self._cached_value = value
             return version, value
         except Exception:
-            self._cached_value = None
             return None  # poll error — silent; prior config stays active

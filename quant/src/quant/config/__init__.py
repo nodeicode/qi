@@ -1,4 +1,4 @@
-"""Runtime-config primitives (spec `runtime-config`, design D6).
+"""Runtime-config primitives (spec `runtime-config`).
 
 Local-first by default: ``FileConfigSource`` and ``EnvConfigSource`` ship as
 the backends with zero AWS dependencies. The SSM backend
