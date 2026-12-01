@@ -15,3 +15,31 @@ paths-ignore:
   - docs
   - infrastructure
   - .venv
+
+query-filters:
+  # Suppress ONLY the security-and-quality *quality* queries that are provably
+  # idiomatic / not actionable for this codebase (triage in
+  # docs/DX_health_report.md CodeQL section). Each of these is a true false
+  # positive here; the review that confirmed them inspected every instance.
+  #
+  #   py/ineffectual-statement      — all occurrences are `...` bodies of
+  #                                   @overload / Protocol / abstract stubs,
+  #                                   the idiom Python requires for overloads.
+  #   py/unsafe-cyclic-import       — all occurrences are `if TYPE_CHECKING:`
+  #                                   type-only imports in instruments/order/
+  #                                   portfolio; the runtime graph is acyclic
+  #                                   and import layering is test-enforced.
+  #   py/unused-import              — the 2 occurrences are intentional
+  #                                   `# noqa: F401 (re-exported for consumers)`
+  #                                   public re-exports.
+  #   py/unnecessary-delete         — `del event` in NoopEmitter is how the
+  #                                   unused param is acknowledged; no runtime
+  #                                   effect, and removing it would trip the
+  #                                   unused-argument linter.
+  #
+  # py/empty-except and py/unused-global-variable stay VISIBLE: those were real
+  # (silent handlers, dead module globals) and have now been fixed in code.
+  - exclude: { id: py/ineffectual-statement }
+  - exclude: { id: py/unsafe-cyclic-import }
+  - exclude: { id: py/unused-import }
+  - exclude: { id: py/unnecessary-delete }

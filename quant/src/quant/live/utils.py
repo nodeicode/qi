@@ -358,6 +358,7 @@ def parse_interval(interval: str) -> datetime.timedelta:
         elif unit == "d":
             return datetime.timedelta(days=value)
     except Exception:
+        # Not a parseable interval: fall through to the 60-minute default.
         pass
     return datetime.timedelta(minutes=60)
 

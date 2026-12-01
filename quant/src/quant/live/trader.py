@@ -109,7 +109,6 @@ atexit.register(cleanup)
 # **fallback** when a strategy config omits DATA_DELAY; strategy.config wins.
 # TODO: set LIVE_DATA_DELAY_MINUTES=0 when upgrading to real-time SIP.
 # -----------------------------------------------------------------------------
-_LIVE_DATA_DELAY_MINUTES: int = int(os.environ.get("LIVE_DATA_DELAY_MINUTES", "15"))
 
 
 # -----------------------------------------------------------------------------
@@ -453,6 +452,7 @@ class UnifiedTrader:
                         if datetime.date.fromisoformat(exp_str) < today:
                             expired.append(pos)
                     except ValueError:
+                        # A malformed expiry just skips this option position.
                         pass
                 for pos in expired:
                     self.logger.info(
@@ -849,6 +849,7 @@ class UnifiedTrader:
                             {"kind": "heartbeat", "main_loop_lag_ns": main_loop_lag_ns}
                         )
                     except Exception:
+                        # A monitor failure must never halt the tick loop.
                         pass
 
                 # Sleep until next minute starts to prevent drift

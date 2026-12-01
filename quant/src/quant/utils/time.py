@@ -60,6 +60,7 @@ def _interval_timedelta(interval: str) -> datetime.timedelta:
         if unit == "d":
             return datetime.timedelta(days=value)
     except (TypeError, ValueError, IndexError):
+        # Not a parseable value: fall back to the 60-minute default.
         pass
     return datetime.timedelta(minutes=60)
 

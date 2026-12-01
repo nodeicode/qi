@@ -126,15 +126,33 @@ in `data_handler`; derive the others from it.
 CodeQL (GitHub's static security/correctness analyzer) cannot assess §7
 self-containedness, magic literals, or duplication — those stay human/lint gates
 (`ruff` + review, benchmarked against `core.py`). CodeQL covers the **other
-half**: correctness and security that silent handlers can hide. The workflow in
-`.github/workflows/codeql.yml` is scoped to production code, runs on every
-push/PR to `main` and weekly, and uses the `security-and-quality` query suite.
+half**: correctness/security and dead code. The workflow in
+`.github/workflows/codeql.yml` is scoped to `quant/src`, runs on every push/PR
+to `main` and weekly, and uses the `security-and-quality` suite.
 
-Suggested follow-ups to fold into the analysis config once the section-1 letter
-sweep lands:
-- Add a CodeQL path scope (`quant/src`) so vendor/doc/tests never inflate signal.
-- Keep correctness queries on; alert on over-broad `except` and resource/lock
-  handling — the robustness dimension that static analysis *can* see.
+**First-run triage (every non-security finding was inspected at the code):**
+
+* **Real issues — fixed in code, kept visible:**
+  - `py/unused-global-variable` ×3 — genuinely dead module globals
+    (`trader._LIVE_DATA_DELAY_MINUTES`, `engine.logger`, `data_handler._log`)
+    removed.
+  - `py/empty-except` ×4 — intentional silent handlers hardened with
+    self-contained `why` comments (heartbeat must not halt the loop; parse
+    fallbacks) so the robustness contract is explicit.
+* **Provably-idiomatic false positives — suppressed with rationale in
+  `.github/codeql.yml`:**
+  - `py/ineffectual-statement` (25) — every hit is a `...` body of
+    `@overload`/Protocol/abstract stubs (the idiom Python requires).
+  - `py/unsafe-cyclic-import` (18) — every hit is an `if TYPE_CHECKING:`
+    type-only import in instruments/order/portfolio; the runtime graph is
+    acyclic and the import-layering test enforces the one-way flow.
+  - `py/unused-import` (2) — intentional `# noqa: F401 (re-exported)` public
+    re-exports.
+  - `py/unnecessary-delete` (1) — `del event` acknowledges an unused param
+    (removing it trips the unused-argument linter); no runtime effect.
+
+`py/empty-except` and `py/unused-global-variable` stay enabled; the suppression
+list is deliberately narrow and every entry is code-verified, not assumed.
 
 ## Definition of done before reopening major work
 

@@ -34,7 +34,6 @@ from .cache.paths import resolve_cache_root
 from .cache.stock import StockDataCache
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
-_log = logging.getLogger(__name__)
 
 # US-equity session clock: resolves the first decision bar of the next trading
 # day (09:30 ET) for the MemBars session-open edge-wait (see

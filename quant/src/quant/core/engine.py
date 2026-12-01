@@ -41,8 +41,6 @@ from quant.venue.base import DataSourceProtocol, Venue, to_utc_naive
 
 __all__ = ["Events", "TradingEngine"]
 
-logger = logging.getLogger(__name__)
-
 
 def _is_daily_cadence(cadence: str) -> bool:
     """True for daily-or-longer bar cadences (``1d`` / ``1wk`` / ``1mo``).
