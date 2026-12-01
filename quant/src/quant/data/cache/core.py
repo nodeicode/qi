@@ -39,6 +39,17 @@ _DEFAULT_BUSY_TIMEOUT_MS: int = 5_000
 # Checksum read block size, large enough to amortize syscalls on big files.
 _CHECKSUM_CHUNK_BYTES: int = 1024 * 1024
 
+# Serialize catalog (re)initialization across ArrowIpcCache instances in this
+# process. The constructor runs schema DDL + a BEGIN IMMEDIATE migration on a
+# fresh per-instance connection; two threads doing that concurrently on the
+# same SQLite file reliably hit SQLITE_BUSY "database is locked", which a
+# busy_timeout will not retry for a write-upgrade race. The per-instance
+# self._lock cannot coordinate threads that each hold their own instance, so a
+# shared module-level construction lock does. Cross-process safety stays on
+# WAL + busy_timeout for the data-path connections; this lock closes the
+# same-process constructor race deterministically.
+_INIT_CATALOG_LOCK: threading.RLock = threading.RLock()
+
 
 # One prepared day partition: UTC date key, built table, content digest.
 class _DayGroup(NamedTuple):
@@ -138,7 +149,8 @@ class ArrowIpcCache:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._busy_timeout_ms = busy_timeout_ms
-        self._init_catalog()
+        with _INIT_CATALOG_LOCK:
+            self._init_catalog()
         self.cleanup_temporary_files()
 
     def _connect(self) -> sqlite3.Connection:
