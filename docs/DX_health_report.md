@@ -132,32 +132,66 @@ to `main` and weekly, and uses the `security-and-quality` suite.
 
 **First-run triage (every non-security finding was inspected at the code):**
 
-* **Real issues — fixed in code, kept visible:**
+* **Real issues — fixed in code:**
   - `py/unused-global-variable` ×3 — genuinely dead module globals
     (`trader._LIVE_DATA_DELAY_MINUTES`, `engine.logger`, `data_handler._log`)
     removed.
-  - `py/empty-except` ×4 — intentional silent handlers hardened with
-    self-contained `why` comments (heartbeat must not halt the loop; parse
-    fallbacks) so the robustness contract is explicit.
-* **Provably-idiomatic false positives — suppressed with rationale in
-  `.github/codeql.yml`:**
-  - `py/ineffectual-statement` (25) — every hit is a `...` body of
-    `@overload`/Protocol/abstract stubs (the idiom Python requires).
-  - `py/unsafe-cyclic-import` (18) — every hit is an `if TYPE_CHECKING:`
-    type-only import in instruments/order/portfolio; the runtime graph is
-    acyclic and the import-layering test enforces the one-way flow.
-  - `py/unused-import` (2) — intentional `# noqa: F401 (re-exported)` public
-    re-exports.
-  - `py/unnecessary-delete` (1) — `del event` acknowledges an unused param
-    (removing it trips the unused-argument linter); no runtime effect.
+  - `py/empty-except` ×4 — silent handlers hardened with self-contained `why`
+    comments (heartbeat must not halt the loop; parse fallbacks).
+* **Interim suppressions — DO NOT leave these in place; restructure the code
+  so each query passes natively, then delete the `.github/codeql.yml`
+  `query-filters` entry.** See the task list below for the intended design of
+  each fix:
+  - `py/ineffectual-statement` (25)
+  - `py/unsafe-cyclic-import` (18)
+  - `py/unused-import` (2)
+  - `py/unnecessary-delete` (1)
 
-`py/empty-except` and `py/unused-global-variable` stay enabled; the suppression
-list is deliberately narrow and every entry is code-verified, not assumed.
+## Tasks — remove the CodeQL suppressions by changing the code
+
+Each task keeps `query-filters` narrow today but sets the target as: the query
+passes with **no** exclusion, because the code no longer triggers it.
+
+1. **`py/ineffectual-statement` — structure stub bodies so `...` is not dead.**
+   Every hit is a `...` body of an `@overload`, `Protocol`, or abstract method.
+   Goal: make each pass without a suppression — e.g. replace `...` with an
+   explicit, status-meaningful body where the language allows (`@overload`
+   bodies may raise `NotImplementedError`, the documented overload contract),
+   or pull shared Protocol stub bodies into a concrete helper/mixin so
+   `Protocol` methods close over a real (non-`)`-only) default. Preserve type
+   checking; verify with `ty` after each change.
+2. **`py/unsafe-cyclic-import` — break the instrument ↔ order ↔ portfolio
+   module cycle.** Every hit is an `if TYPE_CHECKING:` type-only import in
+   `order.py`, `instruments/*`, and `portfolio/base.py` (`ty`/mypy-only names:
+   `Order`, `OrderPriceType`, `Side`, `Instrument`). Goal: an acyclic module
+   DAG with **no** module-level import that CodeQL can see (including behind
+   `TYPE_CHECKING`) — move the shared enums/types (`Side`, `OrderPriceType`,
+   `Instrument`) into a leaf `quant.core._types`/`quant.utils` module that
+   order/instruments/portfolio all import one-way, and drop the `TYPE_CHECKING`
+   wrappers. The import-layering test must still pass.
+3. **`py/unused-import` — make the two re-exports visible to the analyzer.**
+   `core/protocols.py` re-exports `PositionDict` and `DataHandlerProtocol` for
+   consumers (marked `# noqa: F401`). Goal: declare the re-export so both ruff
+   and CodeQL see the names as used — add them to the module `__all__` (and the
+   package facade), so the `# noqa` and the exclusion can be dropped.
+4. **`py/unnecessary-delete` — acknowledge the unused param without `del`.**
+   `NoopEmitter.emit` uses `del event` to mark the parameter unused. Goal:
+   match the `Emitter` protocol parameter while keeping the body meaningful to
+   static analysis — e.g. reference `event` in a no-op with real type meaning
+   (an `assert event is not None` guard, or a debug log of its keys) — and
+   drop the exclusion. Confirm ruff ARG + `ty` conformance still pass.
+
+**Definition of done for each:** its `query-filters` line is removed from
+`.github/codeql.yml`, the analysis reruns green, `ruff` + `ty` + the import
+layering test stay green, and the removed rule does not reappear as an alert.
 
 ## Definition of done before reopening major work
 
 - [ ] Section-1 design-letter sweep (`D4`/`D6`/`D13`/`D14` → self-contained sentences).
 - [ ] Interval/daily convention deduped onto `utils/time` + one `data_handler` table.
 - [ ] Magic-literal hoisting in `engine`, `portfolio`, `instruments`, `data_handler`, `ssm`.
+- [ ] **Remove the four CodeQL `query-filters` exclusions by restructuring code**
+      (ineffectual-statement stub bodies, instrument↔order↔portfolio cycle,
+      re-export visibility, unused-param idiom) per the task list above.
 - [ ] `uv run test` green, `ruff check .` + `format --check` clean, `ty check` clean.
-- [ ] CodeQL analysis green and warning-free on `quant/src`.
+- [ ] CodeQL analysis green and warning-free on `quant/src` with `query-filters` empty.
