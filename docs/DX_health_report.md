@@ -1,197 +1,138 @@
-# Qi — DX / code-health audit (living document)
+# Qi — DX Health Report & Roadmap
 
-> Refresh of the local DX health audit against **current `main`** after the
-> stabilisation pass (OTel monitor consumer, config consolidation, quantstats
-> metrics, dead-code removal). This is a maintained record that drifts with
-> the codebase — update it whenever the referenced surface changes. It is the
-> input that tunes the CodeQL CI gate (see the final section).
+> Living document. State snapshot and prioritized DX roadmap for the current
+> `main`. It is maintained as the codebase drifts — update it whenever a task
+> lands or a gate changes. The standard every file is measured against is the
+> `quant/src/quant/data/cache/core.py` exemplar (§ exemplar below).
+
+---
+
+## Why we're stable (the baseline we're protecting)
+
+`main` is **green and deterministic** across every change. This is not a
+coincidence — it's held by a small set of concrete gates:
+
+1. **Deterministic CI that no longer flakes.** The SQLite constructor race
+   (`sqlite3.OperationalError: database is locked` in `data/cache/core.py`)
+   was the one flaky test; it's fixed with a serialized catalog-init lock and
+   now passes under stress. CI — Test Suite is green on every commit.
+2. **Formal parity/validation is a committed test, not a one-off.**
+   - `test_all_primitives_parity` — engine decision path == `Backtester`, and
+     **live venue == backtest decisions** (offline stub broker), + golden.
+   - `test_determinism_two_process` — two-process golden replay.
+   - `test_golden_regression` / `test_golden_example_equity` — frozen artifact.
+   - `test_broker_trader_parity` — the broker-backed `UnifiedTrader` (mocked
+     Alpaca) executes and is byte-identical across reruns.
+3. **Strict quality gates in CI (`ci.yml`):** `ruff check`, `ruff
+   format --check`, `ty check src/quant`, `uv run test` (78% coverage gate).
+   Current: **601 passed / 81.7% coverage**, all gates clean.
+4. **Static security analysis is live and clean.** CodeQL (security-and-quality
+   on `quant/src`) on every push/PR + weekly: **zero security alerts**, and the
+   non-security findings have been resolved or explicitly scoped (§ CodeQL).
+5. **Dead code removed, silent handlers hardened.** Dead module globals
+   (`trader._LIVE_DATA_DELAY_MINUTES`, `engine.logger`, `data_handler._log`)
+   and bare `except: pass` blocks are gone — the robustness contract is now
+   explicit, not incidental.
+6. **A clear, enforced architecture.** Import layering is enforced by a test
+   (not a linter), the 8-primitive set is counted, and backtest/live share the
+   same decision pipeline with the venue as the only seam.
+
+We're stable **because** of those reasons. The work below is **deliberate
+improvement on top of a stable base** — never the reverse.
+
+---
 
 ## The exemplar — `quant/src/quant/data/cache/core.py`
 
-This module is the bar every other file is measured against for DX and
-readability. Its concrete, copyable habits:
+The bar every file is measured against. Copyable habits:
 
-- **Named type aliases and `NamedTuple` carriers** (`_DayGroup`, `_OrphanedFile`,
-  `_CommitContext`) make data shapes self-documenting instead of ad-hoc tuples.
-- **Every magic number hoisted to a module constant with a `why` comment**:
-  `_NS_PER_DAY`, `_RACE_RESYNC_ATTEMPTS`, `_INACTIVE_RECLAIM_AGE`,
-  `_DEFAULT_BUSY_TIMEOUT_MS`, `_CHECKSUM_CHUNK_BYTES`.
-- **Section-separator comments** (`# ---- Title ----`) group DDL, pipelines,
-  and helpers so a long file stays navigable.
-- **Every method has a self-contained docstring**; inline `#` notes are
-  understandable from the words on the line alone (AGENTS.md §7).
-- **Fail-fast robustness**: explicit validation and defensive checks raise
-  with actionable messages rather than silently swallowing.
-- `from __future__ import annotations`, whole-file typing, and no net-new
-  non-leafs dependencies.
+- **Named `NamedTuple` carriers** (`_DayGroup`, `_OrphanedFile`,
+  `_CommitContext`) make data shapes self-documenting.
+- **Every magic number hoisted to a module constant with a `why` comment**
+  (`_NS_PER_DAY`, `_RACE_RESYNC_ATTEMPTS`, `_INACTIVE_RECLAIM_AGE`,
+  `_DEFAULT_BUSY_TIMEOUT_MS`, `_CHECKSUM_CHUNK_BYTES`).
+- **Section separators** keep long files navigable.
+- **Self-contained comments/docstrings** (AGENTS.md §7) — understandable from
+  the words on the line alone.
+- **Fail-fast robustness**: explicit validation raises actionable messages
+  rather than silently swallowing.
+- `from __future__ import annotations`, whole-file typing, no net-new
+  non-leaf dependencies.
 
-## Status after the stabilisation pass
+Four dimensions grade everything: **(1) self-containedness (§7), (2)
+magic-literal hygiene, (3) duplication, (4) robustness.**
 
-The previous draft's systemic findings were largely actioned. **Resolved:**
+---
 
-| Finding (was) | Resolution |
-|---|---|
-| `data_handler.py` `.env` path → nonexistent `quant/src/quant/.env` (credentials never loaded) | Resolves to the repo root; missing file is silent (env-set creds still work) |
-| `engine._BUFFER_MAXLEN=64` documented but never enforced | `_prune_buffers()` now evicts the oldest buffer; the bound is real |
-| Dead write-only `ssm._cached_value` | Removed |
-| Dead `venue/live._coerce_now` | Removed |
-| `core/_utils.py` changelog docstring enumerating deleted names (§7) | Rewritten self-contained |
-| `config/__init__.py` bare `design D6` anchor | Removed |
-| Legacy-name comment refs (`ExecutorRouter`/`MarketSchedule`/etc.) in `venue/*` | Rewritten self-contained |
-| Unrealized "age span" claim in `observability.py` | Demoted to an honest "no age spans registered yet" note |
-| Bespoke backtest metrics + DSR/PSR/Monte-Carlo (`calculate_metrics`) | Replaced with `quantstats`-backed standard metrics |
-| Orphaned `live/config_sync.py` compat shim | Deleted; consolidated on `quant.config.sync` |
-| Monitor consumer emitting into a void (sidecar not in repo) | Built-in OpenTelemetry consumer (`quant.live.monitor.emit`) |
+## Prioritized DX roadmap
 
-**Gate health:** `uv run test` → **601 passed, 81.7% coverage** (gate 78%);
-`ruff check .` + `ruff format --check` clean; `ty check src/quant` clean.
-Live/broker parity is now an explicit test (`test_broker_trader_parity.py`).
+> Priorities are value-divided-by-risk. P1 removes CodeQL suppressions by
+> restructuring (value: no hidden findings), lowest-risk first. P2 is
+> readability cleanup — mechanical, zero behavior change. P3 is deferred ideas.
 
-## Scoring (across the four dimensions)
+### P1 — Remove the four CodeQL suppressions by changing the code
 
-Dimensions: **(1) self-containedness (§7), (2) magic-literal hygiene,
-(3) duplication, (4) robustness.**
+Today `.github/codeql.yml` carries `query-filters` exclusions for four
+*quality* families. **Do not leave these in place.** Restructure the code so
+each query passes with **no** exclusion, then delete its `query-filters` line.
+All are triaged at the code level; these are the intended designs, in
+execution order:
 
-| Area | Grade | Highest-value remaining item |
+| # | Rule | Design for the fix | Risk |
+|---|---|---|---|
+| P1.4 | `py/unnecessary-delete` ×1 | `NoopEmitter.emit` uses `del event` to acknowledge the unused param. Replace with a typed no-op that references it (`assert event is not None`, or a debug log of its keys); keep ruff ARG + `ty` conformance. | low |
+| P1.3 | `py/unused-import` ×2 | `core/protocols.py` re-exports `PositionDict` & `DataHandlerProtocol` for consumers (`# noqa: F401`). Declare them in `__all__` + the package facade so ruff *and* CodeQL see them as used; drop the noqa + exclusion. | low |
+| P1.1 | `py/ineffectual-statement` ×25 | Every hit is a `...` body of an `@overload`/`Protocol`/abstract stub. Give each a real, status-meaningful body where the language allows (`@overload` may `raise NotImplementedError`), or pull shared proto bodies into a concrete mixin/helper. Keep `ty` green. | medium |
+| P1.2 | `py/unsafe-cyclic-import` ×18 | Every hit is an `if TYPE_CHECKING:` type-only import in `order.py` / `instruments/*` / `portfolio/base.py` (`Side`, `OrderPriceType`, `Instrument`). Break the module cycle: move the shared enums/types to a leaf `_types` module so the DAG is acyclic, drop the `TYPE_CHECKING` wrappers. The import-layering test must still pass. **Do last, and re-run the full suite + two-process golden.** | high |
+
+**DoD per task:** its `query-filters` line is deleted, analysis reruns green,
+`ruff` + `ty` + import-layering stay green, and the rule does not reappear.
+
+### P2 — Readability cleanup (mechanical, zero behavior change)
+
+| # | Item | Detail |
 |---|---|---|
-| engine (`core/engine.py`) | **Good** | `_is_daily_cadence` duplicates the daily-interval convention (dim 3); `"1h"`/`100_000.0` fallbacks uncommented (dim 2) |
-| core `_utils` / `protocols` | **Good** | bare `(spec \`strategy-authoring\`)` doc anchor (dim 1) |
-| observability | **Good** | none blocking |
-| config (`config/*`) | **Good** | `(spec \`runtime-config\`)` doc anchors repeat in every module (dim 1); `ssm` `timeout=2` magic (dim 2) |
-| venue (`venue/*`) | **Good** | a handful of `(spec \`…\`)` anchors (dim 1) |
-| portfolio (`portfolio/*`) | **Good** | **`design D4` design-letter refs** (dim 1, strongest violation in-tree) |
-| instruments (`instruments/*`) | **Good** | **`design D14` design-letter refs ×4** (dim 1); `1e-9` epsilon uncommented (dim 2) |
-| data (`data/*`) | **Good** | **`design D13` refs ×2**; interval/daily convention still multi-spelled (dim 3) |
-| live / trader / monitor | **Good** | `design D6` at `trader.py:116` (dim 1) |
-| backtest | **Good** | — |
+| P2.1 | **Section-1 design-letter sweep** | Drop the ~10 *design-letter* refs — `D4` (`portfolio/*`), `D6` (`trader.py`), `D13` (`data/*`), `D14` (`instruments/*`) — leaving the self-contained sentence that stays on the line. These are the only definite §7 violations. |
+| P2.2 | **Interval/daily convention dedup** | The "is this daily?" predicate and the interval tables are still multi-spelled: `utils/time._DAILY_INTERVALS` vs `engine._is_daily_cadence` vs `data/_times._is_daily` vs `backtest_data_handler "1d"`; and `data_handler` carries `_map_interval_to_timeframe` / `_normalize_interval` / `_interval_to_schema`. Collapse onto one canonical daily predicate (`utils/time`) + one table in `data_handler`. |
+| P2.3 | **Magic-literal hoisting** | Hoist (with `why` comments) `"1h"` + `100_000.0` fallbacks (`engine`), `100_000.0` (`portfolio`), `1e-9` (`instruments`), `570` RTH minutes (`data_handler`), `timeout=2`/`"21600"` (`ssm`). |
+| P2.4 | **Bare `(spec \`…\`)` doc anchors** (~25) | Not violations, but the exemplar has none. Prefer a self-contained sentence; a spec link may supplement, never replace, the meaning. |
 
-## Remaining findings, prioritised
+### P3 — Deferred / ideas
 
-### 1. Design-letter references — the only definite §7 violations left (~10 sites)
+- **Real broker paper runbook** — a documented paper-account dry run
+  (`quant[alpaca]`, `QI_CONFIG_BACKEND=file`, `UnifiedTrader().run()`). CI can't
+  cover this (needs live creds + market hours); it's the one gap between
+  formal parity validation and a live broker.
+- **Age ∥ duration spans** — the observability design keeps staleness
+  perpendicular to duration, but no age span is registered yet. A producer
+  that measures feed staleness adds its member to `SpanName` and it flows
+  through the OTel consumer automatically.
+- **Live broker parity fixture reuse** — surface the broker-backed
+  `UnifiedTrader` parity helper as a conftest fixture so more live tests reuse
+  it without rebuilding mocks.
 
-These cite internal plan letters as the explanation and are exactly what the
-exemplar avoids (nothing in `core.py` references a plan):
+---
 
-- `portfolio/__init__.py`, `portfolio/base.py` → **`design D4`** / `(spec \`portfolio\`, D4)`
-- `instruments/__init__.py`, `instruments/_registry.py`, `instruments/base.py` (×2) → **`design D14`**
-- `data/__init__.py`, `data/_registry.py` → **`design D13`**
-- `live/trader.py:116` → **`design D6`**
+## CodeQL posture
 
-Fix: drop the letter; keep the sentence already on the line. Mechanical, no
-behavior change.
+CodeQL cannot assess §7 self-containedness, magic literals, or duplication —
+those stay human/lint gates. It covers correctness/security and dead code.
+Current split:
 
-### 2. Bare `(spec \`capability\`)` doc anchors (~25 sites)
+- **Real findings — fixed in code:** `py/unused-global-variable` ×3 (dead
+  globals removed), `py/empty-except` ×4 (silent handlers now commented).
+- **Interim suppressions:** the four families in P1. `py/ineffectual-statement`,
+  `py/unsafe-cyclic-import`, `py/unused-import`, `py/unnecessary-delete` are the
+  current `query-filters` entries; removing them is P1's whole point.
+- **Zero security alerts.** Keep the `security-and-quality` suite on
+  `quant/src`.
 
-Not a violation of the letter (they name a capability, not a ticket), but the
-exemplar has none. Treat as soft debt: prefer a self-contained sentence; a spec
-link may *supplement* but never *replace* the meaning.
-
-### 3. Magic literals with no rationale
-
-- `engine.py` — `cadence … else "1h"` (×2), `INITIAL_CAPITAL` default `100_000.0`.
-- `portfolio.py` — `starting_equity=100_000.0` default + snapshot fallback.
-- `instruments/base.py` — `1e-9` rounding epsilon (uncommented).
-- `data_handler.py:267` — `570` = 9:30 ET in minutes (RTH boundary), no comment.
-- `config/ssm.py` — `timeout=2`, `"us-east-1"` fallback, `"21600"` TTL.
-
-Fix: hoist each to a module constant with a `why` comment, per the exemplar.
-
-### 4. Duplication — the "daily"/interval convention is still multi-spelled
-
-- Daily: `utils/time._DAILY_INTERVALS` vs `core/engine._is_daily_cadence` vs
-  `data/_times._is_daily` (private) vs `backtest_data_handler` `interval == "1d"`
-  vs `data_handler` `["1d","d"]` checks — at least four spellings of "is this
-  daily?".
-- Interval tables: `data_handler` carries `_map_interval_to_timeframe`,
-  `_normalize_interval`, and `_interval_to_schema` as three parallel tables (plus
-  the uncommented `"5m"→ohlcv-1m` in `_normalize_interval`).
-
-Fix: keep one canonical daily predicate (in `utils/time`) and one interval table
-in `data_handler`; derive the others from it.
-
-### 5. Deliberate, documented TODOs (not debt — keep)
-
-- `trader.py:110` — `LIVE_DATA_DELAY_MINUTES=0` pending a real-time SIP upgrade.
-- `data/ws/streams/alpaca.py:60` — `url_override` feed workaround, **still
-  required** at the pinned `alpaca-py==0.43.2` (its `StockDataStream` rejects
-  `DataFeed.DELAYED_SIP`); verified against the installed pin.
-
-### 6. Not-a-finding: abstract NotImplemented
-
-`config/base.py`, `strategies/base.py`, `backtest/base_backtest.py` raise
-`NotImplementedError` as abstract-contract stubs — intentional, not incomplete.
-
-## Tuning static analysis (CodeQL) from this report
-
-CodeQL (GitHub's static security/correctness analyzer) cannot assess §7
-self-containedness, magic literals, or duplication — those stay human/lint gates
-(`ruff` + review, benchmarked against `core.py`). CodeQL covers the **other
-half**: correctness/security and dead code. The workflow in
-`.github/workflows/codeql.yml` is scoped to `quant/src`, runs on every push/PR
-to `main` and weekly, and uses the `security-and-quality` suite.
-
-**First-run triage (every non-security finding was inspected at the code):**
-
-* **Real issues — fixed in code:**
-  - `py/unused-global-variable` ×3 — genuinely dead module globals
-    (`trader._LIVE_DATA_DELAY_MINUTES`, `engine.logger`, `data_handler._log`)
-    removed.
-  - `py/empty-except` ×4 — silent handlers hardened with self-contained `why`
-    comments (heartbeat must not halt the loop; parse fallbacks).
-* **Interim suppressions — DO NOT leave these in place; restructure the code
-  so each query passes natively, then delete the `.github/codeql.yml`
-  `query-filters` entry.** See the task list below for the intended design of
-  each fix:
-  - `py/ineffectual-statement` (25)
-  - `py/unsafe-cyclic-import` (18)
-  - `py/unused-import` (2)
-  - `py/unnecessary-delete` (1)
-
-## Tasks — remove the CodeQL suppressions by changing the code
-
-Each task keeps `query-filters` narrow today but sets the target as: the query
-passes with **no** exclusion, because the code no longer triggers it.
-
-1. **`py/ineffectual-statement` — structure stub bodies so `...` is not dead.**
-   Every hit is a `...` body of an `@overload`, `Protocol`, or abstract method.
-   Goal: make each pass without a suppression — e.g. replace `...` with an
-   explicit, status-meaningful body where the language allows (`@overload`
-   bodies may raise `NotImplementedError`, the documented overload contract),
-   or pull shared Protocol stub bodies into a concrete helper/mixin so
-   `Protocol` methods close over a real (non-`)`-only) default. Preserve type
-   checking; verify with `ty` after each change.
-2. **`py/unsafe-cyclic-import` — break the instrument ↔ order ↔ portfolio
-   module cycle.** Every hit is an `if TYPE_CHECKING:` type-only import in
-   `order.py`, `instruments/*`, and `portfolio/base.py` (`ty`/mypy-only names:
-   `Order`, `OrderPriceType`, `Side`, `Instrument`). Goal: an acyclic module
-   DAG with **no** module-level import that CodeQL can see (including behind
-   `TYPE_CHECKING`) — move the shared enums/types (`Side`, `OrderPriceType`,
-   `Instrument`) into a leaf `quant.core._types`/`quant.utils` module that
-   order/instruments/portfolio all import one-way, and drop the `TYPE_CHECKING`
-   wrappers. The import-layering test must still pass.
-3. **`py/unused-import` — make the two re-exports visible to the analyzer.**
-   `core/protocols.py` re-exports `PositionDict` and `DataHandlerProtocol` for
-   consumers (marked `# noqa: F401`). Goal: declare the re-export so both ruff
-   and CodeQL see the names as used — add them to the module `__all__` (and the
-   package facade), so the `# noqa` and the exclusion can be dropped.
-4. **`py/unnecessary-delete` — acknowledge the unused param without `del`.**
-   `NoopEmitter.emit` uses `del event` to mark the parameter unused. Goal:
-   match the `Emitter` protocol parameter while keeping the body meaningful to
-   static analysis — e.g. reference `event` in a no-op with real type meaning
-   (an `assert event is not None` guard, or a debug log of its keys) — and
-   drop the exclusion. Confirm ruff ARG + `ty` conformance still pass.
-
-**Definition of done for each:** its `query-filters` line is removed from
-`.github/codeql.yml`, the analysis reruns green, `ruff` + `ty` + the import
-layering test stay green, and the removed rule does not reappear as an alert.
+---
 
 ## Definition of done before reopening major work
 
-- [ ] Section-1 design-letter sweep (`D4`/`D6`/`D13`/`D14` → self-contained sentences).
-- [ ] Interval/daily convention deduped onto `utils/time` + one `data_handler` table.
-- [ ] Magic-literal hoisting in `engine`, `portfolio`, `instruments`, `data_handler`, `ssm`.
-- [ ] **Remove the four CodeQL `query-filters` exclusions by restructuring code**
-      (ineffectual-statement stub bodies, instrument↔order↔portfolio cycle,
-      re-export visibility, unused-param idiom) per the task list above.
+- [ ] P1.4, P1.3, P1.1, P1.2 landed — `query-filters` empty, analysis green.
+- [ ] P2.1 design-letter sweep; P2.2 interval/daily dedup; P2.3 magic literals.
 - [ ] `uv run test` green, `ruff check .` + `format --check` clean, `ty check` clean.
-- [ ] CodeQL analysis green and warning-free on `quant/src` with `query-filters` empty.
+- [ ] CodeQL green on `quant/src` with `query-filters` empty.
+- [ ] `docs/` stays in sync (this roadmap list and the CodeQL config).
