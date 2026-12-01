@@ -53,6 +53,19 @@ forkable foundation" line against Nautilus-style framework bloat: breadth on
 the *data* and *seam* side, not on the *strategy* side. The closed-primitive set
 stays counted; new composed conveniences are concepts, never 9+th primitives.
 
+### 4. Deployment: publish example infra recipes, not a provisioning tower
+
+Qi used to ship an opinionated provisioning + deploy stack (OpenTofu staging/prod
+EC2, SSM-secret bootstrap, a seen-but-unreferenced GitHub Actions deploy
+workflow, and a systemd/shell-script tower). It was fragile, host-specific, and
+a poor default for other operators, so it was removed. Instead Qi documents the
+deployment **contract** — config backends (`file`/`env`/`ssm`), state-dir
+persistence (`trader_state.json`), a graceful-SIGTERM lifecycle, and the OTel
+emit seam — and serves a small set of **example recipes** (a container image
+plus an optional systemd unit, a Coolify/Railway/Fly manifest, a Nomad job with
+Vault) that an operator forks into their own setup. No single recipe is "the
+official deployment"; each is a documented starting point.
+
 ## Cross-cutting constraints
 
 - **Parity by construction** is non-negotiable: any widening must preserve

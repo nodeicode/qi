@@ -15,11 +15,6 @@ __pycache__
 *.egg-info/
 .venv*/
 
-# OpenTofu / Terraform local state (may contain sensitive output values)
-terraform.tfstate
-.terraform*
-terraform.tfstate.backup
-.terraform/
 *.pem
 
 .ruff_cache/
@@ -37,5 +32,3 @@ monitor_sidecar_state.json.tmp
 # test coverage reports
 .coverage
 htmlcov/
-# OpenTofu state backups (may contain sensitive output values)
-terraform.tfstate.*.backup
