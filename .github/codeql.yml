@@ -15,3 +15,18 @@ paths-ignore:
   - docs
   - infrastructure
   - .venv
+
+query-filters:
+  # Suppress the security-and-quality *quality* queries that contradict this
+  # repo's conventions (per docs/DX_health_report.md). These are not actionable
+  # here and drown out the security/correctness signal that CodeQL *should*
+  # hold: lazy local adapter imports are the sanctioned pattern (import
+  # layering is already enforced by a dedicated test), Protocol(...) `...`
+  # bodies are idiomatic, and import/global hygiene is already gated by
+  # ruff + ty. py/empty-except stays enabled — it is the robustness signal the
+  # DX report cares about.
+  - exclude: { id: py/unsafe-cyclic-import }
+  - exclude: { id: py/ineffectual-statement }
+  - exclude: { id: py/unused-import }
+  - exclude: { id: py/unused-global-variable }
+  - exclude: { id: py/unnecessary-delete }
