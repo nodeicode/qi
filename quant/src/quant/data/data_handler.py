@@ -52,15 +52,14 @@ class HistoricalDataFetchError(HistoricalDataCoverageError):
     """Raised when a provider failure would otherwise yield partial data."""
 
 
-# Load environment variables from .env file located in the project root
-_dotenv_path = Path(__file__).parent / ".." / ".env"
+# Load environment variables from a .env at the repository root (four levels
+# up from this module: quant/src/quant/data → qi/). Gitignored; credentials
+# otherwise arrive via the process environment (e.g. a systemd EnvironmentFile
+# or an injected secret). No warning at import — an absent .env is the normal
+# case and env-set credentials still work.
+_dotenv_path = Path(__file__).resolve().parents[4] / ".env"
 if _dotenv_path.exists():
     load_dotenv(dotenv_path=_dotenv_path)
-else:
-    _log.warning(
-        "Warning: .env file not found at %s. Using default or environment-set credentials.",
-        _dotenv_path,
-    )
 
 # =============================================================================
 # Alpaca Data Handler

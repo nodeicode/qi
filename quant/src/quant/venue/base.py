@@ -22,7 +22,8 @@ if TYPE_CHECKING:
     from quant.portfolio.base import Fill
 
 # US-equity fallback hours (generous defaults, logged when the calendar is
-# unavailable) — mirrors the legacy ``MarketSchedule`` defaults.
+# unavailable). 13:30-20:00 ET with a 19:45 force-close is a wide US-equity
+# envelope used only when no trading calendar is resolvable.
 DEFAULT_OPEN = time(13, 30)
 DEFAULT_CLOSE = time(20, 0)
 DEFAULT_FORCE_CLOSE = time(19, 45)

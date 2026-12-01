@@ -29,7 +29,7 @@ MonitorEmit = Callable[[MonitorEvent], None]
 class SpanName(StrEnum):
     """Every measurable hot-path span.
 
-    The member is the stable key — the emitted JSONL key is ``value + "_ns"``.
+    The member is the stable key — the observable key is ``value + "_ns"``.
     A ``StrEnum`` gives type-checking + autocomplete, so a producer can never
     invent an off-registry string at call time. ``age`` spans (staleness,
     delay) are deliberately *separate* from ``duration`` spans so feed skew is
@@ -37,10 +37,8 @@ class SpanName(StrEnum):
     """
 
     # ── durations (how long work took) ───────────────────────────────────
-    # The reshaped declarative path (strategy-dataflow) measures the author
-    # body and its order submission; the legacy signal/manage-span set
-    # (RUN_SIGNALS / PROCESS_TICKER / EXECUTION_DISPATCH and the fetch spans)
-    # is gone with the methods it timed.
+    # The declarative decision path measures the author body and its order
+    # submission, plus the loop/schedule cadence and warm-up.
     DECIDE = "decide"
     DECISION_SUBMIT = "decision_submit"
     TICK_ELAPSED = "tick_elapsed"
@@ -50,6 +48,9 @@ class SpanName(StrEnum):
     WARMUP_TOTAL = "warmup_total"
 
     # ── age (how stale the input is) — keep perpendicular to durations ───
+    # No age spans are registered yet: a producer that measures
+    # staleness (e.g. feed-delay gauges in a data provider) adds its member
+    # here so its age series never collides with a duration key.
 
 
 def span_key(name: SpanName) -> str:

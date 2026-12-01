@@ -4,10 +4,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
-from quant.backtest.utils import (
-    calculate_deflated_sharpe_ratio,
-    calculate_metrics,
-)
+from quant.backtest.utils import calculate_metrics
 from quant.data._times import parse_naive_utc, to_naive_index, to_naive_utc
 from quant.data.subscription import Datatype, Subscription
 from quant.instruments import EquityInstrument
@@ -321,13 +318,6 @@ class BaseBacktester:
                 )
                 end_price = valid_bench["Close"].iloc[-1]
                 metrics["Benchmark_Return"] = (end_price / start_price) - 1
-
-        # Add DSR (Deflated Sharpe Ratio)
-        # Using default strategies_tested=100 from utils
-        if len(strategy_returns) > 20:
-            metrics["DSR"] = calculate_deflated_sharpe_ratio(strategy_returns)
-        else:
-            metrics["DSR"] = 0.0
 
         return metrics
 

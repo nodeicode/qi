@@ -1,10 +1,12 @@
-# Observability — `quant.observability` (spec `observability`, design D7)
+# Observability — `quant.observability` (spec `observability`)
 
 The v1 observability surface is deliberately small: **named span timing** (one
 primitive that keeps *age* — bar staleness — perpendicular to *duration* —
-loop/fetch time) and an **optional emit interface**. Shadow signals,
-reconciliation, sidecars, and dashboards are extended functionality developers
-build *on top of* these primitives — never inside the engine.
+loop/fetch time) and an **emit interface**. The live trader wires those rows to
+a built-in OpenTelemetry consumer (`quant.live.monitor.emit`, extra
+`quant[otel]`) so a live run is observable end to end by default. Shadow
+signals, reconciliation, sidecars, and dashboards are extended functionality
+developers build *on top of* these primitives — never inside the engine.
 
 ## Invariants (do not break without discussion)
 
@@ -32,6 +34,7 @@ build *on top of* these primitives — never inside the engine.
 | Path | Responsibility |
 |---|---|
 | `quant/src/quant/observability.py` | `SpanName`, `Span` / `span()`, `Emitters` (`NoopEmitter`, `JsonlEmitter`) |
+| `quant/src/quant/live/monitor/emit.py` | OpenTelemetry consumer (durations → `qi.*_ns` histograms) wired by the live trader |
 
 `SpanName` members are the stable keys; the emitted JSONL key is
 `<member>_ns`. The runtime wires producer hooks (`monitor_emit=`) to these

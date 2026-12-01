@@ -36,7 +36,9 @@ def calculate_fill_time(
     entry = calculate_entry_time(signal_timestamp, interval)
     delay = max(0, int(data_delay_min or 0))
 
-    # TODO: why naive?
+    # Engine timestamps are canonical naive-UTC (validated at the handler
+    # boundary); this defensive normalization drops any residue timezone so
+    # downstream arithmetic and persistence stay in naive-UTC space.
     if entry.tzinfo is not None:
         entry = entry.tz_convert("UTC").tz_localize(None)
 

@@ -204,6 +204,18 @@ class TradingEngine:
         # effects) — the artifact replay/determinism goldens are pinned to.
         self.transcript: list[dict] = []
 
+    def _prune_buffers(self) -> None:
+        """Enforce ``_BUFFER_MAXLEN``: evict the oldest subscription buffer.
+
+        ``_buffers`` is insertion-ordered, so the first key inserted is the
+        oldest; dropping it keeps memory bounded when a run widens the
+        subscription set, making the max-len contract real rather than claimed.
+        """
+        while len(self._buffers) > self._BUFFER_MAXLEN:
+            oldest = next(iter(self._buffers))
+            del self._buffers[oldest]
+            self._last_delivered.pop(oldest, None)
+
     # ─────────────────────────────────────────────────────────────────
     # Declared surface resolution
     # ─────────────────────────────────────────────────────────────────
@@ -253,6 +265,7 @@ class TradingEngine:
                 self._last_delivered.setdefault(
                     sub.key(), closed_bar_asof(end, sub.cadence)
                 )
+        self._prune_buffers()
         return warmed
 
     # ─────────────────────────────────────────────────────────────────
@@ -358,6 +371,7 @@ class TradingEngine:
             self._buffers[key] = self._serve_window(sub, now_ts, venue)
             self._last_delivered[key] = closed_bar_asof(now_ts, sub.cadence)
             due_keys.append(key)
+        self._prune_buffers()
 
         # Author body over typed events + the read-only portfolio.
         by_symbol: dict[str, pd.DataFrame] = {}

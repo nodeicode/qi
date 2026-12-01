@@ -7,11 +7,8 @@ where the run executes (determinism). A ``calendar`` may mark specific days
 closed (e.g. holidays); with no calendar the venue is open during its hours.
 
 ``BacktestExecutionClient`` is this venue's execution client and the only
-backtest fill simulator: it absorbed the legacy per-asset-class executors
-(``ExecutorRouter`` / ``EquityExecutor`` / ``BacktestExecContext`` under
-``quant/backtest/executors/*``, deleted) into one object that owns the run
-ledger (active positions, trade log, running equity, collateral) and speaks
-two surfaces:
+backtest fill simulator. It owns the run ledger (active positions, trade log,
+running equity, collateral) and speaks two surfaces:
 
 * the typed-order seam — ``submit(order)`` simulates a fill from the closed
   bar's tradable price (limit-crossing rules), and
@@ -50,19 +47,17 @@ class BacktestExecutionClient:
 
     The backtest venue's execution client simulates the fill for every order
     the engine submits (typed ``submit`` seam) and for every entry/exit the
-    shared per-bar loop dispatches (the duck surface absorbed from the
-    deleted ``ExecutorRouter``/``EquityExecutor`` pair). Fills price on the
-    closed signal bar's *tradable* close — the engine feeds the closed bar's
-    price, so the author body ran on adjusted bars while the fill is in
-    tradable space — honor the entry/exit timing rules (``T+I+DATA_DELAY``
-    with slippage), and record into the injected run ledger (positions,
-    ``trade_log``, ``running_equity``) from which the backtester computes the
-    equity curve and performance metrics.
+    shared per-bar loop dispatches (the duck surface absorbed into this
+    client). Fills price on the closed signal bar's *tradable* close — the
+    engine feeds the closed bar's price, so the author body ran on adjusted
+    bars while the fill is in tradable space — honor the entry/exit timing
+    rules (``T+I+DATA_DELAY`` with slippage), and record into the injected
+    run ledger (positions, ``trade_log``, ``running_equity``) from which the
+    backtester computes the equity curve and performance metrics.
 
-    The ledger lists are injected by reference (mirroring the deleted
-    ``BacktestExecContext``), so ``Backtester`` keeps its own ``trade_log`` /
-    positions attributes and reads the run's results back from this client
-    after ``force_close_remaining``.
+    The ledger lists are injected by reference, so ``Backtester`` keeps its
+    own ``trade_log`` / positions attributes and reads the run's results back
+    from this client after ``force_close_remaining``.
 
     Gating: an order outside the fill rules is not filled and never touches
     the portfolio — a MARKET order fills at the tradable price; a LIMIT order

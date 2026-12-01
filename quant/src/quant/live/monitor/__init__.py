@@ -1,8 +1,9 @@
-"""Async trading monitor — emit-only hot path (sidecar is an extension, D7).
+"""Async trading monitor — the OpenTelemetry-backed emit hot path.
 
-The queue consumer / shadow worker is a developer-built extension built on the
-``quant.observability`` primitives; the public tree ships only the
-non-blocking enqueue.  Import from submodules to avoid shadowing
+``quant.live.monitor.emit`` records ``Span``/heartbeat rows as OpenTelemetry
+histograms (extra ``quant[otel]``); when that extra is absent it is a no-op.
+Derived monitors (drift, reconciliation, dashboards) build on top of the rows
+it exports. Import from submodules to avoid shadowing
 ``quant.live.monitor.emit``::
 
     from quant.live.monitor.emit import emit

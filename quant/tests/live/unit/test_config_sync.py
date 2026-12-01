@@ -10,8 +10,6 @@ Covers (spec `runtime-config`):
     response, unexpected) return None without raising; prior config stays active
   - IMDS region resolution success path
   - last_version property
-  - the quant.live.config_sync compat shim still constructs a working
-    SSM-backed ConfigSync + keeps the historical _validate alias
 """
 
 from __future__ import annotations
@@ -26,7 +24,6 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from quant.config.base import validate_config
 from quant.config.ssm import SSMConfigSource, _imds_region
-from quant.live.config_sync import ConfigSync
 
 logger = logging.getLogger("test")
 
@@ -90,7 +87,6 @@ def _client_error(code: str) -> ClientError:
 class TestValidate:
     def test_valid_config_passes(self) -> None:
         assert validate_config(_VALID_CONFIG) is True
-        assert ConfigSync._validate(_VALID_CONFIG) is True  # historical alias
 
     def test_non_dict_fails(self) -> None:
         assert validate_config([]) is False
@@ -259,23 +255,3 @@ class TestLastVersionProperty:
         sync = _make_sync(monkeypatch, version=7)
         sync.poll()
         assert sync.last_version == 7
-
-
-# ---------------------------------------------------------------------------
-# quant.live.config_sync compat shim
-# ---------------------------------------------------------------------------
-
-
-class TestCompatShim:
-    def test_shim_constructs_ssm_config_sync(self, monkeypatch) -> None:
-        _seed_boto3(monkeypatch, version=2)
-        sync = ConfigSync(
-            ssm_param_name="/trading/staging/strategies_config", logger=logger
-        )
-        assert sync.poll() == _VALID_CONFIG
-        assert sync.last_version == 2
-        assert sync.poll() is None
-
-    def test_shim_validate_alias(self) -> None:
-        assert ConfigSync._validate(_VALID_CONFIG) is True
-        assert ConfigSync._validate([]) is False

@@ -191,21 +191,22 @@ class UnifiedTrader:
         self.strategies = load_strategies(self.config, self.data_handler, self.logger)
 
         # Optional monitor emit hook (signal drift + latency telemetry). On by
-        # default; MONITOR=0 to opt out. Resolved before engines so
-        # TradingEngine can take an inject emit callback — quant never imports
-        # quant.live.monitor. The queue consumer is a developer-built
-        # extension (design D7); without one wired, ``emit`` is a no-op and
-        # nothing is emitted.
+        # default; MONITOR=0 to opt out. The consumer is the built-in
+        # OpenTelemetry backend in quant.live.monitor.emit (extra ``quant[otel]``);
+        # quant never imports quant.live.monitor above this wiring point. When
+        # the otel extra is absent, emit is a no-op and we log how to enable it.
         self._monitor_emit = None
         self._monitor_enabled = os.environ.get("MONITOR", "1") == "1"
         if self._monitor_enabled:
-            try:
-                from quant.live.monitor.emit import emit as monitor_emit
+            from quant.live.monitor.emit import emit as monitor_emit
+            from quant.live.monitor.emit import enabled as monitor_enabled
 
-                self._monitor_emit = monitor_emit
-            except Exception as e:
-                self.logger.exception("[MONITOR] failed to wire emit hook: %s", e)
-                self._monitor_enabled = False
+            self._monitor_emit = monitor_emit
+            if not monitor_enabled():
+                self.logger.warning(
+                    "[MONITOR] OpenTelemetry not installed; telemetry is a "
+                    "no-op. Install `quant[otel]` to enable end-to-end monitoring."
+                )
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
@@ -769,8 +770,7 @@ class UnifiedTrader:
 
         # Startup warm-up — run BEFORE the loop so every engine is pre-heated
         # for the first bar of the session. Works whether we start during market
-        # hours or #TODO (as intended for the future) remove or run a minute or two before open. This
-        # is off the SLO path by design.
+        # hours or just ahead of open. Warm-up is off the SLO path by design.
         try:
             self._warm_up_all(datetime.datetime.now(datetime.UTC))
         except Exception as e:  # pragma: no cover - defensive
