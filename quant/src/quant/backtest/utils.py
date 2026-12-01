@@ -17,10 +17,12 @@ def calculate_metrics(
     """Standardized backtest performance metrics via ``quantstats``.
 
     Returns the same public keys the backtester has always surfaced, but the
-    underlying computations (CAGR, Sharpe, Sortino, max drawdown, volatility,
-    alpha, beta) are delegated to ``quantstats`` — the small, widely-adopted
-    performance/analytics package — so results are reproducible instead of a
-    hand-rolled re-implementation. Inputs are treated as *daily* returns.
+    underlying performance computations (CAGR, Sharpe, Sortino, volatility,
+    max drawdown, Calmar) are delegated to ``quantstats`` — the small,
+    widely-adopted analytics package — so results are reproducible instead of
+    a hand-rolled re-implementation. Alpha/beta use a standard CAPM covariance
+    regression over the same daily returns (quantstats has no alpha/beta
+    helper). Inputs are treated as *daily* returns.
     """
     import quantstats as qs
 
@@ -38,7 +40,7 @@ def calculate_metrics(
     metrics["Total_Return"] = _num((1 + returns).prod() - 1) if len(returns) else 0.0
     metrics["Benchmark_Return"] = _num((1 + bench).prod() - 1) if len(bench) else 0.0
     if len(returns):
-        cagr = _num(qs.stats.compounding(returns))  # type: ignore[unresolved-attribute]
+        cagr = _num(qs.stats.cagr(returns))
         metrics["Annual_Return"] = cagr
         metrics["CAGR"] = cagr
         metrics["Volatility"] = _num(qs.stats.volatility(returns))
@@ -59,19 +61,23 @@ def calculate_metrics(
             }
         )
 
-    # Alpha/beta need equal-length returns/benchmark; align and drop NaNs first.
+    # Alpha/beta via a standard CAPM regression on aligned daily returns
+    # (quantstats provides no alpha/beta helper). A 4% annual risk-free rate.
     if len(returns) and len(bench) and len(returns) == len(bench):
         aligned = pd.concat([returns, bench], axis=1).dropna()
         aligned.columns = ["ret", "bench"]
         if len(aligned) > 2:
-            metrics["Beta"] = _num(
-                qs.stats.beta(aligned["ret"], aligned["bench"])  # type: ignore[unresolved-attribute]
+            bench_var = aligned["bench"].var()
+            metrics["Beta"] = (
+                _num(aligned["ret"].cov(aligned["bench"]) / bench_var)
+                if bench_var > 0
+                else 0.0
             )
-            metrics["Alpha"] = _num(
-                qs.stats.alpha(  # type: ignore[unresolved-attribute]
-                    aligned["ret"], aligned["bench"], rf=0.0
-                )
+            rf_daily = 0.04 / 252
+            expected = rf_daily + metrics["Beta"] * (
+                aligned["bench"].mean() - rf_daily
             )
+            metrics["Alpha"] = (aligned["ret"].mean() - expected) * 252
         else:
             metrics["Beta"] = 0.0
             metrics["Alpha"] = 0.0
@@ -92,8 +98,14 @@ def calculate_metrics(
         metrics["Win_Rate"] = 0.0
 
     # A trade-based win rate supersedes the day-based estimate when PnL exists.
-    if trades_df is not None and not trades_df.empty and "PnL" in trades_df.columns:
-        pnls = pd.to_numeric(trades_df["PnL"], errors="coerce").dropna()
+    # Accept either a DataFrame or a list of record dicts (both appear in callers).
+    frame: pd.DataFrame | None = None
+    if isinstance(trades_df, pd.DataFrame):
+        frame = trades_df
+    elif isinstance(trades_df, (list, tuple)) and len(trades_df):
+        frame = pd.DataFrame(list(trades_df))
+    if frame is not None and not frame.empty and "PnL" in frame.columns:
+        pnls = pd.to_numeric(frame["PnL"], errors="coerce").dropna()
         if len(pnls):
             metrics["Win_Rate"] = float((pnls > 0).mean())
 
