@@ -8,9 +8,12 @@ that breaks the identity fails loudly.
 
 from __future__ import annotations
 
-from quant.portfolio import Fill, Portfolio, Side
+from quant.portfolio import Fill, Portfolio, Position, Side
 
 from ._conformance import ROOTS, run_against_roots
+
+# Venue-authored payload exercised by the add-on conformance scenarios below.
+_ADDON = {"unit": "condor-1", "legs": ["SPY 400C", "SPY 410P"]}
 
 
 def conform(pf, root) -> None:
@@ -44,6 +47,65 @@ def conform(pf, root) -> None:
             f"{root.label}: realized PnL identity violated "
             f"(equity {equity} != {expected})"
         )
+
+
+def conform_addon_roundtrip(root) -> None:
+    """add-on data survives position -> snapshot -> recovery -> PositionDict."""
+    pf = conforming_portfolio()
+    pf.apply_fill(
+        Fill(
+            venue=root.label,
+            symbol="SYN",
+            side=Side.BUY,
+            qty=1,
+            price=5.0,
+            strategy="verts",
+            addon_data=_ADDON,
+        )
+    )
+    assert pf.positions[(root.label, "SYN")].addon_data == _ADDON
+    recovered = Portfolio.from_snapshot(pf.to_snapshot())
+    pos = recovered.positions[(root.label, "SYN")]
+    assert pos.addon_data == _ADDON
+    assert Position.from_position_dict(pos.to_position_dict()).addon_data == _ADDON
+
+
+def conform_addon_ledger_indifference(root) -> None:
+    """The same fills with add-on data and without produce identical PnL."""
+
+    def run(payload: dict) -> tuple:
+        pf = conforming_portfolio()
+        pf.apply_fill(
+            Fill(
+                venue=root.label,
+                symbol="SYN",
+                side=Side.BUY,
+                qty=5,
+                price=4.0,
+                strategy="verts",
+                addon_data=payload,
+            )
+        )
+        pf.apply_fill(
+            Fill(
+                venue=root.label,
+                symbol="SYN",
+                side=Side.SELL,
+                qty=5,
+                price=6.0,
+                strategy="verts",
+                addon_data=payload,
+            )
+        )
+        prices = {(root.label, "SYN"): 6.0}
+        return (
+            pf.cash,
+            pf.equity(prices),
+            pf.realized_pnl(),
+            pf.unrealized_pnl(prices),
+        )
+
+    assert run(_ADDON) == run({})
 
 
 # ── adapters ───────────────────────────────────────────────────────────────
@@ -81,3 +143,13 @@ def test_violating_portfolio_fails_loudly() -> None:
         except AssertionError:
             continue
         raise AssertionError(f"{root.label}: violating portfolio must fail loudly")
+
+
+def test_addon_roundtrip_passes_on_both_roots() -> None:
+    results = run_against_roots(conform_addon_roundtrip)
+    assert results == {"backtest": None, "live": None}
+
+
+def test_addon_ledger_indifference_on_both_roots() -> None:
+    results = run_against_roots(conform_addon_ledger_indifference)
+    assert results == {"backtest": None, "live": None}

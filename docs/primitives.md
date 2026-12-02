@@ -51,3 +51,14 @@ roots is parity-safe; one that does not must not paper/live a run.
 This index is mirrored in root `AGENTS.md` and in the OpenSpec design's D11;
 keep all three in sync when the set changes (membership is derived by test, so
 a change starts there).
+
+## Add-on channel on the traded primitives
+
+`Order`, `Fill`, and `Position` each carry an optional `addon_data` dict
+(JSON-serializable, defaulting to empty) as a passive, venue-authored channel
+for composite structure (leg lists, net-price semantics, unit attribution). It
+round-trips unchanged through every seam — order schema, fills, position
+snapshots, recovery, PositionDict — and is **never read** by the pinned
+decision/portfolio math: PnL is identical with it populated or empty. Standard
+single-instrument execution never sets it; the venue validates any structure it
+interprets at its fill-reporting boundary.

@@ -144,6 +144,75 @@ class TestPositionDictCompatibility:
 
 
 # ===========================================================================
+# Passive add-on data channel (spec `portfolio` passive add-on data)
+# ===========================================================================
+
+
+_ADDON_PAYLOAD = {"legs": ["SPY 30C", "SPY 35C"], "net": -1.40}
+
+
+class TestAddonDataChannel:
+    @staticmethod
+    def _fill(
+        venue: str = "paper",
+        symbol: str = "SPY",
+        side: Side = Side.BUY,
+        qty: float = 10.0,
+        price: float = 100.0,
+        addon_data: dict | None = None,
+    ) -> Fill:
+        return Fill(
+            venue=venue,
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            price=price,
+            addon_data=addon_data or {},
+        )
+
+    def test_position_inherits_opening_fill_addon_data(self) -> None:
+        pos = Position(self._fill(addon_data=_ADDON_PAYLOAD))
+        assert pos.addon_data == _ADDON_PAYLOAD
+
+    def test_addon_data_round_trips_through_position_dict(self) -> None:
+        pos = Position(self._fill(addon_data=_ADDON_PAYLOAD))
+        restored = Position.from_position_dict(pos.to_position_dict())
+        assert restored.addon_data == _ADDON_PAYLOAD
+        # Carried as its own key, not folded into the free-form extras.
+        assert "addon_data" in pos.to_position_dict()
+
+    def test_addon_data_round_trips_through_snapshot_recovery(self) -> None:
+        pos = Position(self._fill(addon_data=_ADDON_PAYLOAD))
+        recovered = Position._from_snapshot(pos._snapshot())
+        assert recovered.addon_data == _ADDON_PAYLOAD
+        assert recovered.signed_qty == pos.signed_qty
+        assert recovered.avg_price == pos.avg_price
+
+    def test_portfolio_recovery_preserves_addon_data(self) -> None:
+        pf = Portfolio(starting_equity=10_000.0)
+        pf.apply_fill(self._fill(addon_data=_ADDON_PAYLOAD))
+        recovered = Portfolio.from_snapshot(pf.to_snapshot())
+        assert recovered.positions[("paper", "SPY")].addon_data == _ADDON_PAYLOAD
+
+    def test_ledger_math_is_indifferent_to_addon_data(self) -> None:
+        def run(payload: dict) -> tuple:
+            pf = Portfolio(starting_equity=10_000.0)
+            pf.apply_fill(self._fill(addon_data=payload))
+            pf.apply_fill(
+                self._fill(side=Side.SELL, qty=10, price=120.0, addon_data=payload)
+            )
+            prices = {("paper", "SPY"): 120.0}
+            return (
+                pf.cash,
+                pf.equity(prices),
+                pf.realized_pnl(),
+                pf.unrealized_pnl(prices),
+            )
+
+        assert run(_ADDON_PAYLOAD) == run({})
+
+
+# ===========================================================================
 # Portfolio aggregation
 # ===========================================================================
 

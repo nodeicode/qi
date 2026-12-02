@@ -91,3 +91,8 @@ mean the same thing in research, backtest, and live.
 - **Snapshot/recovery**: `portfolio.to_snapshot()` / `Portfolio.from_snapshot()`
   are the persistence seam; the live trader already calls them around
   `trader_state.json`.
+- **Composite add-on data**: a venue attaches composition (a multi-leg
+  breakdown, a net price, unit attribution) via `Fill.addon_data` /
+  `Position.addon_data`; the ledger never reads it — portfolio math is
+  bit-identical with or without it, and it round-trips verbatim through
+  snapshot/recovery and `PositionDict`.

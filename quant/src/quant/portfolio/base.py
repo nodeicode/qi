@@ -15,7 +15,7 @@ stay legal sugar).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
@@ -71,6 +71,10 @@ class Fill:
     timestamp: Any = None
     instrument: Instrument | None = None
     order_id: str | None = None
+    # Passive venue-defined add-on channel (JSON-serializable), carried verbatim
+    # through snapshots and into any Position opened from this fill; never read
+    # by ledger math. Excluded from __hash__ (a dict is unhashable).
+    addon_data: dict[str, Any] = field(default_factory=dict, hash=False)
 
     @property
     def delta(self) -> float:
@@ -94,6 +98,7 @@ class Fill:
             "strategy": self.strategy,
             "timestamp": None if self.timestamp is None else str(self.timestamp),
             "order_id": self.order_id,
+            "addon_data": self.addon_data,
         }
 
 
@@ -126,6 +131,7 @@ class Position:
         self.strategy = opening_fill.strategy
         self.signal = signal
         self.confidence = confidence
+        self.addon_data = dict(opening_fill.addon_data)
         self.entry_time = opening_fill.timestamp
         self.entry_price = float(opening_fill.price)
         self.order_ids: list[str] = (
@@ -245,6 +251,7 @@ class Position:
             "_avg_price": self.avg_price,
             "_cost_basis": self.cost_basis,
             "_realized_pnl": self.realized_pnl,
+            "addon_data": self.addon_data,
         }
         # Re-emit any canonical-schema extras captured by ``from_position_dict``
         # (StopLoss/TakeProfit/UseTrail/MaxHoldTime/strategy extras, ...) so a
@@ -300,7 +307,11 @@ class Position:
         pos.entry_price = float(d.get("EntryPrice", pos.entry_price))
         if d.get("OrderId"):
             pos.order_ids = [str(d["OrderId"])]
-        pos._extras = {k: v for k, v in d.items() if k not in _CANONICAL_MANAGED_KEYS}
+        extras = {k: v for k, v in d.items() if k not in _CANONICAL_MANAGED_KEYS}
+        # ``addon_data`` is its own passive channel, not a free-form extra, so it
+        # is lifted out of the preserve-verbatim extras and round-tripped directly.
+        pos.addon_data = dict(extras.pop("addon_data", {}) or {})
+        pos._extras = extras
         return pos
 
     # ── Snapshot (live persistence / recovery) ───────────────────────────
@@ -319,6 +330,7 @@ class Position:
             "cost_basis": self.cost_basis,
             "realized": self._realized,
             "order_ids": self.order_ids,
+            "addon_data": self.addon_data,
         }
 
     @staticmethod
@@ -344,6 +356,7 @@ class Position:
         pos.entry_time = snap.get("entry_time")
         pos.entry_price = float(snap["entry_price"])
         pos.order_ids = list(snap.get("order_ids") or [])
+        pos.addon_data = dict(snap.get("addon_data") or {})
         return pos
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid

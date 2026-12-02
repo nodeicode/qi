@@ -106,6 +106,12 @@ only the venue object differs; decisions and session semantics are unchanged.
   the engine stays deterministic as long as bars are adjusted + bar-driven.
 - **Execution client** — inject an execution client with your broker's fill
   semantics; only the venue's execution surface changes.
+- **Composite fill style** — for a multi-leg/composite order the venue owns
+  whether it reports one fill per instrument (per-leg) or collapses to one fill
+  on a synthetic key at a net price; the style must match between backtest and
+  live (parity). A venue that collapses MUST resolve a mark for its synthetic
+  key through its data source, or the position is silently unpriced in
+  portfolio equity.
 
 ## Verify
 

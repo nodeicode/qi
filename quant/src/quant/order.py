@@ -120,6 +120,11 @@ class Order:
     )
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
+    # Passive venue-defined add-on channel (JSON-serializable): carried verbatim
+    # through ``to_schema``/``from_schema`` and never read by the decision path.
+    # Empty for standard single-instrument orders. Excluded from ``__hash__``
+    # (the dict is unhashable) but kept in ``__eq__`` so a round-trip compares it.
+    addon_data: dict[str, Any] = dataclasses.field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         if self.quantity is None or self.quantity < 0:
@@ -146,6 +151,7 @@ class Order:
             "created_at": _ts_to_str(self.created_at),
             "submitted_at": _ts_to_str(self.submitted_at),
             "filled_at": _ts_to_str(self.filled_at),
+            "addon_data": self.addon_data,
         }
 
     @classmethod
@@ -162,4 +168,5 @@ class Order:
             created_at=_ts_from_str(schema.get("created_at")),
             submitted_at=_ts_from_str(schema.get("submitted_at")),
             filled_at=_ts_from_str(schema.get("filled_at")),
+            addon_data=schema.get("addon_data", {}),
         )

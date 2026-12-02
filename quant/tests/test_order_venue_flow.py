@@ -18,7 +18,7 @@ from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType
-from quant.portfolio import Portfolio, Side
+from quant.portfolio import Fill, Portfolio, Side
 from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue
@@ -235,3 +235,52 @@ class TestBacktestExecutionClient:
     def test_zero_market_price_fills_nothing(self) -> None:
         client = BacktestExecutionClient(price_source=lambda _order: 0.0)
         assert client.submit(_ES.make_order("BUY", 4)) is None
+
+
+def test_composite_fill_styles_settle_identically_and_price() -> None:
+    # Iron-condor legs reported per-instrument (per-leg style) vs. collapsed to
+    # one net-priced synthetic fill (collapse style) must settle to the same
+    # aggregate cash and PnL through the unchanged ledger.
+    legs = [
+        (Side.BUY, "SPY30C", 4.00),
+        (Side.SELL, "SPY35C", 2.10),
+        (Side.BUY, "SPY25P", 3.50),
+        (Side.SELL, "SPY30P", 1.40),
+    ]
+    per_leg = Portfolio(starting_equity=100_000.0)
+    for side, sym, price in legs:
+        per_leg.apply_fill(
+            Fill(venue="backtest", symbol=sym, side=side, qty=1, price=price)
+        )
+
+    collapsed = Portfolio(starting_equity=100_000.0)
+    collapsed.apply_fill(
+        Fill(
+            venue="backtest",
+            symbol="CONDOR-1",
+            side=Side.BUY,
+            qty=1,
+            price=4.00,  # net debit = -Σ (side·price) across the legs
+            addon_data={"legs": 4},
+        )
+    )
+
+    # Cash books identically: -Σ side·price == the collapsed net premium.
+    assert per_leg.cash == collapsed.cash
+
+    # Marks: the venue prices each real leg, or nets the same leg marks for the
+    # synthetic key. Both styles mark to the same value.
+    per_leg_marks = {
+        ("backtest", "SPY30C"): 3.00,
+        ("backtest", "SPY35C"): 2.50,
+        ("backtest", "SPY25P"): 3.00,
+        ("backtest", "SPY30P"): 0.90,
+    }
+    net_mark = 3.00 - 2.50 + 3.00 - 0.90  # 2.60
+    collapse_marks = {("backtest", "CONDOR-1"): net_mark}
+    assert per_leg.equity(per_leg_marks) == collapsed.equity(collapse_marks)
+
+    # The synthetic key is priced through the pricing source, not silently
+    # skipped: market value values the position above cash alone.
+    assert collapsed.market_value(collapse_marks) == pytest.approx(net_mark)
+    assert collapsed.equity(collapse_marks) == pytest.approx(collapsed.cash + net_mark)

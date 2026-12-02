@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timezone
 
 import pytest
 
+from quant.core.engine import _order_record
 from quant.instruments import (
     EquityInstrument,
     FutureInstrument,
@@ -102,6 +103,69 @@ def test_from_schema_rejects_unknown_instrument_class() -> None:
     schema["instrument"]["__cls__"] = "NotARealInstrument"
     with pytest.raises(ValueError, match="Unsupported instrument class"):
         Order.from_schema(schema)
+
+
+def test_order_addon_data_round_trips_and_defaults_empty() -> None:
+    inst = EquityInstrument(symbol="SPY", venue="alpaca")
+    payload = {"legs": ["SPY 2024-06-21 400C", "SPY 2024-06-21 410P"], "net": 1.25}
+    order = Order(side=Side.BUY, quantity=1, instrument=inst, addon_data=payload)
+    rounded = Order.from_schema(order.to_schema())
+    assert rounded == order
+    assert rounded.addon_data == payload
+
+    # A standard single-instrument order carries an empty add-on channel, and an
+    # older schema without the key still parses (from_schema defaults to {}).
+    plain = Order(side=Side.BUY, quantity=10, instrument=inst)
+    assert plain.addon_data == {}
+    assert Order.from_schema(plain.to_schema()) == plain
+    legacy = dict(plain.to_schema())
+    legacy.pop("addon_data")
+    rebuilt = Order.from_schema(legacy)
+    assert rebuilt == plain
+    assert rebuilt.addon_data == {}
+
+
+def test_order_with_addon_data_remains_hashable() -> None:
+    # ``addon_data`` is excluded from __hash__ (a dict is unhashable) but kept in
+    # __eq__, so an order with a payload is still usable as a key / comparable
+    # by value through the round-trip. Pinned ``created_at`` keeps the two orders
+    # identical on every hashable field other than the payload.
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    created = datetime(2024, 1, 2, tzinfo=UTC)
+    a = Order(
+        side=Side.BUY,
+        quantity=1,
+        instrument=inst,
+        created_at=created,
+        addon_data={"k": [1, 2]},
+    )
+    b = Order(
+        side=Side.BUY,
+        quantity=1,
+        instrument=inst,
+        created_at=created,
+        addon_data={"other": 1},
+    )
+    assert hash(a) == hash(b)
+
+
+def test_addon_data_never_enters_the_decision_transcript() -> None:
+    # The decision transcript record is a pure function of the order's decision
+    # shape; add-on data must never leak into it (keeps the two-process
+    # determinism fingerprint stable regardless of venue-aided payloads).
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    created = datetime(2024, 1, 2, tzinfo=UTC)
+    with_addon = Order(
+        side=Side.BUY,
+        quantity=5,
+        instrument=inst,
+        created_at=created,
+        addon_data={"legs": [], "net": 1.25},
+    )
+    without_addon = Order(
+        side=Side.BUY, quantity=5, instrument=inst, created_at=created
+    )
+    assert _order_record(with_addon) == _order_record(without_addon)
 
 
 def test_order_rejects_non_instrument() -> None:
