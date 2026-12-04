@@ -32,3 +32,5 @@ monitor_sidecar_state.json.tmp
 # test coverage reports
 .coverage
 htmlcov/
+
+__marimo__
