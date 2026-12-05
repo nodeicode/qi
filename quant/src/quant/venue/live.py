@@ -227,6 +227,7 @@ class LiveExecutionClient:
             instrument=order.instrument,
             timestamp=now,
             order_id=order_id,
+            addon_data=dict(order.addon_data or {}),
         )
         if self._portfolio is not None:
             self._portfolio.apply_fill(fill)
