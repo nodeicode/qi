@@ -1,7 +1,7 @@
 """Venue is the order seam (spec `strategy-authoring` / `execution`).
 
 Verifies the order flow: the author body builds typed ``Order`` objects
-through ``instrument.make_order``, the engine submits them to the declared
+through ``make_order(instrument, …)``, the engine submits them to the declared
 venue's execution client, and the venue's reported fills feed the Portfolio
 the strategy reads. The strategy surface holds only the venue declaration and
 typed seams — no broker SDK is reachable. Covers the backtest execution
@@ -33,7 +33,7 @@ _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
 class OrderStrategy(Strategy):
-    """Declares a venue and builds its orders via ``instrument.make_order``."""
+    """Declares a venue and builds its orders via ``make_order(instrument, …)``."""
 
     name = "order_strategy"
     venue = "backtest"

@@ -117,7 +117,7 @@ def test_typed_instrument_subclass_is_base() -> None:
     assert issubclass(OptionInstrument, Instrument)
 
 
-# ── contract facts + make_order (folded from legacy ContractSpec) ──────
+# ── contract facts + order construction (folded from legacy ContractSpec) ─
 def test_equity_contract_fact_defaults() -> None:
     inst = EquityInstrument(symbol="SPY", venue="alpaca")
     assert inst.price_precision == 2

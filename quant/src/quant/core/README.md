@@ -108,7 +108,7 @@ All asset classes flow through the same pipeline. `route(signal)` maps the signa
 
 Sizing is **strategy-owned**: the author body computes the target quantity
 from instrument contract facts (lot, multiplier, margin) and the portfolio,
-then builds the typed order via `instrument.make_order` (see `quant.strategies`
+then builds the typed order via `make_order(instrument, …)` (see `quant.strategies`
 `size_equity_lot` / `size_futures_margin`). The legacy `quant.core.sizing`
 registry (`SIZING_STRATEGIES` / `size_for_signal` / `size_for_asset`) is
 deleted; the executor fill paths size inline from the strategy's capital
