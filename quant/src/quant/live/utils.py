@@ -1,17 +1,12 @@
 # Unified Trader Utils
 # Helper functions for the Unified Trader
 import contextlib
-import datetime
 import json
 import logging
 import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
-
-from alpaca.trading.client import TradingClient
-from alpaca.trading.models import TradeAccount
 
 
 @contextlib.contextmanager
@@ -38,196 +33,6 @@ def suspend_gc():
     finally:
         if was_enabled and not gc.isenabled():
             gc.enable()
-
-
-# -----------------------------------------------------------------------------
-# Equity Manager
-# -----------------------------------------------------------------------------
-
-
-class EquityManager:
-    """
-    Lightweight in-memory account equity tracker.
-
-    Strategy
-    --------
-    - Fetches real equity from the broker **once** at construction.
-    - `debit(amount)` / `credit(amount)` keep the value current after every
-      order so back-to-back sizing is always accurate with zero API calls.
-    - A TTL-based re-sync (default 5 min) corrects drift from market-driven
-      P&L, dividends, and fill-price slippage.
-    """
-
-    SYNC_TTL: int = 300  # seconds between broker re-syncs
-
-    def __init__(self, client: TradingClient, logger: logging.Logger) -> None:
-        self._lock = threading.RLock()
-        self._client = client
-        self._logger = logger
-        self._equity: float = 0.0
-        self._ts: float = 0.0
-        self._sync(initial=True)
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def get(self) -> float:
-        """Return current equity, re-syncing from broker if TTL has elapsed.
-
-        Serialized with ``debit`` / ``credit`` / ``_sync``: several strategy
-        threads may trade the same broker account concurrently, and an
-        unguarded read-modify-write on ``_equity`` would lose updates.
-        """
-        with self._lock:
-            if (time.monotonic() - self._ts) > self.SYNC_TTL:
-                self._sync()
-            return self._equity
-
-    def debit(self, amount: float) -> None:
-        """Subtract deployed capital after an entry order."""
-        with self._lock:
-            self._equity = max(0.0, self._equity - amount)
-        self._logger.debug(
-            f"[EquityManager] debited ${amount:,.2f} → ${self._equity:,.2f}"
-        )
-
-    def credit(self, amount: float) -> None:
-        """Add freed capital back after an exit order."""
-        with self._lock:
-            self._equity += amount
-        self._logger.debug(
-            f"[EquityManager] credited ${amount:,.2f} → ${self._equity:,.2f}"
-        )
-
-    # ------------------------------------------------------------------
-    # Internal
-    # ------------------------------------------------------------------
-
-    def _sync(self, initial: bool = False) -> None:
-        with self._lock:
-            try:
-                account: TradeAccount | dict[str, Any] = self._client.get_account()
-                equity_raw: str | float | None = (
-                    account.get("equity")
-                    if isinstance(account, dict)
-                    else account.equity
-                )
-                self._equity = float(equity_raw or 0)
-                self._ts = time.monotonic()
-                label = "Initial" if initial else "Re-synced"
-                self._logger.info(
-                    f"[EquityManager] {label} equity: ${self._equity:,.2f}"
-                )
-            except Exception as e:
-                if initial:
-                    self._logger.error(
-                        f"[EquityManager] Could not fetch initial equity: {e}. Defaulting to 0."
-                    )
-                else:
-                    self._logger.warning(
-                        f"[EquityManager] Re-sync failed, using last known value: {e}"
-                    )
-                self._ts = time.monotonic()  # reset timer so we don't hammer the API
-
-
-# -----------------------------------------------------------------------------
-# Multi-Client Equity Manager
-# -----------------------------------------------------------------------------
-
-
-class MultiClientEquityManager:
-    """
-    Multi-client equity tracker.
-
-    Holds one ``EquityManager`` per registered broker client.  The "active"
-    tracker is selected via ``set_active(client_name)``; all proxy methods
-    (``get`` / ``debit`` / ``credit``) then delegate to it.
-
-    This ensures that paper and live accounts are tracked independently:
-    sizing decisions always read the correct account balance, and
-    debit/credit adjustments never bleed across accounts.
-
-    **Threading** — the active-client selection is **thread-local**.
-    Callers invoke ``set_active`` immediately before an order or sizing
-    decision, and this manager may be used concurrently from multiple
-    threads.  A process-global selection would let one thread's
-    ``set_active`` redirect another thread's later ``get`` / ``debit`` /
-    ``credit`` to the wrong broker account — reading the wrong equity for
-    sizing and booking profit/loss against the wrong account.  Thread-local
-    selection keeps each thread pinned to the account it last selected.
-    The per-account ``EquityManager`` instances are shared across threads:
-    each holds only its own balance, so concurrent access is safe.
-    """
-
-    def __init__(
-        self, clients: dict[str, TradingClient], logger: logging.Logger
-    ) -> None:
-        self._logger = logger
-        self._managers: dict[str, EquityManager] = {
-            name: EquityManager(client, logger) for name, client in clients.items()
-        }
-        # Thread-local active selection: each thread remembers the client it
-        # selected via ``set_active``.  Threads that never call it fall back
-        # to the first registered client.
-        self._default_active: str | None = next(iter(self._managers), None)
-        self._tls = threading.local()
-
-    # ------------------------------------------------------------------
-    # Active-client selection
-    # ------------------------------------------------------------------
-
-    def set_active(self, client_name: str) -> bool:
-        """Point all subsequent proxy calls at *client_name*'s tracker.
-
-        Applies to the calling thread only.  Returns ``True`` on success,
-        ``False`` if the client is not registered.
-        """
-        if client_name not in self._managers:
-            self._logger.warning(
-                f"[MultiClientEquityManager] Unknown client '{client_name}'; "
-                f"keeping current active ('{self.active_client}')."
-            )
-            return False
-        self._tls.active = client_name
-        return True
-
-    @property
-    def active_client(self) -> str | None:
-        """Name of the currently active client (for the calling thread)."""
-        return getattr(self._tls, "active", self._default_active)
-
-    # ------------------------------------------------------------------
-    # Direct access
-    # ------------------------------------------------------------------
-
-    def for_client(self, client_name: str) -> EquityManager:
-        """Return the ``EquityManager`` for a specific client by name."""
-        return self._managers[client_name]
-
-    # ------------------------------------------------------------------
-    # Proxy API — mirrors EquityManager so call sites need no changes
-    # ------------------------------------------------------------------
-
-    def get(self) -> float:
-        return self._active_mgr.get()
-
-    def debit(self, amount: float) -> None:
-        self._active_mgr.debit(amount)
-
-    def credit(self, amount: float) -> None:
-        self._active_mgr.credit(amount)
-
-    # ------------------------------------------------------------------
-    # Internal
-    # ------------------------------------------------------------------
-
-    @property
-    def _active_mgr(self) -> EquityManager:
-        active = self.active_client
-        if active is None:
-            raise RuntimeError("No active client configured")
-        return self._managers[active]
 
 
 # -----------------------------------------------------------------------------
@@ -260,47 +65,6 @@ def resolve_env(logger: logging.Logger) -> str:
             f"Environment marker {_ENV_FILE} not found, defaulting to '{env}'."
         )
     return env
-
-
-def resolve_config_file(base_name: str, logger: logging.Logger) -> str:
-    """
-    Resolve an environment-specific config file.
-
-    Reads the environment from ``<project_root>/.environment`` (written by bootstrap)
-    and returns ``<base_name>.<env>.json`` (e.g. ``strategies_config.staging.json``).
-    Defaults to ``staging`` when the marker file is absent (local dev).
-    """
-    env = resolve_env(logger)
-
-    config_path: Path = (_PROJECT_ROOT / f"{base_name}.{env}.json").resolve()
-    if not config_path.is_relative_to(_PROJECT_ROOT):
-        raise ValueError(f"Resolved config path {config_path} escapes project root.")
-
-    if not config_path.exists():
-        raise FileNotFoundError(
-            f"Config file {config_path} not found for environment '{env}'."
-        )
-
-    logger.info(f"Using environment config: {config_path}")
-    return str(config_path)
-
-
-def load_config(config_file: str, logger: logging.Logger) -> dict[str, Any]:
-    """
-    Load strategies configuration from JSON file.
-    """
-    if not os.path.exists(config_file):
-        logger.error(f"Config file {config_file} not found.")
-        return {"strategies": []}
-
-    try:
-        with open(config_file) as f:
-            config = json.load(f)
-        logger.info("Configuration loaded.")
-        return config
-    except Exception as e:
-        logger.error(f"Error loading config: {e}")
-        return {"strategies": []}
 
 
 def save_state(
@@ -337,30 +101,6 @@ def load_state(state_file: str, logger: logging.Logger) -> dict[str, Any]:
     except Exception as e:
         logger.error(f"Error loading state: {e}")
         return {}
-
-
-# -----------------------------------------------------------------------------
-# Date & Time Helpers
-# -----------------------------------------------------------------------------
-
-
-def parse_interval(interval: str) -> datetime.timedelta:
-    """
-    Parse an interval string (e.g., '1m', '1h', '1d') into a timedelta.
-    """
-    try:
-        unit = interval[-1].lower()
-        value = int(interval[:-1])
-        if unit == "m":
-            return datetime.timedelta(minutes=value)
-        elif unit == "h":
-            return datetime.timedelta(hours=value)
-        elif unit == "d":
-            return datetime.timedelta(days=value)
-    except Exception:
-        # Not a parseable interval: fall through to the 60-minute default.
-        pass
-    return datetime.timedelta(minutes=60)
 
 
 # -----------------------------------------------------------------------------

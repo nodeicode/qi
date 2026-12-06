@@ -439,11 +439,3 @@ class MemBarsAggregator:
             | {"symbol": np.array([], dtype=object)},
             index=pd.DatetimeIndex([], dtype="datetime64[us]"),
         )
-
-    @staticmethod
-    def _to_ns(value) -> np.datetime64:
-        """Convert a (possibly tz-aware) timestamp to datetime64[ns] naive UTC."""
-        ts = pd.Timestamp(value)
-        if ts.tzinfo is not None:
-            ts = ts.tz_convert("UTC").tz_localize(None)
-        return np.datetime64(ts.value, "ns")

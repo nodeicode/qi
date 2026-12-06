@@ -17,7 +17,6 @@ class MarketSchedule:
         # Dynamic Market Hours (Default to generous US hours if fetch fails, but updated dynamically)
         self.market_open_time = datetime.time(13, 30)
         self.market_close_time = datetime.time(20, 00)
-        self.force_close_time = datetime.time(19, 45)  # Close intraday positions
 
         self.current_trading_date = None
         self.is_market_open_today = False
@@ -55,9 +54,6 @@ class MarketSchedule:
 
                 self.market_open_time = ny_open.tz_convert("UTC").time()
                 self.market_close_time = ny_close.tz_convert("UTC").time()
-                self.force_close_time = (
-                    (ny_close - datetime.timedelta(minutes=15)).tz_convert("UTC").time()
-                )
 
                 self.is_market_open_today = True
                 self.logger.info(

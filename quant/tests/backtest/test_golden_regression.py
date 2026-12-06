@@ -102,3 +102,55 @@ def test_transcript_is_recorded_and_deterministic():
     first = _run_once()
     assert first["transcript"], "the run must record decision-transcript entries"
     assert _run_once()["transcript"] == first["transcript"]
+
+
+def test_realized_fallback_dedupes_same_timestamp_trades() -> None:
+    """Trades closing at the same instant collapse to one equity point.
+
+    The realized-only fallback previously appended one label per trade — two
+    trades with the same ExitTime produced duplicate index labels that break
+    the ``.resample("D").last().ffill()`` consumers of the curve.
+    """
+
+    class _NoDaily(FakeDataHandler):
+        """Fails every daily fetch so compute_equity_curve takes the fallback."""
+
+        def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
+            raise RuntimeError("daily unavailable")
+
+    cfg = make_config()
+    bt = Backtester(
+        cfg,
+        GoldenEquityStrategy(cfg),
+        START_DATE,
+        END_DATE,
+        TICKER,
+        verbose=False,
+        data_handler=_NoDaily(days=60),
+    )
+    bt.trade_log = [
+        {
+            "EntryTime": pd.Timestamp("2024-01-02 10:00"),
+            "ExitTime": pd.Timestamp("2024-01-05 14:30"),
+            "PnL": 100.0,
+            "Signal": "s",
+        },
+        {
+            "EntryTime": pd.Timestamp("2024-01-03 11:00"),
+            "ExitTime": pd.Timestamp("2024-01-05 14:30"),
+            "PnL": 50.0,
+            "Signal": "s",
+        },
+    ]
+
+    bt.compute_equity_curve()
+
+    curve = bt.equity_curve
+    # One index label for the shared exit instant, folding both trades' PnL.
+    assert curve.index.is_unique
+    exit_point = curve.loc[pd.Timestamp("2024-01-05 14:30")]
+    assert exit_point == pytest.approx(cfg.INITIAL_CAPITAL + 150.0)
+    # The resample/ffill chain that previously hit the duplicate label works.
+    daily = curve.resample("D").last().ffill()
+    assert daily.iloc[-1] == pytest.approx(cfg.INITIAL_CAPITAL + 150.0)
+    assert daily.index.is_unique

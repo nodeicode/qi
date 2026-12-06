@@ -314,11 +314,6 @@ class LiveExecutionClient:
         )
         return next(iter(self._clients.values()), None)
 
-    def _venue_id(self) -> str:
-        """Stable venue id stamped on venue-scoped instruments."""
-        venue = self._venue_or_none()
-        return getattr(venue, "id", "alpaca") if venue is not None else "alpaca"
-
     def _venue_or_none(self) -> Venue | None:
         """The live venue currently bound (swap-able for a session stub)."""
         return self.venue

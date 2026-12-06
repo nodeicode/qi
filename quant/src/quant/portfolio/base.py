@@ -8,9 +8,8 @@ execution) — so position and portfolio semantics plus the metric computations
 are the *same functions* in research, backtest, and live (parity by
 construction).
 
-The legacy ``PositionDict`` / ``build_position_dict`` schema is preserved as the
-state representation through :meth:`Position.to_position_dict` (ticker strings
-stay legal sugar).
+The legacy ``PositionDict`` schema is preserved as the state representation
+through :meth:`Position.to_position_dict` (ticker strings stay legal sugar).
 """
 
 from __future__ import annotations

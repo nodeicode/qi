@@ -11,7 +11,6 @@ Covers:
   - update_market_hours: empty calendar → is_market_open_today = False
   - update_market_hours: calendar with time objects → UTC hours updated
   - update_market_hours: calendar with datetime objects → .time() extracted
-  - update_market_hours: force_close_time is 15 min before close
   - update_market_hours: current_trading_date updated after success
   - update_market_hours: API exception → state unchanged
   - is_market_open: market not open today → False
@@ -80,11 +79,6 @@ class TestMarketScheduleInit:
         ms = MarketSchedule()
 
         assert ms.market_close_time == datetime.time(20, 0)
-
-    def test_default_force_close_time(self) -> None:
-        ms = MarketSchedule()
-
-        assert ms.force_close_time == datetime.time(19, 45)
 
     def test_not_open_today_by_default(self) -> None:
         ms = MarketSchedule()
@@ -173,12 +167,6 @@ class TestUpdateMarketHours:
         cal = _make_calendar(datetime.date(2025, 1, 15))
 
         ms.update_market_hours(_mock_client_returning([cal]))
-
-        close_dt = datetime.datetime.combine(
-            datetime.date.today(), ms.market_close_time
-        )
-        force_dt = datetime.datetime.combine(datetime.date.today(), ms.force_close_time)
-        assert close_dt - force_dt == datetime.timedelta(minutes=15)
 
     def test_current_trading_date_updated_after_successful_call(self) -> None:
         ms = MarketSchedule()

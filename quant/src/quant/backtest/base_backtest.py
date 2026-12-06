@@ -49,7 +49,6 @@ class BaseBacktester:
         self.initial_capital = config.INITIAL_CAPITAL
         self.equity_curve: pd.Series = pd.Series(dtype=float)
         self.reason_stats = {}  # dict to track performance by reason
-        self.all_signals = pd.DataFrame()  # Store all generated signals for analysis
 
         # Set up logger based on verbosity
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -102,18 +101,17 @@ class BaseBacktester:
             self.logger.warning(
                 "No daily data available. Reverting to Realized PnL equity curve."
             )
-            timestamps = []
-            equities = []
+            # Merge trades that close at the same instant into one equity
+            # point: duplicate index labels would break the resample/ffill
+            # consumers of the curve (they need a strictly unique index).
+            points: dict[pd.Timestamp, float] = {}
             current_eq = self.initial_capital
-            # Start point
-            timestamps.append(pd.to_datetime(self.start_date))
-            equities.append(current_eq)
-
             for trade in sorted(self.trade_log, key=lambda x: x["ExitTime"]):
                 current_eq += trade["PnL"]
-                timestamps.append(trade["ExitTime"])
-                equities.append(current_eq)
-            self.equity_curve = pd.Series(equities, index=timestamps)
+                points[pd.Timestamp(trade["ExitTime"])] = current_eq
+            times = [pd.to_datetime(self.start_date), *sorted(points)]
+            equities = [self.initial_capital, *(points[t] for t in sorted(points))]
+            self.equity_curve = pd.Series(equities, index=times)
             return
 
         # 2. Mark-to-Market Calculation

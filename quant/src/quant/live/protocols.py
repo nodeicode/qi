@@ -7,7 +7,7 @@ implementation classes.
 
 Usage
 -----
-    from quant.live.protocols import EquityManagerProtocol, LiveStrategyProtocol
+    from quant.live.protocols import LiveStrategyProtocol
 """
 
 from __future__ import annotations
@@ -16,20 +16,6 @@ from typing import Protocol, TypeGuard, runtime_checkable
 
 from quant.core.protocols import PositionDict, StrategyProtocol
 from quant.utils.strategy_config import BaseStrategyConfig
-
-# ---------------------------------------------------------------------------
-# Equity accounting — EquityManager and MultiClientEquityManager both satisfy
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class EquityManagerProtocol(Protocol):
-    """Shared interface for EquityManager and MultiClientEquityManager."""
-
-    def get(self) -> float: ...
-    def debit(self, amount: float) -> None: ...
-    def credit(self, amount: float) -> None: ...
-
 
 # ---------------------------------------------------------------------------
 # Live strategy — satisfied by every strategy after load_strategies() runs.
