@@ -28,6 +28,22 @@ class BarWorker:
         # Set after every applied write so read-side waiters (the edge wait in
         # get_historical_data) wake on progress instead of polling blindly.
         self._settle = threading.Event()
+        # Heartbeat counters: items drained from the queue vs. items that
+        # failed on the sink. A poison item is logged + counted, never allowed
+        # to stall the queue (the worker keeps draining).
+        self._processed: int = 0
+        self._errors: int = 0
+        self._counts_lock = threading.Lock()
+
+    def heartbeat(self) -> dict[str, int]:
+        """A worker health snapshot: drained items vs. sink failures.
+
+        A non-zero ``errors`` means poison items are being dropped (each is
+        logged); the queue keeps draining either way, so ``processed`` counts
+        every drained item — including the failed ones.
+        """
+        with self._counts_lock:
+            return {"processed": self._processed, "errors": self._errors}
 
     def publish(self, bar: MinuteBar, interval: str) -> None:
         """Called by a provider's socket thread; never runs aggregator code."""
@@ -70,5 +86,9 @@ class BarWorker:
                     self._sink.merge(*payload)
             except Exception:
                 _LOGGER.exception("bar worker error")
+                with self._counts_lock:
+                    self._errors += 1
             finally:
+                with self._counts_lock:
+                    self._processed += 1
                 self._settle.set()

@@ -16,6 +16,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from quant.data._times import parse_naive_utc
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
 
 
@@ -58,7 +59,9 @@ class SyntheticDataHandler:
             raise ValueError(
                 f"SyntheticDataHandler ships bars only, got {subscription.datatype}"
             )
-        s = pd.Timestamp(start)
-        e = pd.Timestamp(end)
+        # Canonicalize the caller's bounds the same way the live handler does:
+        # a naive index compared against tz-aware caller bounds would raise
+        # (or, worse, silently mis-slice) instead of slicing the window.
+        s, e = parse_naive_utc(start, end)
         window = self._df.loc[(self._df.index >= s) & (self._df.index <= e)]
         return normalize_bars_frame(window)

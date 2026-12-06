@@ -26,7 +26,10 @@ code unchanged.
 4. **Session fallback is logged, never fatal.** If the calendar is unavailable
    or returns a closure, the venue falls back to documented default hours with
    a log. Live venues treat an unknown day as closed-and-defaults; the backtest
-   venue's simulation timeline is open-by-config.
+   venue's simulation timeline is open-by-config. The forced-close moment is
+   always derived once — whatever close is in effect (calendar or default)
+   minus ``force_close_before_minutes`` — so the calendar-less fallback carries
+   the same exit buffer as the calendar branch, never zero.
 5. **The order seam is typed orders in, fills out.** ``execution_client``
    accepts the typed ``Order`` the author body builds via
    ``instrument.make_order`` (``ExecutionClientProtocol.submit``) and reports

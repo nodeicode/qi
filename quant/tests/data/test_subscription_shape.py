@@ -106,3 +106,28 @@ def test_unseeded_cadence_still_resolves_from_preloaded_frame() -> None:
     out = h.get_data(sub, "2023-06-01", "2023-06-10")
     assert not out.empty
     assert list(out.columns) == list(BARS_COLUMNS)
+
+
+# ===========================================================================
+# Synthetic bounds (P0.7) — canonicalized like the live handler
+# ===========================================================================
+
+
+def test_synthetic_bounds_accept_tz_aware_callers() -> None:
+    """``SyntheticDataHandler.get_data`` canonicalizes caller bounds via
+    ``parse_naive_utc`` — a tz-aware (UTC) range must slice the naive index
+    instead of raising or mis-slicing (the live handler's convention)."""
+    instrument = EquityInstrument(symbol="SPY", venue="paper")
+    sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
+    h = SyntheticDataHandler(days=60)
+
+    start = pd.Timestamp("2023-06-01", tz="UTC")
+    end = pd.Timestamp("2023-06-15", tz="UTC")
+    win = h.get_data(sub, start, end)
+
+    assert not win.empty
+    assert list(win.columns) == list(BARS_COLUMNS)
+    # The served frame stays naive-UTC; the window respects the caller range.
+    assert win.index.tz is None
+    assert win.index.min() >= pd.Timestamp("2023-06-01")
+    assert win.index.max() <= pd.Timestamp("2023-06-15")

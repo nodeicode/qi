@@ -12,9 +12,11 @@ Covers the pure primitives (no AWS / no engine):
 
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
 from quant.instruments.base import AssetClass, Instrument, InstrumentClass
+from quant.instruments.future import FutureInstrument
 from quant.portfolio import Fill, Portfolio, Position, PositionState, Side
 
 
@@ -89,6 +91,164 @@ class TestPositionStateMachine:
         assert residual is not None
         assert residual.side is Side.SELL
         assert residual.qty == 5  # the flipped remainder (now short 5)
+
+
+# ===========================================================================
+# CLOSED invariants (P0.4) — no open-accounting residue on a closed position
+# ===========================================================================
+
+
+class TestClosedInvariants:
+    """A CLOSED position carries zero quantity, basis, and average price."""
+
+    def test_exact_close_resets_avg_price_and_cost_basis(self) -> None:
+        pos = Position(_fill(price=100.0, qty=10))
+        pos.apply(_fill(price=120.0, qty=10))  # avg 110, cost_basis 2200
+        pos.apply(_fill(side=Side.SELL, price=130.0, qty=20))
+        assert pos.state is PositionState.CLOSED
+        assert pos.signed_qty == 0
+        assert pos.cost_basis == 0.0
+        assert pos.avg_price == 0.0
+        assert pos.realized_pnl == pytest.approx(20 * (130 - 110))  # 400
+
+    def test_overshoot_flip_resets_avg_price_and_cost_basis(self) -> None:
+        pos = Position(_fill(price=100.0, qty=10))
+        residual = pos.apply(_fill(side=Side.SELL, price=110.0, qty=15))
+        assert pos.state is PositionState.CLOSED
+        assert pos.signed_qty == 0
+        assert pos.cost_basis == 0.0
+        assert pos.avg_price == 0.0
+        assert residual is not None
+
+
+# ===========================================================================
+# Recovery round trips (P0.4) — snapshot + dict rebuild equal positions
+# ===========================================================================
+
+
+class TestRecoveryRoundTrip:
+    """Snapshot and position-dict recovery must reconstruct an equal position.
+
+    A filled-orders position exercises the full recoverable surface: a three-
+    fill order history, weighted-average accounting with realized PnL,
+    canonical-schema extras, an add-on payload, and an explicit entry
+    timestamp (the original, not a stringified form).
+    """
+
+    @staticmethod
+    def _built_position() -> Position:
+        pos = Position(
+            Fill(
+                venue="paper",
+                symbol="SPY",
+                side=Side.BUY,
+                qty=10,
+                price=100.0,
+                strategy="mom",
+                timestamp=pd.Timestamp("2024-01-02 14:30"),
+                order_id="o1",
+                addon_data=_ADDON_PAYLOAD,
+            ),
+            signal="long",
+            confidence=0.75,
+        )
+        pos.apply(
+            Fill(
+                venue="paper",
+                symbol="SPY",
+                side=Side.BUY,
+                qty=5,
+                price=110.0,
+                order_id="o2",
+            )
+        )
+        pos.apply(
+            Fill(
+                venue="paper",
+                symbol="SPY",
+                side=Side.SELL,
+                qty=3,
+                price=120.0,
+                order_id="o3",
+            )
+        )
+        pos._extras = {
+            "StopLoss": 0.05,
+            "TakeProfit": -1.0,
+            "UseTrail": False,
+            "MaxHoldTime": 0,
+        }
+        return pos
+
+    def test_snapshot_round_trip_reconstructs_equal_position(self) -> None:
+        pos = self._built_position()
+        recovered = Position._from_snapshot(pos._snapshot())
+
+        assert recovered == pos
+        assert recovered.entry_time == pos.entry_time  # original, parsed back
+        assert recovered.order_ids == ["o1", "o2", "o3"]
+        assert recovered._extras == pos._extras
+        assert recovered.addon_data == _ADDON_PAYLOAD
+
+    def test_position_dict_round_trip_reconstructs_equal_position(self) -> None:
+        pos = self._built_position()
+        restored = Position.from_position_dict(pos.to_position_dict())
+
+        assert restored == pos
+        assert restored.order_ids == ["o1", "o2", "o3"]  # full history, not truncated
+        assert restored._extras == pos._extras
+        assert restored.addon_data == _ADDON_PAYLOAD
+
+    def test_position_dict_round_trip_preserves_futures_asset_type(self) -> None:
+        """A futures position stays FUTURE through the legacy dict round-trip.
+
+        The dict carries ``AssetType`` as a flat field; recovery now rebuilds the
+        typed instrument from it, so a second emission does not degrade a futures
+        position back to the EQUITY default.
+        """
+        fut = FutureInstrument(symbol="ES", venue="paper")
+        pos = Position(
+            Fill(
+                venue="paper",
+                symbol="ES",
+                side=Side.BUY,
+                qty=2,
+                price=5000.0,
+                strategy="es",
+                instrument=fut,
+            )
+        )
+
+        d = pos.to_position_dict()
+        assert d["AssetType"] == AssetClass.FUTURE.value
+        restored = Position.from_position_dict(d)
+
+        assert restored.to_position_dict()["AssetType"] == AssetClass.FUTURE.value
+
+    def test_legacy_singleton_order_id_still_restores(self) -> None:
+        """A legacy one-element ``OrderId`` record keeps its fallback path."""
+        restored = Position.from_position_dict(
+            {
+                "Venue": "paper",
+                "Ticker": "SPY",
+                "Direction": 1,
+                "Qty": 10,
+                "EntryPrice": 100.0,
+                "OrderId": "legacy-1",
+            }
+        )
+        assert restored.order_ids == ["legacy-1"]
+
+    def test_snapshot_entry_time_parses_back_from_string(self) -> None:
+        """JSON persistence (which stringifies timestamps) still recovers equal."""
+        import json
+
+        pos = self._built_position()
+        snap = json.loads(json.dumps(pos._snapshot(), default=str))
+        recovered = Position._from_snapshot(snap)
+
+        assert recovered.entry_time == pos.entry_time
+        assert recovered == pos
 
     def test_apply_raises_on_closed_position(self) -> None:
         pos = Position(_fill(price=100.0, qty=10))

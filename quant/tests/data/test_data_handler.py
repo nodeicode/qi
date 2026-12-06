@@ -172,10 +172,62 @@ class TestMapIntervalToTimeframe:
         tf = handler._map_interval_to_timeframe("1d")
         assert self._tf_attrs(tf) == (1, TimeFrameUnit.Day)
 
-    def test_unknown_falls_back_gracefully(self, handler: Any) -> None:
-        # Should not raise; returns a default TimeFrame
-        tf = handler._map_interval_to_timeframe("unknown")
-        assert tf is not None
+    @pytest.mark.parametrize("interval", ["1wk", "1mo", "2d", "bogus", ""])
+    def test_unknown_cadence_raises(self, handler: Any, interval: str) -> None:
+        """An unsupported cadence is rejected loudly, never silently fetched
+        as 5-minute bars (the old fallback served wrong data for weekly/
+        monthly cadences).
+        """
+        with pytest.raises(ValueError, match="unsupported bar interval"):
+            handler._map_interval_to_timeframe(interval)
+
+    @pytest.mark.parametrize("interval", ["1wk", "1mo", "2d", "bogus"])
+    def test_unknown_cadence_raises_for_databento_schema(
+        self, handler: Any, interval: str
+    ) -> None:
+        """The Databento schema mapper rejects unknown cadences too (the old
+        fallback silently served ``ohlcv-1m`` for every unknown).
+        """
+        with pytest.raises(ValueError, match="unsupported bar interval"):
+            handler._interval_to_schema(interval)
+
+    @pytest.mark.parametrize("interval", ["60m", "2h", "4h"])
+    def test_declared_intraday_cadences_map_to_minute_schema(
+        self, handler: Any, interval: str
+    ) -> None:
+        """60m / 2h / 4h are declared intraday cadences, not unknowns.
+
+        They are served at minute granularity and resampled to the target
+        cadence downstream, so the schema mapper must accept them (rejecting
+        them broke the Databento path for cadences the Alpaca path serves).
+        """
+        assert handler._interval_to_schema(interval) == "ohlcv-1m"
+
+    @pytest.mark.parametrize("interval", ["3h", "10m", "20m", "6h"])
+    def test_non_declared_intraday_cadences_raise_for_databento_schema(
+        self, handler: Any, interval: str
+    ) -> None:
+        """Non-declared Xm / Xh cadences stay rejected.
+
+        Only ``_INTRADAY_INTERVALS`` is the supported set, and the RTH filter /
+        UTC-naive normalizer gate on exactly those — serving e.g. 10m or 3h
+        would return a frame that skips canonical index normalization, so it is
+        rejected loudly instead.
+        """
+        with pytest.raises(ValueError, match="unsupported bar interval"):
+            handler._interval_to_schema(interval)
+
+    def test_databento_fetch_guard_when_client_not_initialized(
+        self, handler: Any
+    ) -> None:
+        """A databento fetch without a client (the handler's provider flipped
+        to alpaca at build) fails with a clear error, not an AttributeError
+        deref deep in the SDK path.
+        """
+        from quant.data.data_handler import HistoricalDataFetchError
+
+        with pytest.raises(HistoricalDataFetchError, match="databento"):
+            handler._fetch_from_databento("SPY", "2025-01-02", "2025-01-03", "1h")
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +384,22 @@ class TestGetHistoricalDataCacheMiss:
             use_cache=False,
         )
         assert isinstance(result, pd.DataFrame)
+
+    def test_missing_ticker_key_skips_without_exception(self, handler: Any) -> None:
+        """An omitted ticker key (the second empty-response shape) is handled
+        by the explicit empty check, never by a swallowed KeyError — the
+        length check precedes any indexing.
+        """
+        handler.stock_client.get_stock_bars = MagicMock(return_value={})
+        result = handler.get_historical_data(
+            "AAPL",
+            "2025-01-02 14:30",
+            "2025-01-02 15:00",
+            "1m",
+            use_cache=False,
+        )
+        assert isinstance(result, pd.DataFrame)
+        assert result.empty
 
     def test_api_exception_fails_loudly(self, handler: Any) -> None:
         from quant.data.data_handler import HistoricalDataFetchError

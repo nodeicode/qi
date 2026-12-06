@@ -16,7 +16,6 @@ import pandas as pd
 
 from quant.venue.base import (
     DEFAULT_CLOSE,
-    DEFAULT_FORCE_CLOSE,
     DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
@@ -86,6 +85,5 @@ class AlpacaVenue(BaseVenue):
             logger=logger,
             default_open=DEFAULT_OPEN,
             default_close=DEFAULT_CLOSE,
-            default_force_close=DEFAULT_FORCE_CLOSE,
             treat_no_calendar_as_closed=True,
         )

@@ -403,5 +403,39 @@ def test_trader_run_emits_heartbeat(mock_monitor):
     assert tick_dispatch_ns() == 0, "wrapper must restore the contextvar"
 
 
+# ===========================================================================
+# Config boot (P0.6) — a failed first poll is loud, never a silent zero-book
+# ===========================================================================
+
+
+def test_first_poll_failure_logs_prominent_boot_error(tmp_path, caplog) -> None:
+    """A configured backend whose first poll yields no usable payload logs a
+    prominent boot ERROR naming the backend + payload problem.
+
+    The trader still starts (hard-fail is not assumed) but announces the empty
+    book loudly instead of running with zero strategies and one quiet line.
+    """
+    bad = tmp_path / "strategies_config.json"
+    bad.write_text("{ this is not json", encoding="utf-8")
+    with (
+        patch.dict(
+            os.environ,
+            {"QI_CONFIG_BACKEND": "file", "QI_CONFIG_FILE": str(bad)},
+        ),
+        patch("quant.live.trader.load_state", return_value={}),
+        patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
+        patch("quant.live.trader.MarketSchedule"),
+        patch("quant.live.trader.load_strategies", return_value=[]),
+        caplog.at_level(logging.ERROR, logger="quant.live.trader"),
+    ):
+        trader = UnifiedTrader()
+
+    assert trader.strategies == []
+    messages = " | ".join(r.message for r in caplog.records)
+    assert "BOOT" in messages
+    assert "file" in messages  # names the backend
+    assert "payload" in messages  # names the payload problem
+
+
 if __name__ == "__main__":
     unittest.main()

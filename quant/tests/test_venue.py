@@ -140,6 +140,25 @@ def test_backtest_defaults_open_without_calendar() -> None:
     assert venue.is_open_at(datetime(2025, 6, 3, 15, 0)) is True
 
 
+def test_calendar_less_fallback_applies_force_close_buffer() -> None:
+    """The no-calendar fallback carries the same forced-close buffer as the
+    calendar branch: default close 20:00 minus 15 minutes = 19:45 (it used to
+    be zero on the backtest venue).
+    """
+    venue = BacktestVenue()  # no calendar -> documented default hours
+    s = venue.session_for(datetime(2025, 6, 3, 15, 0))
+    assert s.close == datetime(2025, 6, 3, 20, 0)
+    assert s.forced_close == datetime(2025, 6, 3, 19, 45)
+
+
+def test_calendar_branch_applies_force_close_buffer() -> None:
+    """The calendar branch derives forced close the same way: 21:00 - 15m."""
+    venue = BacktestVenue(calendar=CAL)
+    s = venue.session_for(_d(DAY, 15, 0))
+    assert s.close == _d(DAY, 21, 0)
+    assert s.forced_close == _d(DAY, 20, 45)
+
+
 # ── registration / discovery ──────────────────────────────────────────
 def test_venue_by_name_resolves_builtins() -> None:
     assert isinstance(venue_by_name("backtest"), BacktestVenue)

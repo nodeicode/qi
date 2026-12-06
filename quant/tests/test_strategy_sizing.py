@@ -314,3 +314,53 @@ def test_exit_intent_carries_strategy_position_reason() -> None:
     intent = ExitIntent("futures_ma", position=object(), reason="stop")
     assert intent.strategy == "futures_ma"
     assert intent.reason == "stop"
+
+
+# ========================================================================
+# Incompatible portfolios (P0.8) — sizing fails loudly, never on cash
+# ========================================================================
+
+
+class TestIncompatiblePortfolioRaises:
+    """Sizing against a portfolio without a callable ``equity(prices)`` raises.
+
+    The old code silently fell back to ``cash`` — sizing off the wrong base
+    when the account held open positions. An incompatible portfolio is a
+    wiring bug and must be loud.
+    """
+
+    @staticmethod
+    def _bare_portfolio(**attrs) -> object:
+        return type("BarePortfolio", (), attrs)()
+
+    def test_equity_lot_raises_on_cash_only_portfolio(self) -> None:
+        inst = EquityInstrument(symbol="SPY", venue="backtest")
+        incompatible = self._bare_portfolio(cash=1_000_000.0)
+
+        with pytest.raises(TypeError, match="callable equity"):
+            size_equity_lot(incompatible, 100.0, instrument=inst)
+
+    def test_futures_margin_raises_on_equity_missing(self) -> None:
+        inst = FutureInstrument(
+            symbol="ES", venue="backtest", multiplier=50.0, margin=12_000.0
+        )
+
+        with pytest.raises(TypeError, match="callable equity"):
+            size_futures_margin(self._bare_portfolio(), 5_000.0, instrument=inst)
+
+    def test_callable_equity_path_unchanged(self) -> None:
+        """The Portfolio primitive and its engine-injected read-only view both
+        expose a callable ``equity(prices)`` and size exactly as before."""
+        inst = EquityInstrument(symbol="SPY", venue="backtest")
+        pf = Portfolio(starting_equity=100_000.0)
+
+        assert (
+            size_equity_lot(pf, 100.0, instrument=inst, buying_power_fraction=0.95)
+            == 950
+        )
+        assert (
+            size_equity_lot(
+                pf.read_only(), 100.0, instrument=inst, buying_power_fraction=0.95
+            )
+            == 950
+        )

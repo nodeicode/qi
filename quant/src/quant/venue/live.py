@@ -127,9 +127,13 @@ class LiveExecutionClient:
                 reason,
             )
             return None
-        if float(order.quantity) < 1:
+        # Qty floor aligned with the backtest seam (fractional fills are
+        # simulated identically): the broker accepts any positive magnitude,
+        # so only a non-positive order is rejected here. The Order boundary
+        # already rejects negative / non-finite quantities upstream.
+        if float(order.quantity) <= 0:
             self._log.warning(
-                "[%s] order %s has qty %s < 1 — skipped",
+                "[%s] order %s has qty %s <= 0 — skipped",
                 order.strategy,
                 order.instrument.symbol,
                 order.quantity,
@@ -162,6 +166,15 @@ class LiveExecutionClient:
         """
         venue = self._venue_or_none()
         if venue is None or now is None:
+            # No wired venue or no tick timestamp: the session gate cannot be
+            # evaluated, so it is skipped (the broker still validates). Make
+            # the bypass audible — never a silent allow.
+            self._log.warning(
+                "session gate bypassed for %s order (venue=%s, now=%s)",
+                order.instrument.symbol,
+                "none" if venue is None else "wired",
+                "none" if now is None else "set",
+            )
             return True, ""
         try:
             if not venue.allows_entry_at(now):
@@ -272,19 +285,34 @@ class LiveExecutionClient:
         return self._clients.get(name)
 
     def _client_for_order(self, order: Order) -> TradingClient | None:
-        """Broker client for an order's declaring strategy (first-client fallback)."""
+        """Broker client for an order's declaring strategy — never a silent default.
+
+        A strategy name on the order must resolve to that strategy's bound
+        client: a name that matches nothing in the wired basket is a
+        misrouting hazard (the order would trade on the wrong account) and
+        raises. Only an order without a strategy name, or a venue with no
+        strategy basket wired at all (direct seam use), falls back to the
+        first registered client — and that fallback logs a warning so it is
+        never silent. An empty client ledger still resolves ``None`` and fails
+        loudly upstream.
+        """
         if order.strategy is not None:
             for s in self._strategies:
                 if getattr(s, "name", None) == order.strategy:
                     return self._client_for(s)
-        # Unknown strategy name (tests / ad-hoc declarative orders) routes to
-        # the first registered client; an empty ledger fails loudly upstream.
+            if self._strategies:
+                wired = ", ".join(getattr(s, "name", "?") for s in self._strategies)
+                raise RuntimeError(
+                    f"order strategy {order.strategy!r} is not among the wired "
+                    f"strategies ({wired})"
+                )
+        self._log.warning(
+            "[%s] no matching wired strategy; routing %s order to the first "
+            "registered client",
+            order.strategy,
+            order.instrument.symbol,
+        )
         return next(iter(self._clients.values()), None)
-
-    def _venue_id(self) -> str:
-        """Stable venue id stamped on venue-scoped instruments."""
-        venue = self._venue_or_none()
-        return getattr(venue, "id", "alpaca") if venue is not None else "alpaca"
 
     def _venue_or_none(self) -> Venue | None:
         """The live venue currently bound (swap-able for a session stub)."""
