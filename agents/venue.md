@@ -1,4 +1,4 @@
-# Venue — `quant.venue` (spec `venue`, design D2)
+# Venue — `quant.venue` (spec `venue`)
 
 The venue is the single, swappable unit a strategy trades through: **identity +
 session/calendar state + market-data source + execution client** in one object.
@@ -28,17 +28,42 @@ code unchanged.
    a log. Live venues treat an unknown day as closed-and-defaults; the backtest
    venue's simulation timeline is open-by-config. The forced-close moment is
    always derived once — whatever close is in effect (calendar or default)
-   minus ``force_close_before_minutes`` — so the calendar-less fallback carries
+   minus `force_close_before_minutes` — so the calendar-less fallback carries
    the same exit buffer as the calendar branch, never zero.
-5. **The order seam is typed orders in, fills out.** ``execution_client``
-   accepts the typed ``Order`` the author body builds via
-   ``make_order(instrument, …)`` (``quant.order``; ``ExecutionClientProtocol.submit``) and reports
-   a ``Fill``; a reported fill feeds the Portfolio the strategy reads. The
-   strategy never holds a broker object — only the venue declaration and its
-   typed seams.
-5. **Rollover recomputes.** Session state re-resolves per date; a query after
+5. **The order seam is typed orders in, fills out.** `execution_client`
+   accepts the typed `Order` the author body builds via
+   `make_order(instrument, …)` (`quant.order`;
+   `ExecutionClientProtocol.submit(order)`) and reports a `Fill`; a reported
+   fill feeds the shared `Portfolio` the strategy reads. The strategy never
+   holds a broker object — only the venue declaration and its typed seams.
+6. **Rollover recomputes.** Session state re-resolves per date; a query after
    date rollover refreshes open/close/forced-close from the calendar rather
    than reusing a cached previous-day window.
+
+## The venue surface (`quant.venue.base`)
+
+The `Venue` Protocol composes four concerns:
+
+- **`.data_source`** — a `DataSourceProtocol | None`. Bars come from
+  `data_source.get_data(subscription, start, end, ...)`, the subscription-based
+  seam (a typed `(instrument, datatype, cadence)` request returning the
+  canonical `BARS_COLUMNS` shape; see `agents/data-access.md`).
+- **`.execution_client`** — an `ExecutionClientProtocol | None`. Orders go
+  through `execution_client.submit(order) -> Fill | None`; a `None` return
+  means the order was not filled on this attempt (gated/rejected).
+- **Session/calendar** — `session_for(now) -> SessionDay`,
+  `is_open_at(now)`, and `allows_entry_at(now)` drive scheduling. `SessionDay`
+  is the frozen `(on, open, close, forced_close)` UTC-naive window for one
+  trading day with `is_open(now)` / `allows_entry(now)`. Calls go through
+  `BaseVenue`, which recomputes on date rollover and falls back to documented
+  default hours with a log when the calendar is unavailable.
+- **`.id`** — a stable string identifying the venue (registry key).
+
+Hosts may leave `data_source` / `execution_client` unset at construction and
+attach them later (the backtester wires its windowed handler and fill engine in
+its simulation loop; the live trader wires the broker source and execution
+client). `BaseVenue` provides the shared session/calendar resolution; concrete
+venues subclass it.
 
 ## Where it lives
 
@@ -47,6 +72,7 @@ code unchanged.
 | `quant/src/quant/venue/base.py` | `Venue` / `CalendarProtocol` / `DataSourceProtocol` / `ExecutionClientProtocol` protocols, `BaseVenue` (session resolution), `to_utc_naive`, `SessionDay` |
 | `quant/src/quant/venue/backtest.py` | `BacktestVenue` — deterministic simulation-timeline venue; `BacktestExecutionClient` — the backtest fill engine (typed-`Order` seam + run ledger + end-of-run forced-close) |
 | `quant/src/quant/venue/alpaca.py` | `AlpacaCalendar` + `AlpacaVenue` — live NY→UTC calendar + injectable data/execution |
+| `quant/src/quant/venue/live.py` | `LiveExecutionClient` — live gated submission + partial-fill reconciliation feeding the shared `Portfolio` |
 | `quant/src/quant/venue/_registry.py` | `register_venue` / `venue_by_name` (built-ins `alpaca`, `backtest`) |
 
 ## Quickstart — the venue primitive offline
@@ -56,6 +82,8 @@ from datetime import datetime
 
 import pandas as pd
 
+from quant.data import Datatype, Subscription, SyntheticDataHandler
+from quant.instruments import EquityInstrument
 from quant.venue import BacktestVenue, to_utc_naive, venue_by_name
 from quant.venue.base import DataSourceProtocol
 
@@ -72,25 +100,21 @@ print(to_utc_naive(pd.Timestamp("2024-06-03 15:00", tz="UTC")))
 # 2024-06-03 15:00:00
 
 
-# The data source is a `DataSourceProtocol` duck-type attached to the venue.
-class MemoryDataSource:
-    def get_historical_data(self, ticker, start, end, interval,
-                            use_cache=True, adjustment=None):
-        idx = pd.date_range("2024-01-02 14:00", periods=3, freq="1h",
-                            tz="UTC").tz_localize(None)
-        return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
-                             "Close": 100.5, "Volume": 1000}, index=idx)
+# The data source is a `DataSourceProtocol` duck-type attached to the venue,
+# fulfilling typed subscriptions via get_data(subscription, start, end).
+instrument = EquityInstrument(symbol="SPY", venue="backtest",
+                              price_precision=2, lot_size=1)
+sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
 
-
-source = MemoryDataSource()
-assert isinstance(source, DataSourceProtocol)          # runtime-checkable
+source = SyntheticDataHandler()                   # offline, keyless bars
+assert isinstance(source, DataSourceProtocol)     # runtime-checkable
 
 venue = BacktestVenue(data_source=source)
-df = venue.data_source.get_historical_data("SPY", None, None, "1h")
-print(df.Close.iloc[-1])                               # 100.5
+df = venue.data_source.get_data(sub, "2024-01-02", "2024-03-29")
+print(df.columns.tolist())                        # Open/High/Low/Close/Volume
 
 # Venues also resolve by name from config.
-print(venue_by_name("backtest").id)                    # "backtest"
+print(venue_by_name("backtest").id)               # "backtest"
 ```
 
 The same strategy/engine code runs identically against `AlpacaVenue` (live) —
@@ -105,20 +129,15 @@ only the venue object differs; decisions and session semantics are unchanged.
 - **Real calendar** — implement `CalendarProtocol.open_close_for(on)` returning
   `(open_utc_naive, close_utc_naive)` (or `None` for a closure) and inject it.
   `AlpacaCalendar` is the shipped live reference.
-- **Data source** — attach any `DataSourceProtocol` (`get_historical_data(...)`);
-  the engine stays deterministic as long as bars are adjusted + bar-driven.
+- **Data source** — attach any `DataSourceProtocol`
+  (`get_data(subscription, start, end)`); the engine stays deterministic as
+  long as bars are adjusted + bar-driven.
 - **Execution client** — inject an execution client with your broker's fill
   semantics; only the venue's execution surface changes.
-- **Composite fill style** — for a multi-leg/composite order the venue owns
-  whether it reports one fill per instrument (per-leg) or collapses to one fill
-  on a synthetic key at a net price; the style must match between backtest and
-  live (parity). A venue that collapses MUST resolve a mark for its synthetic
-  key through its data source, or the position is silently unpriced in
-  portfolio equity.
 
 ## Verify
 
 The quickstart above was validated by executing its code paths (`uv run python -
 <<'PY' ... PY`): venue identity, `is_open_at` on/off window, `to_utc_naive`, the
-`DataSourceProtocol` runtime check, the `venue.data_source` read, and
-`venue_by_name("backtest")` all returned the expected outputs.
+`DataSourceProtocol` runtime check, the `venue.data_source.get_data(sub, ...)`
+read, and `venue_by_name("backtest")` all returned the expected outputs.
