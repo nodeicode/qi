@@ -1,6 +1,9 @@
-"""Data-source registry and discovery (spec `data-access`, design D13).
+"""Data-source registry and discovery.
 
-``get_datasource(name)`` resolves a data source by name — the built-in
+Data sources are registered and discovered by name through one registry: a
+strategy or engine asks for a source by name and the registry resolves it,
+keeping the choice of data backend data-driven rather than woven into call
+sites. ``get_datasource(name)`` resolves a data source by name — the built-in
 ``alpaca`` (live) and ``backtest`` handlers, or any extra distribution
 registering under the ``quant.datasources`` entry-point group. Importing this
 package never imports alpaca or the terminal ``quant.backtest`` package; both

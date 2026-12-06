@@ -1,5 +1,7 @@
-"""Data-source registration and discovery (spec `data-access`, design D13).
+"""Data-source registration and discovery.
 
+Sources register under one registry and are discovered by name on demand, so
+adding a data backend is a registration rather than a change to call sites.
 Sibling of the venue/config registries: ``get_datasource(name)`` resolves a
 data source by name from the built-in set (``alpaca`` live handler, ``backtest``
 handler) and from any entry point under the ``quant.datasources`` group. The

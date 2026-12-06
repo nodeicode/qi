@@ -113,8 +113,11 @@ atexit.register(cleanup)
 
 
 # -----------------------------------------------------------------------------
-# Runtime-config backend selection (design D6 — config local-first)
+# Runtime-config backend selection (config is local-first)
 # -----------------------------------------------------------------------------
+# Configuration is local-first: the SDK runs with zero cloud dependency by
+# default, reading live config only from local file/env backends and treating
+# the SSM cloud backend as an opt-in production path.
 # Backend selection is by configuration. SSM is opt-in (production path,
 # requires the quant[ssm] extra); the default is the local file watch so a
 # zero-AWS runtime starts with no cloud config dependency.
