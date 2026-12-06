@@ -27,6 +27,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from quant.utils.time import is_daily_cadence
+
 # Canonical scalar type: tz-naive UTC pd.Timestamp (natural unit).
 type CanonicalTs = pd.Timestamp
 # Monotonic integer nanoseconds since epoch; hot-path / persisted scalars.
@@ -70,10 +72,6 @@ def to_naive_utc(value) -> CanonicalTs:
     return _to_canonical(value)
 
 
-def _is_daily(interval):
-    return interval in ("1d", "1wk", "1mo")
-
-
 def to_naive_index(df: pd.DataFrame, interval: str | None = None) -> pd.DataFrame:
     """Return *df* with an index guaranteed tz-naive UTC for intraday frames.
 
@@ -87,7 +85,7 @@ def to_naive_index(df: pd.DataFrame, interval: str | None = None) -> pd.DataFram
     """
     if df.empty or not isinstance(df.index, pd.DatetimeIndex):
         return df
-    if interval is not None and _is_daily(interval):
+    if interval is not None and is_daily_cadence(interval):
         return df
     idx = pd.DatetimeIndex(df.index)
     if idx.tz is None:
@@ -139,7 +137,7 @@ def assert_canonical_index(
     assert isinstance(idx, pd.DatetimeIndex), (
         f"handler returned non-DatetimeIndex: {type(idx).__name__}"
     )
-    if interval is not None and interval in ("1d", "1wk", "1mo"):
+    if interval is not None and is_daily_cadence(interval):
         return df  # equity-session daily convention (may be tz-aware for now)
     if allow_aware_daily:
         return df

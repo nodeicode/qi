@@ -36,21 +36,10 @@ from quant.strategies.base import (  # layering-ok (author items the engine rout
     ExitIntent,
 )
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.utils.time import closed_bar_asof
+from quant.utils.time import closed_bar_asof, is_daily_cadence
 from quant.venue.base import DataSourceProtocol, Venue, to_utc_naive
 
 __all__ = ["Events", "TradingEngine"]
-
-
-def _is_daily_cadence(cadence: str) -> bool:
-    """True for daily-or-longer bar cadences (``1d`` / ``1wk`` / ``1mo``).
-
-    Daily decision bars are stamped at the session-date midnight and represent
-    the whole trading session, so the intraday session-hours gate never applies
-    to them.
-    """
-    unit = str(cadence).strip().lower()[-1:] if str(cadence).strip() else ""
-    return unit in {"d", "w", "m"}
 
 
 def _iso(value: datetime.datetime | pd.Timestamp) -> str:
@@ -356,7 +345,7 @@ class TradingEngine:
         # run new entries. A daily-cadence decision bar represents its whole
         # trading session (stamped at session midnight), so it is never gated
         # by intraday session hours.
-        intraday_due = [s for s in due if not _is_daily_cadence(s.cadence)]
+        intraday_due = [s for s in due if not is_daily_cadence(s.cadence)]
         is_open = getattr(venue, "is_open_at", None)
         if intraday_due and callable(is_open) and not is_open(now_ts):
             return

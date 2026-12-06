@@ -42,7 +42,23 @@ def et_wall_to_utc_naive(
     return ts_et.tz_convert("UTC").tz_localize(None)
 
 
-_DAILY_INTERVALS = frozenset({"1d", "1wk", "1mo"})
+# Canonical daily-or-longer decision cadences: the single membership source
+# for the engine's session gate and the data handlers' naive-index
+# pass-through branches. Exact allow-list, never a suffix heuristic — a
+# suffix match would read minute bars (``1m`` .. ``60m`` end in ``m``) as
+# month-cadence and weekly/monthly bars (``1wk`` / ``1mo``) as intraday.
+DAILY_CADENCES = frozenset({"1d", "1wk", "1mo"})
+
+
+def is_daily_cadence(cadence: str) -> bool:
+    """True when *cadence* is a daily-or-longer bar interval.
+
+    Exact membership in :data:`DAILY_CADENCES` (``1d`` / ``1wk`` / ``1mo``)
+    after stripping and lower-casing. Minute and hourly bars are intraday;
+    weekly/monthly bars are daily-or-longer.
+    """
+    return str(cadence).strip().lower() in DAILY_CADENCES
+
 
 _INTRADAY_MINUTE = ("1m", "5m", "15m", "30m", "60m")
 _INTRADAY_HOUR = ("1h", "2h", "4h")
@@ -94,7 +110,7 @@ def closed_bar_asof(end_dt, interval: str) -> pd.Timestamp:
     end = pd.Timestamp(end_dt)
     delta = _interval_timedelta(interval)
 
-    if interval in _DAILY_INTERVALS:
+    if is_daily_cadence(interval):
         if end.tzinfo is not None:
             end_et = end.tz_convert(_ET)
         else:
@@ -125,7 +141,7 @@ def bar_close_utc(bar_open, interval: str) -> pd.Timestamp:
     """
     ts = pd.Timestamp(bar_open)
 
-    if interval in _DAILY_INTERVALS:
+    if is_daily_cadence(interval):
         # Daily stamps are session dates (tz-naive midnight) by convention.
         session = (ts.tz_convert(_ET) if ts.tzinfo is not None else ts).normalize()
         if interval == "1wk":
