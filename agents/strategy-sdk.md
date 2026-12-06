@@ -1,169 +1,177 @@
-# Strategy authoring — `StrategyProtocol` + the `quant.strategies` registry (spec `strategy-sdk`, design D8)
+# Strategy authoring — `Strategy` + `decide(events, portfolio)` + the registry
 
 A strategy is **one class + one registry line**, and it runs byte-for-byte
 identical in backtest and live because it only ever faces the shared engine in
 `quant.core.engine.TradingEngine`. You never write a backtest loop or a live
-loop; you implement the protocol, and the engine + executor seam do the rest.
-The public reference is `example_equity` (`quant.strategies.example_equity`).
+loop; you declare what the strategy trades and how it reacts to delivered bars,
+and the engine + venue seam do the rest. The public reference is
+`quant.strategies.example_equity`.
 
-## Invariants (do not break without discussion)
+## Surface — declare + react
 
-1. **Implement the protocol exactly.** A strategy MUST have a `config` that is
-   a `BaseStrategyConfig` instance and three methods:
-   `calculate_indicators(df, **kw) -> df`, `generate_signals(df) -> df`, and
-   `manage_trade(position, df) -> int`. The engine REJECTS a strategy missing
-   any of these at construction with a `TypeError` naming the missing method
-   (spec scenario).
-2. **Config is the contract.** `config` MUST subclass `BaseStrategyConfig`; an
-   invalid config (wrong type, or a bad field value) fails at strategy/engine
-   construction — never silently at decision time (spec scenario).
-3. **Signals drive decisions; you never touch clocks.** `generate_signals`
-   returns `Signal` / `Confidence` / `Reason` columns for every bar. Scheduling
-   (`INTERVAL`, `MANAGE_INTERVAL`) and `DATA_DELAY` come from config; no
-   intra-`generate_signals` data fetches, no ad-hoc clocks.
-4. **Adjusted bars only.** Decision frames are adjusted bars in both
-   environments. `Raw_Close` is backtest-only execution, never readable on the
-   live decision path.
-5. **Indicators are injected, not re-fetched.** Columns you declare in
-   `INDICATOR_COLUMNS` are computed once and injected into manage frames; the
-   engine caches signal output per ticker.
+Strategy authoring is the declarative `Strategy` base class in
+`quant/strategies/base.py`. A strategy declares:
+
+- **`config`** — a `BaseStrategyConfig` subclass (framework risk/execution
+  fields the author body reads) carrying the declarative declarations.
+- **`name`** — a human-readable strategy name (registry key / log prefix).
+- **`instruments`** — the typed instruments the strategy trades (contract facts
+  such as `price_precision` / `lot_size` live on each instrument).
+- **`subscriptions`** — `(instrument, datatype, cadence)` tuples the engine
+  serves closed bars for (e.g. `(SPY instrument, Datatype.BARS, "1h")`).
+- **`venue`** — a registered venue id the strategy's orders route to
+  (e.g. `"backtest"`).
+
+Then it implements **one author body**:
+
+```python
+def decide(events, portfolio) -> list:
+```
+
+`decide` BOTH generates entries from the delivered bars AND evaluates the
+portfolio's existing open positions for exits. `events` are closed bars served
+for the declared subscriptions; `portfolio` is the injected read-only portfolio
+holding this strategy's open positions. It returns a list of typed decision
+items: `Order`s built through `make_order(instrument, side, qty, ...)`
+(`quant.order`) and/or `ExitIntent`s (from `quant.strategies.base`) naming an
+open position to exit. An empty list means do nothing. Sizing is the author
+body's own job — it sizes from instrument contract facts + the portfolio; no
+engine/registry-owned sizing exists on this surface.
+
+The base `Strategy` provides `name`/`instruments`/`subscriptions`/`venue` and
+validates the declared venue id at construction (an unknown id raises a
+`ValueError` listing the registered ids). Its `decide` raises
+`NotImplementedError`, so a subclass that forgets to override it fails loudly.
+
+There is **no** three-method indicator/signal/manage contract and **no**
+server-side signal pipeline. Cadence is per-subscription (the engine serves closed bars at the
+declared cadence), not driven by `INTERVAL`/`MANAGE_INTERVAL` gates.
 
 ## Where it lives
 
 | Path | Responsibility |
 |---|---|
 | `quant/src/quant/strategies/__init__.py` | `get_strategy(name)` — resolves built-ins then the `quant.strategies` entry-point group; `STRATEGY_REGISTRY` |
-| `quant/src/quant/strategies/example_equity/` | the reference strategy (protocol reference + config subclass) |
+| `quant/src/quant/strategies/base.py` | `Strategy` base (declarations + venue validation) and `ExitIntent` |
+| `quant/src/quant/strategies/example_equity/` | the reference strategy (declarative, moving-average crossover) |
 | `quant/src/quant/utils/strategy_config.py` | `BaseStrategyConfig` (field validation) |
-| `quant/src/quant/core/engine.py` | `TradingEngine` — protocol enforcement + signal pipeline |
-| `quant/tests/extensions/test_strategy_entry_points.py` | stub-plugin distribution resolves via entry points with no SDK change |
+| `quant/src/quant/order.py` | `Order` + `make_order` (typed decision items) |
+| `quant/tests/backtest/test_golden_example_equity.py` | golden replay guarding `example_equity` determinism |
 
 Registering under the `quant.strategies` **entry-point group** (in your own
 distribution's `pyproject.toml`) makes a strategy resolvable by name with **no
-SDK change** — the same mechanism task 6.3 verifies.
+SDK change**.
 
-## Quickstart — add a strategy (run against the tests)
+## Quickstart — add a strategy
 
-The exact block below is reproduced in `quant/tests/extensions/
-test_strategy_sdk_example.py` (task 6.4), so it runs against the suite. This is
-a fast>slow moving-average strategy:
+The reference `quant.strategies.example_equity` (`strategies/example_equity/
+strategy.py`) is the canonical, runnable template. It declares a typed
+`EquityInstrument("SPY", venue="backtest", price_precision=2, lot_size=1)`, a
+`Subscription(instrument=..., datatype=Datatype.BARS, cadence="1h")`, a venue
+id `"backtest"`, and overrides `decide` to exit positions whose risk hit then
+buy on a fast/slow MA cross:
 
-```bash
-uv run python - <<'PY'
-import pandas as pd
+```python
 from dataclasses import dataclass, field
 
-from quant.backtest.backtester import Backtester
-from quant.core.engine import TradingEngine
-from quant.core.protocols import PositionDict
-from quant.strategies import STRATEGY_REGISTRY, get_strategy
+from quant.data import Datatype, Subscription
+from quant.instruments import EquityInstrument
+from quant.order import make_order
+from quant.strategies.base import ExitIntent, Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 
 
-# 1. Config — subclass BaseStrategyConfig and give every required field a value.
 @dataclass
 class DemoMAConfig(BaseStrategyConfig):
-    INTERVAL: str = "1d"
-    MANAGE_INTERVAL: str = "1d"
+    """Risk/execution fields + the declarative declarations for the strategy."""
     PRE_LOAD_DAYS: int = 60
     INITIAL_CAPITAL: float = 100_000.0
-    CAPITAL_PER_TRADE: float = 0.5
     MAX_CONCURRENT_POSITIONS: int = 1
     STOP_LOSS_PERCENT: float = 0.05
-    TAKE_PROFIT_PERCENT: float = -1.0
+    TAKE_PROFIT_PERCENT: float = -1.0   # disabled sentinel
     USE_TRAIL_LOSS: bool = False
     MAX_HOLDING_MINUTES: int = 60 * 24 * 30
     MIN_SIGNAL_CONFIDENCE: float = 0.0
     BASE_SLIPPAGE_FACTOR: float = 0.001
-    TICKERS: list = field(default_factory=lambda: ["SPY"])
-    DATA_DELAY: int = 0
-    FAST_WINDOW: int = 5
-    SLOW_WINDOW: int = 20
+    fast_window: int = 5
+    slow_window: int = 20
 
 
-# 2. The strategy — the protocol + the contained logic.
-class DemoMAStrategy:
+def _instrument():
+    return EquityInstrument(symbol="SPY", venue="backtest",
+                            price_precision=2, lot_size=1)
+
+
+def _subscription():
+    return Subscription(instrument=_instrument(),
+                        datatype=Datatype.BARS, cadence="1d")
+
+
+class DemoMAStrategy(Strategy):
     name = "demo_ma"
-    INDICATOR_COLUMNS = ["FAST", "SLOW"]
+    venue = "backtest"
 
-    def __init__(self, config=None):
+    def __init__(self, config: DemoMAConfig | None = None) -> None:
         self.config = config or DemoMAConfig()
+        self.instruments = [self.config.instruments or _instrument()]
+        self.subscriptions = [self.config.subscriptions or _subscription()]
+        super().__init__()   # validates the declared venue id
 
-    def calculate_indicators(self, df, **kw):
-        out = df.copy()
-        out["FAST"] = out["Close"].rolling(self.config.FAST_WINDOW).mean()
-        out["SLOW"] = out["Close"].rolling(self.config.SLOW_WINDOW).mean()
+    def decide(self, events, portfolio) -> list:
+        bars = events.bars("SPY")      # closed adjusted frame (Close series)
+        if bars is None or bars.empty:
+            return []
+        close = bars["Close"]
+        fast = close.rolling(self.config.fast_window).mean()
+        slow = close.rolling(self.config.slow_window).mean()
+
+        out: list = []
+        # exits first: fold the manage/exits role into the same body.
+        out += [
+            ExitIntent(self.name, position=pos, reason="exit")
+            for pos in portfolio.open_positions(self.name)
+            if fast.iloc[-1] < slow.iloc[-1]
+        ]
+        # then entries.
+        if fast.iloc[-1] > slow.iloc[-1]:
+            from quant.portfolio import Side
+            out.append(make_order(_instrument(), Side.BUY, 1, strategy=self.name))
         return out
 
-    def generate_signals(self, df):
-        out = df.copy()
-        out["Signal"] = "NEUTRAL"
-        out["Confidence"] = 0.0
-        out["Reason"] = ""
-        if out.empty or "SLOW" not in out.columns:
-            return out
-        mode = out["FAST"] > out["SLOW"]
-        out.loc[mode, "Signal"] = "BUY"
-        out.loc[mode, "Confidence"] = 1.0
-        out.loc[mode, "Reason"] = "fast>slow"
-        return out
 
-    def manage_trade(self, position: PositionDict, df):
-        return -1
-
-
-# 3. One registry line → resolvable by name (and via an entry point, too).
+# The one registry line → resolvable by name (and via an entry point, too).
 STRATEGY_REGISTRY["demo_ma"] = DemoMAStrategy
-assert get_strategy("demo_ma") is DemoMAStrategy
-
-# 4. A deterministic, offline bar source (no keys / network) to drive it.
-class FakeDataHandler:
-    def get_historical_data(self, ticker, start, end, interval,
-                            use_cache=True, adjustment=None):
-        import numpy as np
-        idx = pd.date_range("2023-06-01", periods=300, freq="B")
-        close = 100.0 + 25.0 * np.sin(np.arange(len(idx)) / 12.0)
-        return pd.DataFrame({"Open": close - 0.5, "High": close + 1.0,
-                             "Low": close - 1.0, "Close": close,
-                             "Volume": [1_000_000] * len(idx)}, index=idx)
-
-# 5. Run it through the shared engine → and an offline end-to-end backtest.
-engine = TradingEngine(DemoMAStrategy(), FakeDataHandler())
-_cfg = DemoMAConfig()
-bt = Backtester(_cfg, DemoMAStrategy(_cfg), "2024-01-02", "2024-06-28",
-                "SPY", data_handler=FakeDataHandler())
-trades = bt.run_backtest()
-bt.compute_equity_curve()
-assert len(trades) >= 1 and not bt.equity_curve.empty
-print("demo_ma tradable, trades:", len(trades))
-PY
 ```
 
-(The `import pandas as pd` is assumed at the top of the block; the snippet is a
-condensation — the full, runnable version mirroring this is
-`test_strategy_sdk_example.py`, which also guards the spec scenarios.)
+The engine drives this in both environments: `process_strategy` resolves the
+declared subscriptions, serves the due closed bars through `events.bars(...)`,
+calls `decide(events, read_only_portfolio)`, and submits the returned
+`Order`/`ExitIntent` items to the venue's execution client. For the full
+runnable add-a-strategy recipe see `docs/extensibility.md`; the canonical shape
+is `example_equity`.
 
-A missing `manage_trade`, or a `config` that is not a `BaseStrategyConfig`,
-raises a `TypeError` naming the offending member — verified by that test file.
+You may shrink or drop the inline block and point at
+`quant.strategies.example_equity` directly; the class + registry-line shape is
+what the engine and registry depend on.
 
 ## Extension points
 
-- **New strategy** — implement the protocol + a `BaseStrategyConfig` subclass
-  and add one registry line (or an entry point under `quant.strategies`).
-  Nothing else changes; entry gating, sizing, and the manage contract already
-  hold.
-- **Cross-asset signals** — accept an optional `ticker` kwarg in
-  `calculate_indicators`; the engine calls it with the ticker automatically.
-- **Indicator injection** — declare `INDICATOR_COLUMNS`; the engine computes
-  them once and binds them into manage frames.
-- **Distribution/extras** — for a *new asset class* (beyond equity), the seam
-  is a registered signal + an `ExecutorProtocol` implementor; the strategy path
-  itself is unchanged.
+- **New strategy** — declare `config`/`name`/`instruments`/`subscriptions`/
+  `venue` and override `decide(events, portfolio)`, then add one registry line
+  (or an entry point under `quant.strategies`). Nothing else changes; bar
+  delivery, venue submission, and position accounting already hold.
+- **New data source** — implement `DataSourceProtocol` for
+  `get_data(subscription, start, end)`; the engine stays deterministic as long
+  as bars are adjusted + bar-driven (see `agents/data-access.md`).
+- **New venue** — implement the `Venue` protocol / subclass `BaseVenue` and
+  register it by name (see `agents/venue.md`).
+- **Distribution/extras** — for a *new asset class*, the seam is a registered
+  instrument + a venue execution client for that class; the `decide` authoring
+  path itself is unchanged.
 
 ## Verify
 
-- `uv run test` — the reference + the add-a-strategy example tests are part of
-  the single suite.
-- `uv run pytest quant/tests/extensions/test_strategy_sdk_example.py -q` — the
-  doc example's guarded tests pass (engine construction, signal pipeline,
-  registry, offline backtest round-trip).
+- `uv run test` — the reference + add-a-strategy examples are part of the
+  single suite.
+- `uv run pytest quant/tests/backtest/test_golden_example_equity.py -q` — the
+  reference strategy's golden replay stays green.
