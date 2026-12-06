@@ -1051,17 +1051,17 @@ class AlpacaDataHandler:
             return "ohlcv-1m"
         if interval in ["30m", "30"]:
             return "ohlcv-1m"
-        # Positive Xm / Xh intraday cadences (60m, 2h, 3h, 4h, 10m, ...) are
-        # served at minute granularity and resampled to the target cadence
-        # below, matching the Alpaca timeframe mapper; only genuinely unknown
-        # cadences are rejected.
-        lowered = interval.lower()
-        if lowered.endswith(("m", "h")) and lowered[:-1].isdigit():
-            return "ohlcv-1m"
         if interval in ["1h", "60"]:
             return "ohlcv-1h"
         if interval in ["1d", "d"]:
             return "ohlcv-1d"
+        # Declared intraday cadences (60m / 2h / 4h) are served at minute
+        # granularity and resampled below. This is exactly the set the RTH
+        # filter and UTC-naive normalizer gate on, so an admitted cadence
+        # keeps the canonical frame shape; anything outside it (e.g. 3h / 10m)
+        # is not a declared cadence and is rejected loudly.
+        if interval in self._INTRADAY_INTERVALS:
+            return "ohlcv-1m"
         # Never silently re-fetch an unknown cadence as 1-minute data; the
         # previous fallback served the wrong schema for e.g. weekly/monthly.
         raise ValueError(

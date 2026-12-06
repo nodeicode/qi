@@ -191,18 +191,31 @@ class TestMapIntervalToTimeframe:
         with pytest.raises(ValueError, match="unsupported bar interval"):
             handler._interval_to_schema(interval)
 
-    @pytest.mark.parametrize("interval", ["60m", "2h", "4h", "3h", "10m"])
+    @pytest.mark.parametrize("interval", ["60m", "2h", "4h"])
     def test_declared_intraday_cadences_map_to_minute_schema(
         self, handler: Any, interval: str
     ) -> None:
-        """Positive Xm / Xh intraday cadences are declared, not unknowns.
+        """60m / 2h / 4h are declared intraday cadences, not unknowns.
 
         They are served at minute granularity and resampled to the target
         cadence downstream, so the schema mapper must accept them (rejecting
-        them broke the Databento path for cadences the Alpaca path still
-        serves).
+        them broke the Databento path for cadences the Alpaca path serves).
         """
         assert handler._interval_to_schema(interval) == "ohlcv-1m"
+
+    @pytest.mark.parametrize("interval", ["3h", "10m", "20m", "6h"])
+    def test_non_declared_intraday_cadences_raise_for_databento_schema(
+        self, handler: Any, interval: str
+    ) -> None:
+        """Non-declared Xm / Xh cadences stay rejected.
+
+        Only ``_INTRADAY_INTERVALS`` is the supported set, and the RTH filter /
+        UTC-naive normalizer gate on exactly those — serving e.g. 10m or 3h
+        would return a frame that skips canonical index normalization, so it is
+        rejected loudly instead.
+        """
+        with pytest.raises(ValueError, match="unsupported bar interval"):
+            handler._interval_to_schema(interval)
 
     def test_databento_fetch_guard_when_client_not_initialized(
         self, handler: Any

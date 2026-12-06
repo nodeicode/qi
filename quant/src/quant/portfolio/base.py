@@ -41,9 +41,17 @@ _INSTRUMENT_FOR_ASSET: dict[str, Callable[[str, str], Instrument]] = {
 def _instrument_from_asset(
     asset: str | None, venue: str, symbol: str
 ) -> Instrument | None:
-    """A minimal typed instrument for *asset* (or ``None`` if not rebuildable)."""
+    """A minimal typed instrument for *asset*, or ``None`` if not rebuildable.
+
+    ``None`` is returned when the asset is unknown/unrebuildable (options) or
+    when the identity would be incomplete (an instruments subclass requires a
+    non-empty venue/symbol, and ``from_position_dict`` tolerates a missing
+    ``Venue``/``Ticker`` in a partial record).
+    """
     cls = _INSTRUMENT_FOR_ASSET.get(str(asset).upper()) if asset else None
-    return cls(symbol, venue) if cls is not None else None
+    if cls is None or not venue or not symbol:
+        return None
+    return cls(symbol, venue)
 
 
 # Keys whose values the Position lifecycle recomputes/owns; everything else in a
