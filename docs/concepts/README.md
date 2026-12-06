@@ -1,4 +1,4 @@
-# Concepts — recipe vs contract (design D12)
+# Concepts — recipe vs contract
 
 Anything that is an **amalgamation of existing primitives** — a dynamic
 universe with listing/delisting, a rotation, a hedge shape — is *not* a new

@@ -1,4 +1,4 @@
-# Universe — a contract-flavor concept (design D12)
+# Universe — a contract-flavor concept
 
 A **universe** is a composition of three existing primitives, not a 9th one:
 **instruments** (`quant.instruments`) ∘ **data** (a `DataSourceProtocol` view)
