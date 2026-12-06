@@ -10,9 +10,10 @@ pre-loaded ``df_signals`` / ``df_manage`` DataFrames and returns
 ``searchsorted``-based prefix views — no copy per bar.
 
 Why a wrapper instead of using the broker data handler directly?
-    * The backtester already loads the full window upfront and runs the
-      indicators once.  Re-fetching per bar (even from disk) would re-run
-      the indicator compute and dwarf the per-bar work.
+    * The backtester prefetches each declared subscription's window once and
+      seeds it here; the per-bar loop consumes an already-resident buffer, so
+      it never re-reads the provider or disk cache and never re-parses a
+      frame.
     * Returning a ``.iloc[:right]`` view per bar is O(log n) and
       allocation-free.
 """

@@ -39,8 +39,9 @@ def suspend_gc():
 # Configuration & State Management Helpers
 # -----------------------------------------------------------------------------
 
-# Resolve project root: the parent of the ``quant`` package source directory
-# (this module's ancestors), used to locate the ``.environment`` marker file.
+# Resolve the ``quant`` package directory (this module's grandparent, i.e.
+# quant/src/quant), where the boot-time ``.environment`` marker file is looked
+# up.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ENV_FILE = _PROJECT_ROOT / ".environment"
 _VALID_ENVIRONMENTS = {"staging", "prod"}

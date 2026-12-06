@@ -7,8 +7,9 @@ Manages market open/close, order management, data preloading, and persistence.
 
 Supported live strategy shape (parity with backtest):
     declares typed instruments, data subscriptions (instrument, datatype,
-    cadence), and a venue, with a config carrying DATA_DELAY (live feed
-    delay, minutes) — then overrides the single author body
+    cadence), and a venue, with a config carrying DATA_DELAY (backtest
+    fill-clock delay in minutes, for parity with a delayed live feed) — then
+    overrides the single author body
     decide(events, portfolio) that generates entries and evaluates the
     portfolio's open positions for exits.
     No internal data fetches inside the author body; data arrives on the
@@ -108,11 +109,15 @@ atexit.register(cleanup)
 
 
 # -----------------------------------------------------------------------------
-# Data-delay constants
-# Alpaca free-tier delivers data with a 15-minute delay.  DATA_DELAY is read
-# from the strategy config (BaseStrategyConfig.DATA_DELAY); the delayed-SIP
-# stream buckets minute bars for streamable cadences (1m/5m/15m/30m/1h) while
-# other cadences fall back to REST/cache.
+# Two independent delays are easy to conflate:
+#   * Live feed: the broker's delayed-SIP stream (Alpaca free-tier ~15 min)
+#     sets how late the bar stream arrives. The stream subscribes to the first
+#     declared cadence the aggregator can bucket (1m/5m/15m/30m/1h); other
+#     cadences and reconnect windows fall back to REST/cache.
+#   * Backtest fill clock: strategy config DATA_DELAY (minutes) adds the
+#     T+I+DATA_DELAY fill delay (fills.calculate_fill_time) so backtest fills
+#     match the delayed live feed's wall clock. It does not change stream
+#     timing.
 # -----------------------------------------------------------------------------
 
 
