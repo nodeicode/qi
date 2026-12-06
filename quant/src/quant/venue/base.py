@@ -53,7 +53,8 @@ class DataSourceProtocol(Protocol):
         *,
         use_cache: bool = True,
         adjustment: str | None = None,
-    ) -> pd.DataFrame: ...
+    ) -> pd.DataFrame:
+        raise NotImplementedError
 
 
 @runtime_checkable
@@ -61,13 +62,15 @@ class ExecutionClientProtocol(Protocol):
     """Venue execution seam: accepts a typed ``Order`` and reports a ``Fill``.
 
     The engine submits every order the author body builds (via
-    ``instrument.make_order``) to the declared venue's execution client; the
+    ``make_order(instrument, …)`` from ``quant.order``) to the declared venue's
+    execution client; the
     client resolves the fill and reports it (backtest: simulated from the
     closed tradable bar the engine supplies; live: reconciled broker fill). A
     ``None`` return means the order was not filled on this attempt (gated/rejected).
     """
 
-    def submit(self, order: Order) -> Fill | None: ...
+    def submit(self, order: Order) -> Fill | None:
+        raise NotImplementedError
 
 
 @runtime_checkable
@@ -133,9 +136,14 @@ class Venue(Protocol):
     data_source: DataSourceProtocol | None
     execution_client: ExecutionClientProtocol | None
 
-    def session_for(self, now: datetime | pd.Timestamp) -> SessionDay: ...
-    def is_open_at(self, now: datetime | pd.Timestamp) -> bool: ...
-    def allows_entry_at(self, now: datetime | pd.Timestamp) -> bool: ...
+    def session_for(self, now: datetime | pd.Timestamp) -> SessionDay:
+        raise NotImplementedError
+
+    def is_open_at(self, now: datetime | pd.Timestamp) -> bool:
+        raise NotImplementedError
+
+    def allows_entry_at(self, now: datetime | pd.Timestamp) -> bool:
+        raise NotImplementedError
 
 
 class BaseVenue:

@@ -24,7 +24,7 @@ from quant.instruments import (
 )
 from quant.instruments.base import Instrument as BaseInstrument
 from quant.instruments.future import FutureInstrument as FutureInstrumentCls
-from quant.order import Order, OrderPriceType
+from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio.base import Side
 
 
@@ -143,7 +143,7 @@ def test_pnl_computes_from_multiplier() -> None:
 
 def test_make_order_builds_typed_order() -> None:
     inst = EquityInstrument(symbol="SPY", venue="alpaca")
-    order = inst.make_order("BUY", 100)
+    order = make_order(inst, "BUY", 100)
     assert isinstance(order, Order)
     assert order.side is Side.BUY
     assert order.quantity == 100
@@ -155,7 +155,7 @@ def test_make_order_builds_typed_order() -> None:
 
 def test_make_order_with_limit_price() -> None:
     inst = EquityInstrument(symbol="AAPL", venue="paper")
-    order = inst.make_order("SELL", 10, price=199.5)
+    order = make_order(inst, "SELL", 10, price=199.5)
     assert order.side is Side.SELL
     assert order.price_type is OrderPriceType.LIMIT
     assert order.price == 199.5
@@ -185,7 +185,7 @@ def test_pnl_guards_missing_multiplier() -> None:
 
 def test_make_order_accepts_side_member_and_explicit_price_type() -> None:
     inst = EquityInstrument(symbol="SPY", venue="paper")
-    order = inst.make_order(Side.BUY, 10, price_type=OrderPriceType.LIMIT, price=200.0)
+    order = make_order(inst, Side.BUY, 10, price_type=OrderPriceType.LIMIT, price=200.0)
     assert order.side is Side.BUY
     assert order.price_type is OrderPriceType.LIMIT
     assert order.price == 200.0

@@ -28,7 +28,6 @@ class StockDataCache:
     def __init__(
         self, cache_dir: str, provider: str = "alpaca", verbose: bool = False
     ) -> None:
-        del verbose
         self._provider = provider
         self._engine = ArrowIpcCache(cache_dir)
 

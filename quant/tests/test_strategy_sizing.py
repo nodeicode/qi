@@ -18,6 +18,7 @@ import pytest
 
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
+from quant.order import make_order
 from quant.portfolio import Fill, Portfolio, Side
 from quant.strategies.base import ExitIntent, Strategy
 from quant.strategies.risk import exit_risk_hit
@@ -270,7 +271,7 @@ class FuturesMaCross(Strategy):
         # when the sizing is zero.
         qty = size_futures_margin(portfolio, spot, instrument=_ES)
         if qty > 0:
-            out.append(_ES.make_order("BUY", qty, strategy=self.name))
+            out.append(make_order(_ES, "BUY", qty, strategy=self.name))
         return out
 
 

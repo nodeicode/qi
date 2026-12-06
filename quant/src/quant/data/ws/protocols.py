@@ -41,11 +41,14 @@ class MinuteBar:
 class BarSink(Protocol):
     """The aggregator's write surface (used by ``BarWorker``)."""
 
-    def on_minute(self, bar: MinuteBar, interval: str = "15m") -> None: ...
+    def on_minute(self, bar: MinuteBar, interval: str = "15m") -> None:
+        raise NotImplementedError
 
-    def seed(self, ticker, interval, adjustment, frame, seed_end=None) -> None: ...
+    def seed(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
+        raise NotImplementedError
 
-    def merge(self, ticker, interval, adjustment, frame) -> None: ...
+    def merge(self, ticker, interval, adjustment, frame) -> None:
+        raise NotImplementedError
 
 
 class BarSource(Protocol):
@@ -56,6 +59,8 @@ class BarSource(Protocol):
     so a stream is not reusable across restarts.
     """
 
-    def start(self) -> None: ...
+    def start(self) -> None:
+        raise NotImplementedError
 
-    def stop(self) -> None: ...
+    def stop(self) -> None:
+        raise NotImplementedError

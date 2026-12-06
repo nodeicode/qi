@@ -77,22 +77,22 @@ def test_violating_instrument_fails_loudly() -> None:
         raise AssertionError(f"{root.label}: violating instrument must fail loudly")
 
 
-def test_instrument_missing_make_order_rejected() -> None:
-    # An adapter built without the order-construction surface (not an
-    # Instrument subclass, no make_order) must be rejected at the boundary.
-    class _NoMakeOrder:
+def test_adapter_that_cannot_build_order_rejected() -> None:
+    # An adapter that is not an Instrument subclass (no typed instrument, so the
+    # order-construction surface fails) must be rejected at the boundary.
+    class _NoTypedInstrument:
         symbol = "SPY"
         venue = "alpaca"
 
-    problems = validate_instrument(_NoMakeOrder())
-    assert "instrument.make_order is missing" in problems
+    problems = validate_instrument(_NoTypedInstrument())
+    assert any("instrument.make_order" in p for p in problems)
     for root in ROOTS:
         try:
-            conform(_NoMakeOrder(), root)
+            conform(_NoTypedInstrument(), root)
         except AssertionError:
             continue
         raise AssertionError(
-            f"{root.label}: instrument missing make_order must fail loudly"
+            f"{root.label}: adapter that cannot build a typed Order must fail loudly"
         )
 
 

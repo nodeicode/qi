@@ -21,6 +21,7 @@ import pytest
 from quant.instruments import EquityInstrument
 from quant.live.protocols import LivePositionDict, is_live_position
 from quant.live.trader import UnifiedTrader, _live_position_dict
+from quant.order import make_order
 from quant.portfolio import Fill, Portfolio, Side
 from quant.venue.live import FillReport, LiveExecutionClient
 
@@ -75,7 +76,7 @@ class TestLiveExecutorParity:
         ex, _ = _make_client(portfolio=pf)
         strategy = _make_strategy()
 
-        order = _make_instrument().make_order(Side.BUY, 10, strategy=strategy.name)
+        order = make_order(_make_instrument(), Side.BUY, 10, strategy=strategy.name)
         fill = ex.submit(order, now=datetime.datetime(2024, 6, 1, 14, 30))
 
         assert fill is not None
@@ -92,11 +93,11 @@ class TestLiveExecutorParity:
         instrument = _make_instrument()
 
         ex.submit(
-            instrument.make_order(Side.BUY, 10, strategy=strategy.name),
+            make_order(instrument, Side.BUY, 10, strategy=strategy.name),
             now=datetime.datetime(2024, 6, 1, 14, 30),
         )
         ex.submit(
-            instrument.make_order(Side.SELL, 10, strategy=strategy.name),
+            make_order(instrument, Side.SELL, 10, strategy=strategy.name),
             now=datetime.datetime(2024, 6, 1, 15, 30),
         )
         assert pf.position("alpaca", "SPY") is None  # closed
@@ -106,8 +107,8 @@ class TestLiveExecutorParity:
         # Without a portfolio collector, the client still returns the fill;
         # there is simply no account to apply it to.
         ex, _ = _make_client(portfolio=None)
-        order = _make_instrument().make_order(
-            Side.BUY, 10, strategy=_make_strategy().name
+        order = make_order(
+            _make_instrument(), Side.BUY, 10, strategy=_make_strategy().name
         )
         fill = ex.submit(order, now=datetime.datetime(2024, 6, 1, 14, 30))
         assert fill is not None

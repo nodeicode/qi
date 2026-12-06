@@ -28,7 +28,7 @@ from quant.core.protocols import StrategyProtocol
 from quant.data.subscription import Subscription
 from quant.instruments.base import Instrument
 from quant.observability import MonitorEmit, Span, SpanName
-from quant.order import Order
+from quant.order import Order, make_order
 from quant.portfolio import Portfolio as _Portfolio
 from quant.portfolio.base import Fill, Position
 from quant.portfolio.portfolio import _ReadOnlyPortfolio
@@ -485,7 +485,7 @@ class TradingEngine:
         qty = float(getattr(position, "qty", 0.0) or 0.0)
         if qty <= 0:
             return None
-        return instrument.make_order(side, qty, strategy=intent.strategy)
+        return make_order(instrument, side, qty, strategy=intent.strategy)
 
     def _instrument_for(self, position: Position) -> Instrument | None:
         """Resolve a position's typed instrument from the strategy declarations."""

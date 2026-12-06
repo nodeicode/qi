@@ -29,7 +29,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from quant.instruments import EquityInstrument
-from quant.order import OrderPriceType
+from quant.order import OrderPriceType, make_order
 from quant.portfolio import Portfolio
 from quant.venue.live import FillReport, LiveExecutionClient
 
@@ -77,7 +77,7 @@ def _client(
 class TestGatedSubmission:
     def test_open_venue_places_order(self) -> None:
         client, broker = _client()
-        order = _SPY.make_order("BUY", 10, strategy="s")
+        order = make_order(_SPY, "BUY", 10, strategy="s")
 
         fill = client.submit(order, now=_NOW)
 
@@ -88,15 +88,15 @@ class TestGatedSubmission:
 
     def test_closed_venue_rejects_without_broker_call(self) -> None:
         client, broker = _client(is_open=False)
-        order = _SPY.make_order("BUY", 10, strategy="s")
+        order = make_order(_SPY, "BUY", 10, strategy="s")
 
         assert client.submit(order, now=_NOW) is None
         broker.submit_order.assert_not_called()
 
     def test_limit_order_fills(self) -> None:
         client, _ = _client()
-        order = _SPY.make_order(
-            "BUY", 5, price=101.0, price_type=OrderPriceType.LIMIT, strategy="s"
+        order = make_order(
+            _SPY, "BUY", 5, price=101.0, price_type=OrderPriceType.LIMIT, strategy="s"
         )
 
         fill = client.submit(order, now=_NOW)
@@ -120,7 +120,7 @@ class TestPartialFillTracking:
                 "o1", "PARTIALLY_FILLED", order.quantity, 4.0, 6.0, 100.0
             ),
         )
-        order = _SPY.make_order("BUY", 10, strategy="s")
+        order = make_order(_SPY, "BUY", 10, strategy="s")
 
         fill = client.submit(order, now=_NOW)
 
@@ -146,7 +146,7 @@ class TestFailuresSurface:
         broker.submit_order.side_effect = RuntimeError("broker down")
 
         with pytest.raises(RuntimeError):
-            client.submit(_SPY.make_order("BUY", 10, strategy="s"), now=_NOW)
+            client.submit(make_order(_SPY, "BUY", 10, strategy="s"), now=_NOW)
 
     def test_order_with_no_reported_fill_raises(self) -> None:
         client, _ = _client(
@@ -156,13 +156,13 @@ class TestFailuresSurface:
         )
 
         with pytest.raises(RuntimeError, match="no fill"):
-            client.submit(_SPY.make_order("BUY", 10, strategy="s"), now=_NOW)
+            client.submit(make_order(_SPY, "BUY", 10, strategy="s"), now=_NOW)
 
     def test_no_broker_client_for_order_raises(self) -> None:
         local_client, _ = _client()
         local_client._clients = {}
         with pytest.raises(RuntimeError, match="no broker client"):
-            local_client.submit(_SPY.make_order("BUY", 10, strategy="s"), now=_NOW)
+            local_client.submit(make_order(_SPY, "BUY", 10, strategy="s"), now=_NOW)
 
 
 # ===========================================================================
@@ -188,7 +188,7 @@ class TestUnmappedStrategyRouting:
         )
 
         with pytest.raises(RuntimeError, match="not among the wired"):
-            client.submit(_SPY.make_order("BUY", 1, strategy="other"), now=_NOW)
+            client.submit(make_order(_SPY, "BUY", 1, strategy="other"), now=_NOW)
 
     def test_shared_basket_refreshes_on_in_place_reconcile(self) -> None:
         """Config churn (remove + re-add a replacement) must not fork the basket.
@@ -214,7 +214,7 @@ class TestUnmappedStrategyRouting:
         shared[:] = [s for s in shared if s.name != "alpha"]
         shared.append(SimpleNamespace(name="alpha", client_name="paper"))
 
-        fill = client.submit(_SPY.make_order("BUY", 1, strategy="alpha"), now=_NOW)
+        fill = client.submit(make_order(_SPY, "BUY", 1, strategy="alpha"), now=_NOW)
         assert fill is not None
         broker.submit_order.assert_called_once()
 
@@ -224,7 +224,7 @@ class TestUnmappedStrategyRouting:
         """
         client, broker = _client()  # strategies=[] basket, first-client fallback
 
-        fill = client.submit(_SPY.make_order("BUY", 1), now=_NOW)
+        fill = client.submit(make_order(_SPY, "BUY", 1), now=_NOW)
 
         assert fill is not None
         broker.submit_order.assert_called_once()

@@ -28,7 +28,8 @@ class _SSMClient(Protocol):
     lazy ``quant[ssm]`` extra never has to be imported to type this module.
     """
 
-    def get_parameter(self, Name: str, WithDecryption: bool) -> dict[str, Any]: ...
+    def get_parameter(self, Name: str, WithDecryption: bool) -> dict[str, Any]:
+        raise NotImplementedError
 
 
 _IMDS_TOKEN_URL = "http://169.254.169.254/latest/api/token"

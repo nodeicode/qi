@@ -96,17 +96,18 @@ gets a line in its owning agent doc where behavior is pinned.
 
 ---
 
-## P1 — Remove the four CodeQL suppressions by restructuring code
+## P1 — Remove the four CodeQL suppressions (landed)
 
-Restructure so each query passes with **no** `query-filters` exclusion, then
-delete the line. In execution order:
+All four `query-filters` exclusions are removed; `query-filters` is empty and
+the full `security-and-quality` suite runs unfiltered. What shipped, in
+execution order:
 
 | # | Rule | Design for the fix |
 |---|---|---|
 | P1.4 | `py/unnecessary-delete` | The `del`-parameter pattern exists at **5 sites**, not 1. Pick one convention for all (rename to `_`-prefixed params + ruff conformance, or `del` + one fixed comment). Verify zero after the sweep. |
 | P1.3 | `py/unused-import` ×2 | `core/protocols.py` re-exports `PositionDict`/`DataHandlerProtocol` (`# noqa: F401`). Declare in `__all__` + the package facade so ruff and CodeQL see them as used. |
 | P1.1 | `py/ineffectual-statement` ×25 | Every hit is a `...` body of an `@overload`/Protocol/stub. Give real status-meaningful bodies, or pull shared proto bodies into a mixin/helper. |
-| P1.2 | `py/unsafe-cyclic-import` ×18 | `TYPE_CHECKING` type-only imports in order/instruments/portfolio. Runtime is acyclic; do a type-graph cleanup: move `Side`/`OrderPriceType` to a leaf `_types` module, drop the `TYPE_CHECKING` wrappers + lazy imports. **Do last; re-run the full suite + golden.** |
+| P1.2 | `py/unsafe-cyclic-import` ×18 | Type-graph cleanup. Move `Side`/`OrderPriceType` to a leaf `quant/_types` (order/instruments/portfolio import them top-level); **make `make_order` a free `order.py` function instead of an `Instrument` method**, so the `instruments` package imports nothing from `order` at module level and the `order`↔`instruments` cycle disappears. **Do last; re-run the full suite + golden.** |
 
 **DoD per task:** its `query-filters` line deleted, analysis green, `ruff`+`ty`+
 import-layering green, rule does not reappear.
@@ -162,10 +163,14 @@ Open as of the scan:
 CodeQL can't assess §7 self-containedness, magic literals, or duplication —
 those stay human/lint gates. Current split:
 - **Fixed in code:** `py/unused-global-variable` ×3, `py/empty-except` ×4.
-- **Interim suppressions:** the four P1 families are the current
-  `query-filters` entries; removing them is P1's whole point. Note the
-  `del`-parameter pattern behind `py/unnecessary-delete` now spans 5 sites
-  (P1.4) — the suppression count under-reports its footprint.
+- **All four exclusions removed (P1 landed):** `query-filters` is empty. Stubs
+  get real effectful bodies (py/ineffectual-statement); Side/OrderPriceType moved
+  to leaf `quant/_types`; **`make_order` ceased to be an `Instrument` method and
+  became a free `make_order(instrument, …)` in `quant.order`**, so the
+  `instruments` package no longer imports `order` at module level and the
+  `order`↔`instruments` cycle is gone (py/unsafe-cyclic-import); core/protocols
+  re-exports in `__all__` + facade (py/unused-import); stray
+  `del <unused-param>` lines removed (py/unnecessary-delete).
 - **Zero security alerts.** Keep `security-and-quality` on `quant/src`.
 - CodeQL does not see the P0 findings (cadence heuristic, seam divergences,
   orphans, doc drift) — P0 is a human-gate layer on top.
@@ -180,7 +185,7 @@ those stay human/lint gates. Current split:
 - [x] P0.5 session-seam fixes (buffer, naive-UTC, unmapped-strategy fail-loud).
 - [x] P0.6 config boot diagnostics; P0.7 data-handler/aggregator seams; P0.8 sizing branch.
 - [x] P0.9 `Events` alignment; P0.10 dead-code sweep (`git grep` each removed name).
-- [ ] P1.4/P1.3/P1.1/P1.2 landed — `query-filters` empty, analysis green.
+- [x] P1.4/P1.3/P1.1/P1.2 landed — all four `query-filters` removed (empty), analysis green.
 - [ ] P2.1 design-letter sweep; P2.2 interval/daily dedup; P2.8 stale-doc sweep.
 - [ ] `uv run test` green, `ruff check .` + `format --check` clean, `ty check src/quant` clean.
 - [ ] CodeQL green on `quant/src` with `query-filters` empty.

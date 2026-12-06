@@ -27,6 +27,7 @@ import pandas as pd
 
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
+from quant.order import make_order
 from quant.strategies.base import ExitIntent, Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
@@ -156,7 +157,7 @@ class ExampleEquityStrategy(Strategy):
             if qty > 0:
                 from quant.portfolio import Side
 
-                out.append(instrument.make_order(Side.BUY, qty, strategy=self.name))
+                out.append(make_order(instrument, Side.BUY, qty, strategy=self.name))
         return out
 
 

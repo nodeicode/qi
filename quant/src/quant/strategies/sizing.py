@@ -4,7 +4,8 @@ Sizing is the author's job: the strategy's ``decide`` body computes the target
 quantity from the instrument's contract facts (lot, multiplier, margin, price
 precision — the single source on the typed instrument) and the injected
 read-only portfolio (equity / buying power), then builds the order with
-``instrument.make_order``. There is no engine- or registry-owned sizing on the
+``make_order(instrument, …)`` (``quant.order``). There is no engine- or
+registry-owned sizing on the
 decision path — the legacy ``SIZING_STRATEGIES`` / ``size_for_signal`` /
 ``size_for_asset`` dispatch in ``quant.core.sizing`` is deleted.
 
