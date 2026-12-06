@@ -24,6 +24,7 @@ from quant.data.subscription import Datatype, Subscription
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
 from quant.utils.time import (
     _ET,
+    INTERVAL_ALIASES,
     EquitySessionClock,
     _interval_timedelta,
     closed_bar_asof,
@@ -656,17 +657,10 @@ class AlpacaDataHandler:
     def _normalize_interval(self, interval: str) -> str:
         """Normalize interval string to a standard format."""
         interval = interval.lower().replace("minute", "m").replace("min", "m")
-        if interval in ["1", "1m"]:
-            return "1m"
-        if interval in ["5", "5m"]:
-            return "5m"
-        if interval in ["15", "15m"]:
-            return "15m"
-        if interval in ["30", "30m"]:
-            return "30m"
-        if interval in ["60", "1h"]:
-            return "1h"
-        if interval in ["d", "1d"]:
+        canonical = INTERVAL_ALIASES.get(interval)
+        if canonical is not None:
+            return canonical
+        if interval in ("d", "1d"):
             return "1d"
         return interval
 

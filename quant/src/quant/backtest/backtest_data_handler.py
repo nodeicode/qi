@@ -24,7 +24,7 @@ import pandas as pd
 from quant.core._utils import _trim_incomplete_daily_bar
 from quant.data._times import assert_canonical_index, parse_naive_utc
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
-from quant.utils.time import closed_bar_asof
+from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
 
 
 class BacktestDataHandler:
@@ -154,7 +154,7 @@ class BacktestDataHandler:
         right = df.index.searchsorted(end_t, side="right")
         out = df.iloc[left:right]
 
-        if interval == "1d":
+        if interval == DAILY_BAR_INTERVAL:
             return _trim_incomplete_daily_bar(out, end_t)
 
         if out.empty:

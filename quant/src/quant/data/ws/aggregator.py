@@ -31,6 +31,7 @@ import pandas as pd
 
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
 from quant.data.ws.protocols import MinuteBar
+from quant.utils.time import INTERVAL_MINUTES
 
 _LOG = logging.getLogger(__name__)
 
@@ -341,7 +342,7 @@ class MemBarsAggregator:
         15-minute bars; an unknown cadence means the stream subscription and
         the aggregator disagree and must not fabricate a timeframe.
         """
-        minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(interval)
+        minutes = INTERVAL_MINUTES.get(interval)
         if minutes is None:
             raise ValueError(f"unknown bar aggregation cadence {interval!r}")
         return minutes
