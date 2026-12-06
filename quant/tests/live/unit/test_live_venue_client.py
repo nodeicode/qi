@@ -190,6 +190,34 @@ class TestUnmappedStrategyRouting:
         with pytest.raises(RuntimeError, match="not among the wired"):
             client.submit(_SPY.make_order("BUY", 1, strategy="other"), now=_NOW)
 
+    def test_shared_basket_refreshes_on_in_place_reconcile(self) -> None:
+        """Config churn (remove + re-add a replacement) must not fork the basket.
+
+        The trader keeps the execution client's strategy list by reference, so
+        its reconcile must mutate the list in place; a rebind on removal would
+        leave the client stale and reject the replacement as unmapped.
+        """
+        broker = MagicMock()
+        broker.submit_order.return_value = MagicMock(id="o1")
+        shared = [SimpleNamespace(name="alpha")]  # the trader's list
+        client = LiveExecutionClient(
+            venue=_venue(),
+            clients={"paper": broker},
+            strategies=shared,
+            logger=MagicMock(),
+            price_source=lambda order: 100.0,
+        )
+
+        # Trader reconcile: drop the old instance in place, then add a
+        # replacement that declares the paper client. The shared reference
+        # must see both changes.
+        shared[:] = [s for s in shared if s.name != "alpha"]
+        shared.append(SimpleNamespace(name="alpha", client_name="paper"))
+
+        fill = client.submit(_SPY.make_order("BUY", 1, strategy="alpha"), now=_NOW)
+        assert fill is not None
+        broker.submit_order.assert_called_once()
+
     def test_ad_hoc_order_without_strategy_keeps_loud_fallback(self) -> None:
         """A strategy-less order (direct seam use) keeps the first-client
         fallback — but the fallback is logged, never silent.

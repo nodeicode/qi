@@ -176,6 +176,47 @@ def test_intraday_tick_inside_session_hours_decides() -> None:
     assert len(engine.transcript) == 1
 
 
+def test_mixed_cadence_closed_venue_still_serves_daily_bar() -> None:
+    """A closed venue gates only the intraday subscription, not the daily one.
+
+    With a strategy subscribed to both ``1h`` and ``1d``, a tick where both
+    are due and the venue is closed previously dropped the entire tick (the
+    minute gate returned early, taking the due daily bar with it). The gate
+    must filter out only the intraday subscription so the daily bar still
+    decides.
+    """
+    aapl = EquityInstrument(symbol="AAPL", venue="backtest")
+    subs = [
+        Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h"),
+        Subscription(instrument=aapl, datatype=Datatype.BARS, cadence="1d"),
+    ]
+    config = BaseStrategyConfig(
+        PRE_LOAD_DAYS=5,
+        INITIAL_CAPITAL=100_000.0,
+        MAX_CONCURRENT_POSITIONS=1,
+        STOP_LOSS_PERCENT=0.05,
+        TAKE_PROFIT_PERCENT=-1.0,
+        USE_TRAIL_LOSS=False,
+        MAX_HOLDING_MINUTES=60 * 24 * 30,
+        MIN_SIGNAL_CONFIDENCE=0.0,
+        BASE_SLIPPAGE_FACTOR=0.0,
+        instruments=[_SPY, aapl],
+        subscriptions=subs,
+        venue="backtest",
+    )
+    strategy = _DecideStrategy()
+    strategy.config = config
+    engine = TradingEngine(strategy, data_handler=_BarsHandler())
+    venue, submitted = _gated_venue(is_open=False)
+
+    # 13:00: both the 1h and the daily bar are due, venue is closed.
+    engine.process_strategy(engine.strategy, pd.Timestamp("2024-01-02 13:00"), venue)
+
+    # The intraday gate is applied to the 1h only; the daily bar still decides.
+    assert len(submitted) == 1
+    assert len(engine.transcript) == 1
+
+
 # ===========================================================================
 # Due-only events semantics (P0.9) — non-advanced subscriptions read None
 # ===========================================================================

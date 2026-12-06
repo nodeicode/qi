@@ -154,3 +154,48 @@ def test_realized_fallback_dedupes_same_timestamp_trades() -> None:
     daily = curve.resample("D").last().ffill()
     assert daily.iloc[-1] == pytest.approx(cfg.INITIAL_CAPITAL + 150.0)
     assert daily.index.is_unique
+
+
+def test_realized_fallback_dedupes_start_date_exit() -> None:
+    """A trade closing exactly at ``start_date`` folds into the anchor point.
+
+    The fallback previously prepended the initial-capital anchor at
+    ``start_date`` AND appended the same ``start_date`` label from a same-time
+    exit, producing a duplicate index. The anchor must live in the same map so
+    the same-time exit overwrites it and the index stays unique.
+    """
+
+    class _NoDaily(FakeDataHandler):
+        """Fails every daily fetch so compute_equity_curve takes the fallback."""
+
+        def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
+            raise RuntimeError("daily unavailable")
+
+    cfg = make_config()
+    bt = Backtester(
+        cfg,
+        GoldenEquityStrategy(cfg),
+        START_DATE,
+        END_DATE,
+        TICKER,
+        verbose=False,
+        data_handler=_NoDaily(days=60),
+    )
+    start = pd.Timestamp(START_DATE)
+    bt.trade_log = [
+        {
+            "EntryTime": start - pd.Timedelta(days=1),
+            "ExitTime": start,
+            "PnL": 25.0,
+            "Signal": "s",
+        }
+    ]
+
+    bt.compute_equity_curve()
+
+    curve = bt.equity_curve
+    assert curve.index.is_unique
+    # The sole point is the anchor with the same-instant trade folded in.
+    assert len(curve) == 1
+    assert curve.iloc[0] == pytest.approx(cfg.INITIAL_CAPITAL + 25.0)
+    assert curve.resample("D").last().ffill().index.is_unique

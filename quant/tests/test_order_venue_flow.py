@@ -403,9 +403,10 @@ class TestFillLedger:
 
     The typed-order seam has one ledger: both pricing paths route through
     ``_apply_fill``, realized dollar PnL books at apply time (via
-    ``Instrument.pnl``, honoring the multiplier), and a full close appends the
-    trade-log entry. A malformed manage frame must be skipped, not crash the
-    end-of-run forced-close sweep.
+    ``Instrument.pnl``, honoring the multiplier), and each realized portion
+    (partial reduction or full close) appends its own trade-log entry so the
+    trade-log PnL sums match ``running_equity``. A malformed manage frame
+    must be skipped, not crash the end-of-run forced-close sweep.
     """
 
     _MANAGE_IDX = pd.to_datetime(
@@ -453,8 +454,9 @@ class TestFillLedger:
         """Direct (``now=None``) and tick submission produce equal ledgers.
 
         Open 10 @ 100, reduce 4 @ 105 (realized +20), close 6 @ 110 (realized
-        +60): both paths must book +80 into ``running_equity`` and append one
-        trade-log entry for the closing 6 shares.
+        +60): both paths must book +80 into ``running_equity`` and log each
+        realized portion (4 shares @ +5, then 6 shares @ +10), so the trade-log
+        PnL also sums to +80.
         """
         direct = self._ledger([100.0, 105.0, 110.0])
         tick = BacktestExecutionClient(
@@ -480,12 +482,13 @@ class TestFillLedger:
 
         assert direct.running_equity == pytest.approx(80.0)
         assert tick.running_equity == pytest.approx(80.0)
-        assert len(direct.trade_log) == len(tick.trade_log) == 1
-        assert self._accounting(direct.trade_log[0]) == self._accounting(
-            tick.trade_log[0]
-        )
-        assert direct.trade_log[0]["PnL"] == pytest.approx(60.0)
-        assert direct.trade_log[0]["Contracts"] == 6
+        assert len(direct.trade_log) == len(tick.trade_log) == 2
+        for d_trade, t_trade in zip(direct.trade_log, tick.trade_log):
+            assert self._accounting(d_trade) == self._accounting(t_trade)
+        assert round(sum(t["PnL"] for t in direct.trade_log), 9) == pytest.approx(80.0)
+        assert round(sum(t["PnL"] for t in tick.trade_log), 9) == pytest.approx(80.0)
+        assert [t["Contracts"] for t in direct.trade_log] == [4, 6]
+        assert [t["PnL"] for t in direct.trade_log] == pytest.approx([20.0, 60.0])
 
     def test_partial_reduction_books_realized_pnl_at_apply_time(self) -> None:
         """A partial reduction realizes PnL immediately, before the close."""
@@ -495,15 +498,18 @@ class TestFillLedger:
         assert client.submit(spy("BUY", 10, strategy="ledger")) is not None
         assert client.running_equity == 0.0  # nothing realized on the open
         assert client.submit(spy("SELL", 4, strategy="ledger")) is not None
-        # 4 shares x +5.00 realize now — not deferred to the full close.
+        # 4 shares x +5.00 realize now — booked into running_equity AND logged.
         assert client.running_equity == pytest.approx(20.0)
-        assert client.trade_log == []  # position still open, nothing logged yet
+        (partial,) = client.trade_log
+        assert partial["Contracts"] == 4
+        assert partial["PnL"] == pytest.approx(20.0)
 
         assert client.submit(spy("SELL", 6, strategy="ledger")) is not None
         assert client.running_equity == pytest.approx(80.0)
-        (trade,) = client.trade_log
-        assert trade["Contracts"] == 6
-        assert trade["PnL"] == pytest.approx(60.0)
+        assert sum(t["PnL"] for t in client.trade_log) == pytest.approx(80.0)
+        close_entry = client.trade_log[-1]
+        assert close_entry["Contracts"] == 6
+        assert close_entry["PnL"] == pytest.approx(60.0)
 
     def test_settle_pnl_honors_instrument_multiplier(self) -> None:
         """Realized PnL is multiplier-inclusive (futures: $50/point)."""

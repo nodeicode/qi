@@ -268,10 +268,11 @@ class BacktestExecutionClient:
         nothing, a partial reduction realizes on the reduced quantity, and a
         full close realizes on the whole prior quantity (an overshooting fill
         closes the prior quantity and leaves the residual for a fresh flipped
-        position). A trade-log entry is appended only when the position fully
-        closes; the venue's forced-close uses this same path. Returns the
-        applied fill, or ``None`` when no portfolio is attached (nothing can
-        be applied).
+        position). Every realized portion is logged to ``trade_log`` (partial
+        reductions included) so the trade-log PnL sums match ``running_equity``
+        — the equity curve recomputes realized PnL from ``trade_log``.
+        Returns the applied fill, or ``None`` when no portfolio is attached
+        (nothing can be applied).
         """
         if self.portfolio is None:
             return None
@@ -300,8 +301,9 @@ class BacktestExecutionClient:
         if closed_qty > 0:
             pnl = order.instrument.pnl(basis, float(fill.price), closed_qty, direction)
             self._running_equity += pnl
-        after = self.portfolio.position(*key)
-        if after is None:
+            # Log every realized portion (partial or full): keeping trade_log
+            # in step with running_equity's realized PnL so reported equity
+            # (recomputed from trade_log) does not understate partial exits.
             self._settle_trade(
                 order,
                 fill,
@@ -328,12 +330,14 @@ class BacktestExecutionClient:
         *,
         forced: bool,
     ) -> None:
-        """Append one trade-log entry for a fully closed position portion.
+        """Append one trade-log entry for a realized position portion.
 
-        The dollar PnL was already booked into ``running_equity`` at apply
-        time; this entry records the same number (computed via
-        ``Instrument.pnl``, so the instrument's multiplier is honored) plus the
-        entry/exit facts the metrics layer reads.
+        A partial reduction and a full close are each logged with their
+        realized quantity and exit timestamp, so ``trade_log`` sums agree with
+        ``running_equity``'s realized PnL. The dollar PnL was already booked
+        into ``running_equity`` at apply time; this entry records the same
+        number (computed via ``Instrument.pnl``, honoring the multiplier) plus
+        the entry/exit facts the metrics layer reads.
         """
         if closed_qty <= 0:
             return

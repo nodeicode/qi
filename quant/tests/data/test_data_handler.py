@@ -191,6 +191,19 @@ class TestMapIntervalToTimeframe:
         with pytest.raises(ValueError, match="unsupported bar interval"):
             handler._interval_to_schema(interval)
 
+    @pytest.mark.parametrize("interval", ["60m", "2h", "4h"])
+    def test_declared_intraday_cadences_map_to_minute_schema(
+        self, handler: Any, interval: str
+    ) -> None:
+        """60m / 2h / 4h are declared intraday cadences, not unknowns.
+
+        They are served at minute granularity and resampled to the target
+        cadence downstream, so the schema mapper must accept them (rejecting
+        them broke the Databento path for cadences the Alpaca path still
+        serves).
+        """
+        assert handler._interval_to_schema(interval) == "ohlcv-1m"
+
     def test_databento_fetch_guard_when_client_not_initialized(
         self, handler: Any
     ) -> None:

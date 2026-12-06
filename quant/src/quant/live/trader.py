@@ -411,7 +411,10 @@ class UnifiedTrader:
         kept = [name for name in current if name not in removed]
 
         for name in removed:
-            self.strategies = [s for s in self.strategies if s.name != name]
+            # Filter in place: the execution client holds this list by
+            # reference, so rebinding here would fork it away from the client
+            # and make a later re-added (replacement) strategy unresolvable.
+            self.strategies[:] = [s for s in self.strategies if s.name != name]
             self.engines.pop(name, None)
             self.logger.info(f"[ConfigSync] {name}: removed.")
 

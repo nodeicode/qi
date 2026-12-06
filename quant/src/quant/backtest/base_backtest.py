@@ -104,14 +104,17 @@ class BaseBacktester:
             # Merge trades that close at the same instant into one equity
             # point: duplicate index labels would break the resample/ffill
             # consumers of the curve (they need a strictly unique index).
-            points: dict[pd.Timestamp, float] = {}
-            current_eq = self.initial_capital
+            points: dict[pd.Timestamp, float] = {
+                pd.Timestamp(self.start_date): float(self.initial_capital)
+            }
+            current_eq = float(self.initial_capital)
             for trade in sorted(self.trade_log, key=lambda x: x["ExitTime"]):
                 current_eq += trade["PnL"]
+                # A trade closing exactly on start_date overwrites the anchor,
+                # folding its PnL into that instant and keeping the index unique.
                 points[pd.Timestamp(trade["ExitTime"])] = current_eq
-            times = [pd.to_datetime(self.start_date), *sorted(points)]
-            equities = [self.initial_capital, *(points[t] for t in sorted(points))]
-            self.equity_curve = pd.Series(equities, index=times)
+            times = sorted(points)
+            self.equity_curve = pd.Series([points[t] for t in times], index=times)
             return
 
         # 2. Mark-to-Market Calculation

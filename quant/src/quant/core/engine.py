@@ -354,7 +354,14 @@ class TradingEngine:
         intraday_due = [s for s in due if not is_daily_cadence(s.cadence)]
         is_open = getattr(venue, "is_open_at", None)
         if intraday_due and callable(is_open) and not is_open(now_ts):
-            return
+            # Venue closed: gate only the intraday decision bars. Any due
+            # daily-or-longer bar still runs — it represents its whole trading
+            # session (see is_daily_cadence) and is never session-gated, so a
+            # mixed strategy (e.g. 1h + 1d) still serves its daily bar on a
+            # closed minute tick instead of dropping the whole tick.
+            due = [s for s in due if is_daily_cadence(s.cadence)]
+            if not due:
+                return
 
         # Serve the due subscriptions' closed bars into the per-subscription
         # buffers; non-due subscriptions keep their last served frame.
