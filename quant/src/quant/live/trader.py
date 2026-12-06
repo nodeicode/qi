@@ -6,12 +6,15 @@ Deploys self-contained modular strategies in a multi-threaded runner.
 Manages market open/close, order management, data preloading, and persistence.
 
 Supported live strategy shape (parity with backtest):
-    INTERVAL == MANAGE_INTERVAL
-    DATA_DELAY on strategy config (env LIVE_DATA_DELAY_MINUTES is fallback only)
-    optional IC_ENTRY_* bar gate inside generate_signals only
-    no internal data fetches in generate_signals / calculate_indicators
+    declares typed instruments, data subscriptions (instrument, datatype,
+    cadence), and a venue, with a config carrying DATA_DELAY (live feed
+    delay, minutes) — then overrides the single author body
+    decide(events, portfolio) that generates entries and evaluates the
+    portfolio's open positions for exits.
+    No internal data fetches inside the author body; data arrives on the
+    engine's bar-driven schedule.
 
-Reference strategy: example_equity (15m / 15m).
+Reference strategy: example_equity (1h bar subscription).
 
 Usage:
     python trader.py
@@ -106,9 +109,10 @@ atexit.register(cleanup)
 
 # -----------------------------------------------------------------------------
 # Data-delay constants
-# Alpaca free-tier delivers data with a 15-minute delay.  Env value is the
-# **fallback** when a strategy config omits DATA_DELAY; strategy.config wins.
-# TODO: set LIVE_DATA_DELAY_MINUTES=0 when upgrading to real-time SIP.
+# Alpaca free-tier delivers data with a 15-minute delay.  DATA_DELAY is read
+# from the strategy config (BaseStrategyConfig.DATA_DELAY); the delayed-SIP
+# stream buckets minute bars for streamable cadences (1m/5m/15m/30m/1h) while
+# other cadences fall back to REST/cache.
 # -----------------------------------------------------------------------------
 
 
@@ -762,13 +766,12 @@ class UnifiedTrader:
     def _warm_up_all(self, now: datetime.datetime) -> bool:
         """Best-effort strategy-agnostic cache warm-up for every engine.
 
-        Runs the standard ``run_signals`` pipeline (``calculate_indicators`` +
-        ``generate_signals``) + a lookback fetch via each engine's own data
-        handler — the same code path ``process_strategy`` uses — so any strategy
-        warms its in-memory caches (AmFeatureStore, ET-decode, signal cache)
-        before the first bar of a session is processed. Strategy-agnostic by
-        construction: only base-config attributes are read and the generic
-        ``StrategyProtocol`` interface is used (get strategy name / tickers).
+        Runs ``engine.warmup`` per engine — the same lookback fetch
+        ``process_strategy`` would serve — so each declared subscription's
+        buffer is warmed before the first bar of a session is processed.
+        Strategy-agnostic by construction: only base-config attributes are read
+        and the generic ``StrategyProtocol`` interface is used (declared
+        subscriptions / strategy name / tickers).
 
         This is an *startup/pre-open* operation and is intentionally **excluded
         from the latency SLOs**: the trader now supports starting a minute or two

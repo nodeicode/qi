@@ -1,8 +1,8 @@
 """Shared position schema and builder — leaf home in ``quant.utils``.
 
 Consumed by the backtest venue's execution client and the live layer
-(``python/``) so ``manage_trade`` always receives an identical schema.
-``quant.utils`` is a leaf package — this module imports nothing from
+(``quant.live``) so every executor and the engine exchange one identical
+schema. ``quant.utils`` is a leaf package — this module imports nothing from
 ``quant.core``.
 """
 
@@ -12,7 +12,7 @@ from typing import Any, TypedDict
 
 
 class PositionDict(TypedDict, total=False):
-    """Core position schema consumed by ``manage_trade``.
+    """Core position schema exchanged across engine and execution surfaces.
 
     Contains **only** the universal contract fields every position type uses.
     Strategy-specific extras ride the record as flat ``**extra`` keys — parity
