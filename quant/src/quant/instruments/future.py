@@ -1,4 +1,9 @@
-"""Future instrument — representable in v1, accounting deferred (D14)."""
+"""Future instrument — representable in v1, accounting deferred.
+
+Futures are typed (a strategy can name one) so they are representable today,
+but their accounting and execution semantics are not yet implemented; that
+deferral is explicit so strategies can name futures without implying live P&L
+support yet."""
 
 from __future__ import annotations
 

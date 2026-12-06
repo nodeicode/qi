@@ -1,4 +1,9 @@
-"""Typed instrument seed (design D14).
+"""Typed instrument seed.
+
+The single typed base every instrument shares, and the shared unit backtest and
+live both reason over: because both environments carry the same typed
+instrument type, a strategy in research and the same strategy live observe the
+same contract facts by construction - no per-environment instrument layer.
 
 The single untyped-accepting base every instrument shares. Two properties make
 equity, futures, options, and options-on-futures representable by construction
@@ -40,7 +45,11 @@ class InstrumentClass(StrEnum):
 
 @dataclass(frozen=True)
 class Instrument:
-    """Smallest typed unit both environments reason over (design D14)."""
+    """Smallest typed unit both environments reason over.
+
+    Both backtest and live operate on this same instrument object, so contract
+    facts (venue, asset class, tick/multiplier) flow through one shared type into
+    sizing, fills, and P&L identically in each environment."""
 
     symbol: str
     venue: str

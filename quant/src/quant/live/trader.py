@@ -6,12 +6,16 @@ Deploys self-contained modular strategies in a multi-threaded runner.
 Manages market open/close, order management, data preloading, and persistence.
 
 Supported live strategy shape (parity with backtest):
-    INTERVAL == MANAGE_INTERVAL
-    DATA_DELAY on strategy config (env LIVE_DATA_DELAY_MINUTES is fallback only)
-    optional IC_ENTRY_* bar gate inside generate_signals only
-    no internal data fetches in generate_signals / calculate_indicators
+    declares typed instruments, data subscriptions (instrument, datatype,
+    cadence), and a venue, with a config carrying DATA_DELAY (backtest
+    fill-clock delay in minutes, for parity with a delayed live feed) — then
+    overrides the single author body
+    decide(events, portfolio) that generates entries and evaluates the
+    portfolio's open positions for exits.
+    No internal data fetches inside the author body; data arrives on the
+    engine's bar-driven schedule.
 
-Reference strategy: example_equity (15m / 15m).
+Reference strategy: example_equity (1h bar subscription).
 
 Usage:
     python trader.py
@@ -105,16 +109,24 @@ atexit.register(cleanup)
 
 
 # -----------------------------------------------------------------------------
-# Data-delay constants
-# Alpaca free-tier delivers data with a 15-minute delay.  Env value is the
-# **fallback** when a strategy config omits DATA_DELAY; strategy.config wins.
-# TODO: set LIVE_DATA_DELAY_MINUTES=0 when upgrading to real-time SIP.
+# Two independent delays are easy to conflate:
+#   * Live feed: the broker's delayed-SIP stream (Alpaca free-tier ~15 min)
+#     sets how late the bar stream arrives. The stream subscribes to the first
+#     declared cadence the aggregator can bucket (1m/5m/15m/30m/1h); other
+#     cadences and reconnect windows fall back to REST/cache.
+#   * Backtest fill clock: strategy config DATA_DELAY (minutes) adds the
+#     T+I+DATA_DELAY fill delay (fills.calculate_fill_time) so backtest fills
+#     match the delayed live feed's wall clock. It does not change stream
+#     timing.
 # -----------------------------------------------------------------------------
 
 
 # -----------------------------------------------------------------------------
-# Runtime-config backend selection (design D6 — config local-first)
+# Runtime-config backend selection (config is local-first)
 # -----------------------------------------------------------------------------
+# Configuration is local-first: the SDK runs with zero cloud dependency by
+# default, reading live config only from local file/env backends and treating
+# the SSM cloud backend as an opt-in production path.
 # Backend selection is by configuration. SSM is opt-in (production path,
 # requires the quant[ssm] extra); the default is the local file watch so a
 # zero-AWS runtime starts with no cloud config dependency.
@@ -759,13 +771,12 @@ class UnifiedTrader:
     def _warm_up_all(self, now: datetime.datetime) -> bool:
         """Best-effort strategy-agnostic cache warm-up for every engine.
 
-        Runs the standard ``run_signals`` pipeline (``calculate_indicators`` +
-        ``generate_signals``) + a lookback fetch via each engine's own data
-        handler — the same code path ``process_strategy`` uses — so any strategy
-        warms its in-memory caches (AmFeatureStore, ET-decode, signal cache)
-        before the first bar of a session is processed. Strategy-agnostic by
-        construction: only base-config attributes are read and the generic
-        ``StrategyProtocol`` interface is used (get strategy name / tickers).
+        Runs ``engine.warmup`` per engine — the same lookback fetch
+        ``process_strategy`` would serve — so each declared subscription's
+        buffer is warmed before the first bar of a session is processed.
+        Strategy-agnostic by construction: only base-config attributes are read
+        and the generic ``StrategyProtocol`` interface is used (declared
+        subscriptions / strategy name / tickers).
 
         This is an *startup/pre-open* operation and is intentionally **excluded
         from the latency SLOs**: the trader now supports starting a minute or two

@@ -18,10 +18,10 @@ def suspend_gc():
     reversible, and semantically a no-op for the compute itself — it only
     removes GC pauses from the wrapped span.
 
-    Wired into the live per-tick decision path behind the ``GC_PAUSE_HOTPATH``
-    env toggle (see `python/trader.py`), so it can be A/B measured against
-    `strategy_calc_total_ns` / `generate_signals_ns` without a redeploy changing
-    the rest of the pipeline. Stage-3 compute-structural tuning.
+    Wired into the live per-tick decision path (``quant.live.trader``
+    ``_process_strategy_timed``) behind the ``GC_PAUSE_HOTPATH`` env toggle, so
+    it can be A/B measured against the hot-path ``decide`` span without a
+    redeploy changing the rest of the pipeline. Compute-structural tuning only.
     """
     import gc
 
@@ -39,7 +39,9 @@ def suspend_gc():
 # Configuration & State Management Helpers
 # -----------------------------------------------------------------------------
 
-# Resolve project root: parent of the ``python/`` package directory.
+# Resolve the ``quant`` package directory (this module's grandparent, i.e.
+# quant/src/quant), where the boot-time ``.environment`` marker file is looked
+# up.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ENV_FILE = _PROJECT_ROOT / ".environment"
 _VALID_ENVIRONMENTS = {"staging", "prod"}

@@ -1,4 +1,8 @@
-"""Registry + conformance for typed instruments (design D14).
+"""Registry + conformance for typed instruments.
+
+One shared registry groups every instrument class so the same resolver and
+conformance checks serve backtest and live alike - a single vocabulary the two
+environments reason over, with no per-environment re-registration.
 
 Kept deliberately tiny: a name→class registry so asset classes register as
 thin additions, an ``instrument_class_for`` resolver, and a

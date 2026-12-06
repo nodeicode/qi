@@ -3,7 +3,7 @@
 ``quant.tests`` is a repo-local package (never shipped in the wheel), so the
 ``test`` console script imports the runner by file path instead of by package
 import. The runner itself stays cwd-aware (see ``quant/tests/_runner.py``), so
-``uv run test`` works from the repo root, from ``quant/``, and from ``python/``.
+``uv run test`` works from the repo root and from inside ``quant/``.
 """
 
 from __future__ import annotations

@@ -1,14 +1,11 @@
 """Fill-space helpers shared by the backtest venue's execution client.
 
-These utilities were extracted verbatim from the deleted per-asset-class
-backtest executors (``quant/backtest/executors/*`` and
-``quant/backtest/utils.py``) into this leaf module so the venue (a port,
-importable by every layer) can price and clock fills without importing the
-terminal ``quant.backtest`` package. Semantics are unchanged: prices come
-from the *tradable* close of closed bars (``Raw_Close`` preferred, matching
-the unadjusted execution book) while signals run on adjusted bars, the fill
-clock is ``T+I+DATA_DELAY``, and slippage is applied per-direction on entry
-vs exit.
+Fill prices come from the *tradable* close of closed bars (``Raw_Close``
+preferred, matching the unadjusted execution book) while signals run on
+adjusted bars, the fill clock is ``T+I+DATA_DELAY``, and slippage is applied
+per-direction on entry vs exit. These helpers are a leaf, so the venue (a
+port, importable by every layer) can price and clock fills without importing
+the terminal ``quant.backtest`` package.
 """
 
 from __future__ import annotations

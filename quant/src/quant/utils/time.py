@@ -60,6 +60,41 @@ def is_daily_cadence(cadence: str) -> bool:
     return str(cadence).strip().lower() in DAILY_CADENCES
 
 
+# Canonical minutes-per-bar for the intraday minute/hour cadences the live
+# bar aggregator buckets (the stream's own cadence sizes each bucket). Single
+# leaf source for the aggregator's bucket math; daily-or-longer bars are owned
+# by DAILY_CADENCES above, not this table.
+INTERVAL_MINUTES: dict[str, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "1h": 60,
+}
+
+# Alias → canonical intraday spelling used by the REST handlers' interval
+# normalizer: "1" and "1m" both mean a 1-minute bar, "60" means an hour.
+# Daily-or-longer spellings are owned by DAILY_CADENCES above.
+INTERVAL_ALIASES: dict[str, str] = {
+    "1": "1m",
+    "1m": "1m",
+    "5": "5m",
+    "5m": "5m",
+    "15": "15m",
+    "15m": "15m",
+    "30": "30m",
+    "30m": "30m",
+    "60": "1h",
+    "1h": "1h",
+}
+
+# The single daily bar interval whose current bar a backtest slice trims
+# intraday (a daily bar is still mutating until 16:00 ET). Weekly and monthly
+# bars carry their own completeness rules and are never session-trimmed, so
+# this is intentionally narrower than DAILY_CADENCES.
+DAILY_BAR_INTERVAL = "1d"
+
+
 _INTRADAY_MINUTE = ("1m", "5m", "15m", "30m", "60m")
 _INTRADAY_HOUR = ("1h", "2h", "4h")
 

@@ -1,18 +1,19 @@
 """
-BacktestDataHandler — adapter exposing ``data_handler`` interface
-=================================================================
+BacktestDataHandler — adapter exposing the engine's data-handler interface
+==========================================================================
 
-``engine.process_strategy`` fetches bar data via
-``self.data_handler.get_historical_data(ticker, start, end, interval)``.
-The live trader plugs in ``AlpacaDataHandler`` (disk-cached via
-``StockDataCache``).  The backtester plugs in this class, which wraps
-the pre-loaded ``df_signals`` / ``df_manage`` DataFrames and returns
-``searchsorted``-based prefix views \u2014 no copy per bar.
+The engine's data-handler seam is subscription-based: ``process_strategy``
+serves each declared ``(instrument, datatype, cadence)`` subscription through
+``get_data(subscription, start, end)``. The live trader plugs in the broker's
+``AlpacaDataHandler``; the backtester plugs in this class, which wraps the
+pre-loaded ``df_signals`` / ``df_manage`` DataFrames and returns
+``searchsorted``-based prefix views — no copy per bar.
 
-Why a wrapper instead of using ``AlpacaDataHandler`` directly?
-    * The backtester already loads the full window upfront and runs
-      ``calculate_indicators`` once.  Re-fetching per bar (even from
-      disk) would re-run indicators and dwarf the per-bar work.
+Why a wrapper instead of using the broker data handler directly?
+    * The backtester prefetches each declared subscription's window once and
+      seeds it here; the per-bar loop consumes an already-resident buffer, so
+      it never re-reads the provider or disk cache and never re-parses a
+      frame.
     * Returning a ``.iloc[:right]`` view per bar is O(log n) and
       allocation-free.
 """
@@ -24,7 +25,7 @@ import pandas as pd
 from quant.core._utils import _trim_incomplete_daily_bar
 from quant.data._times import assert_canonical_index, parse_naive_utc
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
-from quant.utils.time import closed_bar_asof
+from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
 
 
 class BacktestDataHandler:
@@ -35,8 +36,8 @@ class BacktestDataHandler:
     df_signals
         Indicator + signal DataFrame at the signal interval.
     df_manage
-        Bar DataFrame at the manage interval (used by
-        ``call_manage_trade`` for exit detection).
+        Bar DataFrame at the manage interval (used for exit detection on
+        the portfolio's open positions).
     signal_interval
         Interval string matching ``strategy.config.INTERVAL``.
     manage_interval
@@ -154,7 +155,7 @@ class BacktestDataHandler:
         right = df.index.searchsorted(end_t, side="right")
         out = df.iloc[left:right]
 
-        if interval == "1d":
+        if interval == DAILY_BAR_INTERVAL:
             return _trim_incomplete_daily_bar(out, end_t)
 
         if out.empty:

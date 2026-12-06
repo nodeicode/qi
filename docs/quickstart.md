@@ -43,7 +43,7 @@ from quant.strategies.example_equity.strategy import (
     ExampleEquityStrategy,
 )
 
-cfg = ExampleEquityConfig(INTERVAL="1d", MANAGE_INTERVAL="1d")
+cfg = ExampleEquityConfig()
 bt = Backtester(
     cfg,
     ExampleEquityStrategy(cfg),
@@ -79,7 +79,7 @@ from quant.config import ConfigSync, FileConfigSource
 from quant.strategies import get_strategy
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 
-default_cfg = ExampleEquityConfig(INTERVAL="1d", MANAGE_INTERVAL="1d")
+default_cfg = ExampleEquityConfig()
 
 path = Path("paper_config.json")
 if not path.exists():

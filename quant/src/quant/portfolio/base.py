@@ -1,4 +1,10 @@
-"""Portfolio primitives — the ``Position`` state machine (spec `portfolio`, D4).
+"""Portfolio primitives — the ``Position`` state machine.
+
+Positions are updated only by fills (never by intent or opinion), progressing
+explicitly ``opened -> adjusting -> closed`` as executions arrive. Making fills
+the sole driver keeps backtest (fill simulation) and live (venue execution)
+feeding the identical state machine, so portfolio and position results are
+comparable across environments by construction.
 
 A ``Position`` is an explicit state machine keyed per (venue, symbol): it
 transitions ``opened -> adjusting -> closed`` as fills arrive, and ONLY
@@ -6,7 +12,8 @@ transitions ``opened -> adjusting -> closed`` as fills arrive, and ONLY
 environments produce — backtest (from fill simulation) and live (from venue
 execution) — so position and portfolio semantics plus the metric computations
 are the *same functions* in research, backtest, and live (parity by
-construction).
+construction). Fills are aggregated into per-(venue, symbol) positions, and
+positions snapshot/recover to a stable dictionary representation round-trip.
 
 The legacy ``PositionDict`` schema is preserved as the state representation
 through :meth:`Position.to_position_dict` (ticker strings stay legal sugar).

@@ -1,9 +1,7 @@
 """Live venue execution client — the live venue's broker-bound client.
 
-The live layer's ``LiveExecutor`` / ``UnifiedExecutor`` pair
-(``quant/live/executors/*``, deleted) reshapes into this single object, the
-execution client the live venue (``AlpacaVenue``) holds alongside its session
-calendar and data source. It owns:
+The single execution client the live venue (``AlpacaVenue``) holds alongside
+its session calendar and data source. It owns:
 
 * **gated submission** — a typed order is checked against the venue's session
   (market open / entry window) before any broker call; a gated order returns
