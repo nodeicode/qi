@@ -19,6 +19,8 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
+import pandas as pd
+
 from quant.instruments.base import Instrument
 
 # Keys whose values the Position lifecycle recomputes/owns; everything else in a
@@ -34,6 +36,9 @@ _CANONICAL_MANAGED_KEYS = frozenset(
         "_avg_price",
         "_cost_basis",
         "_realized_pnl",
+        # Position-owned recoverable state carried as explicit canonical keys:
+        "order_ids",  # the full fill-order history (never truncated)
+        "_extras",  # the canonical-schema extras payload (round-trips verbatim)
     }
 )
 
@@ -208,17 +213,26 @@ class Position:
         self._realized += close_qty * direction_sign * (fill.price - self.avg_price)
 
         if abs(delta) > close_qty:
-            # Overshoot: this position closes fully; the residual reopens flipped.
+            # Overshoot: this position closes fully; the residual reopens
+            # flipped. Enforce the CLOSED invariant: zero quantity, zero cost
+            # basis, and a reset average price (no open-accounting residue).
             remnant = abs(delta) - close_qty
             self.signed_qty = 0
+            self.avg_price = 0.0
+            self.cost_basis = 0.0
             self.state = PositionState.CLOSED
             return replace(fill, qty=remnant)
 
         self.signed_qty += delta
-        self.cost_basis = abs(self.signed_qty) * self.avg_price
-        self.state = (
-            PositionState.CLOSED if self.signed_qty == 0 else PositionState.ADJUSTING
-        )
+        if self.signed_qty == 0:
+            # Full close: shed the open-accounting fields (cost basis and
+            # average price) so a closed position reads a clean zero state.
+            self.avg_price = 0.0
+            self.cost_basis = 0.0
+            self.state = PositionState.CLOSED
+        else:
+            self.cost_basis = abs(self.signed_qty) * self.avg_price
+            self.state = PositionState.ADJUSTING
         return None
 
     # ── Legacy schema surface (state representation) ──────────────────────
@@ -251,6 +265,10 @@ class Position:
             "_avg_price": self.avg_price,
             "_cost_basis": self.cost_basis,
             "_realized_pnl": self.realized_pnl,
+            # Position-owned recoverable state (full fill-order history and
+            # the canonical-schema extras payload round-trip verbatim).
+            "order_ids": list(self.order_ids),
+            "_extras": dict(self._extras),
             "addon_data": self.addon_data,
         }
         # Re-emit any canonical-schema extras captured by ``from_position_dict``
@@ -305,36 +323,57 @@ class Position:
         pos.cost_basis = abs(pos.signed_qty) * pos.avg_price
         pos.state = PositionState(str(d.get("_state", PositionState.OPENED.value)))
         pos.entry_price = float(d.get("EntryPrice", pos.entry_price))
-        if d.get("OrderId"):
+        raw_ids = d.get("order_ids")
+        if raw_ids is not None:
+            # The full fill-order history round-trips as a list; a legacy
+            # singular ``OrderId`` remains a one-element fallback.
+            pos.order_ids = [str(i) for i in raw_ids]
+        elif d.get("OrderId"):
             pos.order_ids = [str(d["OrderId"])]
         extras = {k: v for k, v in d.items() if k not in _CANONICAL_MANAGED_KEYS}
         # ``addon_data`` is its own passive channel, not a free-form extra, so it
         # is lifted out of the preserve-verbatim extras and round-tripped directly.
         pos.addon_data = dict(extras.pop("addon_data", {}) or {})
-        pos._extras = extras
+        # Canonical dicts carry the extras payload explicitly (so a filled-orders
+        # position does not re-derive a larger set from its own emitted fields);
+        # legacy dicts fall back to preserving every non-managed key verbatim.
+        explicit_extras = d.get("_extras")
+        pos._extras = (
+            dict(explicit_extras) if isinstance(explicit_extras, dict) else extras
+        )
         return pos
 
     # ── Snapshot (live persistence / recovery) ───────────────────────────
     def _snapshot(self) -> dict[str, Any]:
+        """Persistence view of one position (open or settled).
+
+        ``entry_time`` is carried verbatim (the original timestamp object, not
+        a string) and ``extras`` carries the canonical-schema extras payload,
+        so recovery rebuilds an equal position; the trader's JSON layer
+        stringifies timestamps on write and ``_from_snapshot`` parses them back.
+        """
         return {
             "venue": self.venue,
             "symbol": self.symbol,
             "strategy": self.strategy,
             "signal": self.signal,
             "confidence": self.confidence,
-            "entry_time": None if self.entry_time is None else str(self.entry_time),
+            "entry_time": self.entry_time,
             "entry_price": self.entry_price,
             "state": self.state.value,
             "signed_qty": self.signed_qty,
             "avg_price": self.avg_price,
             "cost_basis": self.cost_basis,
             "realized": self._realized,
-            "order_ids": self.order_ids,
+            "order_ids": list(self.order_ids),
             "addon_data": self.addon_data,
+            "extras": dict(self._extras),
         }
 
     @staticmethod
     def _from_snapshot(snap: dict[str, Any]) -> Position:
+        raw_entry = snap.get("entry_time")
+        entry_time = pd.Timestamp(raw_entry) if raw_entry is not None else None
         pos = Position(
             Fill(
                 venue=str(snap["venue"]),
@@ -343,7 +382,7 @@ class Position:
                 qty=abs(float(snap["signed_qty"])),
                 price=float(snap["avg_price"]),
                 strategy=snap.get("strategy"),
-                timestamp=snap.get("entry_time"),
+                timestamp=entry_time,
             ),
             signal=str(snap.get("signal", "BUY")),
             confidence=float(snap.get("confidence", 0.0)),
@@ -353,11 +392,42 @@ class Position:
         pos.cost_basis = float(snap["cost_basis"])
         pos._realized = float(snap["realized"])
         pos.state = PositionState(str(snap["state"]))
-        pos.entry_time = snap.get("entry_time")
+        pos.entry_time = entry_time  # parsed back from the persisted value
         pos.entry_price = float(snap["entry_price"])
         pos.order_ids = list(snap.get("order_ids") or [])
         pos.addon_data = dict(snap.get("addon_data") or {})
+        pos._extras = dict(snap.get("extras") or {})
         return pos
+
+    def __eq__(self, other: object) -> bool:
+        """Value equality across the full recoverable state.
+
+        Two positions are equal when every persisted field matches: identity
+        key, entry facts, live accounting, realized PnL, the full fill-order
+        history, the add-on channel, and the canonical-schema extras — so a
+        snapshot / position-dict recovery that round-trips verbatim compares
+        equal to the original.
+        """
+        if not isinstance(other, Position):
+            return NotImplemented
+        return (
+            (self.venue, self.symbol) == (other.venue, other.symbol)
+            and self.strategy == other.strategy
+            and self.signal == other.signal
+            and self.confidence == other.confidence
+            and self.entry_time == other.entry_time
+            and self.entry_price == other.entry_price
+            and self.state == other.state
+            and self.signed_qty == other.signed_qty
+            and self.avg_price == other.avg_price
+            and self.cost_basis == other.cost_basis
+            and self._realized == other._realized
+            and self.order_ids == other.order_ids
+            and self.addon_data == other.addon_data
+            and self._extras == other._extras
+        )
+
+    __hash__ = None  # mutable, fill-driven state machine: value-equal, unhashable
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid
         return (
