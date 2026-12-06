@@ -59,22 +59,25 @@ def _iso(value: datetime.datetime | pd.Timestamp) -> str:
 class Events:
     """Typed event stream delivered to the author body on one processing tick.
 
-    Holds the per-symbol closed-bar buffers the engine has served for the
-    strategy's ``bars`` subscriptions. ``events.bars(symbol)`` returns the
-    latest closed adjusted-bar frame for *symbol* (or ``None`` before that
-    subscription has delivered); ``events.bars()`` with no argument returns a
-    lone frame or, for a multi-subscription strategy, a dict keyed by symbol.
+    Due-only by design: the stream carries the closed-bar frames of the
+    subscriptions whose cadence advanced on this tick (``process_strategy``
+    serves exactly the due subscriptions). A subscription that closed no new
+    bar since the previous tick is absent, and ``events.bars(symbol)``
+    returns ``None`` for it — the author body must not read a non-due
+    subscription as up-to-date. ``events.bars()`` with no argument returns
+    the lone due frame, or a dict keyed by symbol when several subscriptions
+    advanced.
     """
 
     def __init__(self, buffers: dict[str, pd.DataFrame]) -> None:
-        # ``buffers`` is the engine's per-symbol closed-bar cache (shared
-        # reference) so manage-only ticks read the last served frame.
+        # ``buffers`` is the due subscription frames keyed by symbol (built by
+        # ``process_strategy``), not the engine's full per-key cache.
         self._buffers = buffers
 
     def bars(
         self, symbol: str | None = None
     ) -> pd.DataFrame | dict[str, pd.DataFrame] | None:
-        """Closed adjusted bars for *symbol* (or the lone/symbol-keyed frame)."""
+        """Closed adjusted due frames, or ``None`` for a non-advanced symbol."""
         if symbol is None:
             if len(self._buffers) == 1:
                 return next(iter(self._buffers.values()))
@@ -325,8 +328,11 @@ class TradingEngine:
         calendar gates the run (a closed session skips the body entirely) and
         its ``execution_client`` is the fill seam. The author body decides over
         the closed bars of the due subscriptions plus the injected read-only
-        portfolio; returned typed ``Order``/``ExitIntent`` items are submitted
-        to the venue and recorded in the deterministic decision transcript.
+        portfolio; a subscription that did not close a new bar at *now* is
+        absent from the events stream (``events.bars(symbol)`` reads ``None``
+        for it — due-only semantics). Returned typed ``Order``/``ExitIntent``
+        items are submitted to the venue and recorded in the deterministic
+        decision transcript.
         """
         s_name: str = getattr(strategy, "name", type(strategy).__name__)
         now_ts = pd.Timestamp(now)

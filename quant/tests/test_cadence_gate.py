@@ -174,3 +174,93 @@ def test_intraday_tick_inside_session_hours_decides() -> None:
 
     assert len(submitted) == 1
     assert len(engine.transcript) == 1
+
+
+# ===========================================================================
+# Due-only events semantics (P0.9) — non-advanced subscriptions read None
+# ===========================================================================
+
+
+class _CaptureStrategy(Strategy):
+    """Records every events object the engine hands over (due-only pin)."""
+
+    name = "capture_multi"
+    venue = "backtest"
+
+    def __init__(self) -> None:
+        self.seen: list[Any] = []
+        super().__init__()
+
+    def decide(self, events, portfolio) -> list[Any]:
+        self.seen.append(events)
+        return []
+
+
+class TestEventsDueOnly:
+    """A tick serves events for the advanced (due) subscriptions only.
+
+    Two subscriptions (1h + 1d) share one tick timeline: at 13:00 both are
+    due; at 14:00 only the 1h cadence has closed a new bar, so the daily
+    subscription is absent from the events stream and reads ``None`` — the
+    intended (documented) due-only semantics, not a per-symbol cache read.
+    """
+
+    def _duo_cadence_engine(self) -> TradingEngine:
+        aapl = EquityInstrument(symbol="AAPL", venue="backtest")
+        subs = [
+            Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h"),
+            Subscription(instrument=aapl, datatype=Datatype.BARS, cadence="1d"),
+        ]
+        config = BaseStrategyConfig(
+            PRE_LOAD_DAYS=5,
+            INITIAL_CAPITAL=100_000.0,
+            MAX_CONCURRENT_POSITIONS=1,
+            STOP_LOSS_PERCENT=0.05,
+            TAKE_PROFIT_PERCENT=-1.0,
+            USE_TRAIL_LOSS=False,
+            MAX_HOLDING_MINUTES=60 * 24 * 30,
+            MIN_SIGNAL_CONFIDENCE=0.0,
+            BASE_SLIPPAGE_FACTOR=0.0,
+            instruments=[_SPY, aapl],
+            subscriptions=subs,
+            venue="backtest",
+        )
+        strategy = _CaptureStrategy()
+        strategy.config = config
+        return TradingEngine(strategy, data_handler=_BarsHandler())
+
+    def test_first_tick_carries_both_subscriptions(self) -> None:
+        engine = self._duo_cadence_engine()
+        venue, _ = _gated_venue(is_open=True)
+
+        engine.process_strategy(
+            engine.strategy, pd.Timestamp("2024-01-02 13:00"), venue
+        )
+
+        assert len(engine.strategy.seen) == 1
+        events = engine.strategy.seen[0]
+        both = events.bars()
+        assert isinstance(both, dict) and set(both) == {"SPY", "AAPL"}
+        assert not events.bars("SPY").empty and not events.bars("AAPL").empty
+
+    def test_non_advanced_subscription_reads_none(self) -> None:
+        engine = self._duo_cadence_engine()
+        venue, _ = _gated_venue(is_open=True)
+
+        engine.process_strategy(
+            engine.strategy, pd.Timestamp("2024-01-02 13:00"), venue
+        )
+        # 14:00: the 1h bar closed at 13:00 (due); the daily session bar has
+        # not advanced (still 2024-01-01) — due-only means only SPY is served.
+        engine.process_strategy(
+            engine.strategy, pd.Timestamp("2024-01-02 14:00"), venue
+        )
+
+        assert len(engine.strategy.seen) == 2
+        events = engine.strategy.seen[1]
+        # One due subscription -> a lone frame, not a symbol-keyed dict.
+        lone = events.bars()
+        assert isinstance(lone, pd.DataFrame)
+        spy_frame = events.bars("SPY")
+        assert isinstance(spy_frame, pd.DataFrame) and not spy_frame.empty
+        assert events.bars("AAPL") is None  # non-due subscription -> None
