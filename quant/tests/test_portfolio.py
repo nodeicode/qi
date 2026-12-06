@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from quant.instruments.base import AssetClass, Instrument, InstrumentClass
+from quant.instruments.future import FutureInstrument
 from quant.portfolio import Fill, Portfolio, Position, PositionState, Side
 
 
@@ -197,6 +198,32 @@ class TestRecoveryRoundTrip:
         assert restored.order_ids == ["o1", "o2", "o3"]  # full history, not truncated
         assert restored._extras == pos._extras
         assert restored.addon_data == _ADDON_PAYLOAD
+
+    def test_position_dict_round_trip_preserves_futures_asset_type(self) -> None:
+        """A futures position stays FUTURE through the legacy dict round-trip.
+
+        The dict carries ``AssetType`` as a flat field; recovery now rebuilds the
+        typed instrument from it, so a second emission does not degrade a futures
+        position back to the EQUITY default.
+        """
+        fut = FutureInstrument(symbol="ES", venue="paper")
+        pos = Position(
+            Fill(
+                venue="paper",
+                symbol="ES",
+                side=Side.BUY,
+                qty=2,
+                price=5000.0,
+                strategy="es",
+                instrument=fut,
+            )
+        )
+
+        d = pos.to_position_dict()
+        assert d["AssetType"] == AssetClass.FUTURE.value
+        restored = Position.from_position_dict(d)
+
+        assert restored.to_position_dict()["AssetType"] == AssetClass.FUTURE.value
 
     def test_legacy_singleton_order_id_still_restores(self) -> None:
         """A legacy one-element ``OrderId`` record keeps its fallback path."""

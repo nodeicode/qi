@@ -297,7 +297,6 @@ class BacktestExecutionClient:
         closed_qty = min(abs(fill.delta), qty_before) if opposing else 0.0
 
         self.portfolio.apply_fill(fill)
-        pnl = 0.0
         if closed_qty > 0:
             pnl = order.instrument.pnl(basis, float(fill.price), closed_qty, direction)
             self._running_equity += pnl

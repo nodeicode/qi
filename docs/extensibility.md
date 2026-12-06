@@ -100,9 +100,11 @@ from quant.venue import BaseVenue, register_venue, venue_by_name
 class CryptoVenue(BaseVenue):
     id = "crypto"
     def __init__(self, **kw):
+        # The forced close is derived as (close - buffer); 15 minutes before
+        # the 17:00 close is 16:45, matching the close-time forced exit.
         super().__init__(**kw,
                          default_open=time(9, 0), default_close=time(17, 0),
-                         default_force_close=time(16, 45),
+                         force_close_before_minutes=15,
                          treat_no_calendar_as_closed=False)
 
 register_venue("crypto", CryptoVenue)

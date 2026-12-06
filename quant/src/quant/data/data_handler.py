@@ -1051,9 +1051,12 @@ class AlpacaDataHandler:
             return "ohlcv-1m"
         if interval in ["30m", "30"]:
             return "ohlcv-1m"
-        # 60m / 2h / 4h are declared intraday cadences served at minute
-        # granularity and resampled below (not unknown cadences to reject).
-        if interval in ["60m", "2h", "4h"]:
+        # Positive Xm / Xh intraday cadences (60m, 2h, 3h, 4h, 10m, ...) are
+        # served at minute granularity and resampled to the target cadence
+        # below, matching the Alpaca timeframe mapper; only genuinely unknown
+        # cadences are rejected.
+        lowered = interval.lower()
+        if lowered.endswith(("m", "h")) and lowered[:-1].isdigit():
             return "ohlcv-1m"
         if interval in ["1h", "60"]:
             return "ohlcv-1h"

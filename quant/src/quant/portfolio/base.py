@@ -14,6 +14,7 @@ through :meth:`Position.to_position_dict` (ticker strings stay legal sugar).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
@@ -21,6 +22,29 @@ from typing import Any
 import pandas as pd
 
 from quant.instruments.base import Instrument
+from quant.instruments.equity import EquityInstrument
+from quant.instruments.future import FutureInstrument
+
+# Reconstruct a typed instrument from the legacy schema's ``AssetType`` value so
+# a dictionary round-trip preserves e.g. a futures position as FUTURE. Options
+# cannot be rebuilt from a position dict alone (they need underlying / strike /
+# expiry), so an option asset stays unresolved, matching the pre-round-trip None.
+# Each entry is callable with just ``(symbol, venue)`` (equity / futures take
+# only those two; the rest are defaulted), which is all the dict needs to know.
+_INSTRUMENT_FOR_ASSET: dict[str, Callable[[str, str], Instrument]] = {
+    "EQUITY": EquityInstrument,
+    "FUTURE": FutureInstrument,
+    "CONTINUOUS_FUTURE": FutureInstrument,
+}
+
+
+def _instrument_from_asset(
+    asset: str | None, venue: str, symbol: str
+) -> Instrument | None:
+    """A minimal typed instrument for *asset* (or ``None`` if not rebuildable)."""
+    cls = _INSTRUMENT_FOR_ASSET.get(str(asset).upper()) if asset else None
+    return cls(symbol, venue) if cls is not None else None
+
 
 # Keys whose values the Position lifecycle recomputes/owns; everything else in a
 # canonical PositionDict round-trips verbatim through ``from_position_dict`` ->
@@ -309,6 +333,13 @@ class Position:
                 price=float(d.get("EntryPrice", 0.0)),
                 strategy=d.get("Strategy"),
                 timestamp=d.get("EntryTime"),
+                # Rebuild the typed instrument so AssetType survives a round-trip
+                # (e.g. a futures position stays FUTURE, not EQUITY).
+                instrument=_instrument_from_asset(
+                    d.get("AssetType"),
+                    str(d.get("Venue", "")),
+                    str(d.get("Ticker", "")),
+                ),
             ),
             signal=str(d.get("Signal", "BUY")),
             confidence=float(d.get("Confidence", 0.0)),

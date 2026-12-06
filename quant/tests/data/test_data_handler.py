@@ -191,11 +191,11 @@ class TestMapIntervalToTimeframe:
         with pytest.raises(ValueError, match="unsupported bar interval"):
             handler._interval_to_schema(interval)
 
-    @pytest.mark.parametrize("interval", ["60m", "2h", "4h"])
+    @pytest.mark.parametrize("interval", ["60m", "2h", "4h", "3h", "10m"])
     def test_declared_intraday_cadences_map_to_minute_schema(
         self, handler: Any, interval: str
     ) -> None:
-        """60m / 2h / 4h are declared intraday cadences, not unknowns.
+        """Positive Xm / Xh intraday cadences are declared, not unknowns.
 
         They are served at minute granularity and resampled to the target
         cadence downstream, so the schema mapper must accept them (rejecting
