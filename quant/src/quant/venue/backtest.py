@@ -170,11 +170,12 @@ class BacktestExecutionClient:
         author body ran on adjusted bars while execution is in tradable space
         with per-side slippage. Without a clock (direct seam calls), the fill
         prices at the injected ``price_source`` with the same limit-crossing
-        rule. An order with no resolvable positive price (or an unfilled
-        limit) reports ``None``; an opening order spins up a Position in the
-        portfolio, an opposing order closes/reduces it and settles a trade-log
-        entry when the position closes. ``reference_price`` is accepted for
-        shared-loop parity with the live client and unused here.
+        rule. Both paths route through ``_apply_fill``, so every applied fill
+        books its realized dollar PnL (via ``Instrument.pnl``) immediately and
+        a full close also appends the trade-log entry; an order with no
+        resolvable positive price (or an unfilled limit), or with no attached
+        portfolio to apply to, reports ``None``. ``reference_price`` is
+        accepted for shared-loop parity with the live client and unused here.
         """
         del reference_price
         # Qty floor aligned with the live seam: any positive quantity fills
@@ -199,8 +200,18 @@ class BacktestExecutionClient:
             df_entry = self._slice_manage(start=fill_time)
             if df_entry.empty:
                 return None
-            raw_market = tradable_close_at(df_entry.iloc[0])
-            if raw_market is None or raw_market <= 0:
+            try:
+                raw_market = tradable_close_at(df_entry.iloc[0])
+            except KeyError:
+                # A manage frame without a tradable-close column cannot price
+                # the fill — skip loudly instead of crashing the run.
+                self._log.warning(
+                    "[%s] manage frame lacks a tradable close for %s — skipping fill",
+                    order.strategy,
+                    order.instrument.symbol,
+                )
+                return None
+            if raw_market <= 0:
                 return None
             direction = 1 if order.side is Side.BUY else -1
             market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
@@ -220,7 +231,8 @@ class BacktestExecutionClient:
             return self._apply_fill(order, fill)
 
         # Direct seam calls without a tick clock: price from the injected
-        # source (tests / ad-hoc venues) with the same limit-crossing rule.
+        # source (tests / ad-hoc venues) with the same limit-crossing rule,
+        # then the shared apply/ledger path (same as the tick branch above).
         raw_market = self._price_source(order)
         if raw_market is None or float(raw_market) <= 0:
             return None
@@ -236,9 +248,7 @@ class BacktestExecutionClient:
             strategy=order.strategy,
             instrument=order.instrument,
         )
-        if self.portfolio is not None:
-            self.portfolio.apply_fill(fill)
-        return fill
+        return self._apply_fill(order, fill)
 
     def _resolve_fill_price(self, order: Order, market: float) -> float | None:
         """Fill at *market* only when a limit order's limit is crossed."""
@@ -251,32 +261,57 @@ class BacktestExecutionClient:
         return None
 
     def _apply_fill(self, order: Order, fill: Fill) -> Fill | None:
-        """Apply *fill* to the portfolio and settle run-ledger bookkeeping.
+        """Apply *fill* to the portfolio and book its realized PnL.
 
-        An opening fill (no open position for the key) spins up the Position.
-        An opposing fill reduces/closes it; a full close also settles the trade
-        log + running equity, and the venue's forced-close uses the same path.
+        Every applied fill books its realized dollar PnL immediately via
+        ``Instrument.pnl`` (multiplier-inclusive): an opening fill realizes
+        nothing, a partial reduction realizes on the reduced quantity, and a
+        full close realizes on the whole prior quantity (an overshooting fill
+        closes the prior quantity and leaves the residual for a fresh flipped
+        position). A trade-log entry is appended only when the position fully
+        closes; the venue's forced-close uses this same path. Returns the
+        applied fill, or ``None`` when no portfolio is attached (nothing can
+        be applied).
         """
         if self.portfolio is None:
             return None
         key = (order.venue, order.instrument.symbol)
         existing = self.portfolio.position(*key)
-        # Pre-close facts captured before the fill mutates the position; None
-        # only when there was no open position (and never settled below).
-        pre: tuple | None = None
-        if existing is not None:
-            pre = (
-                existing.entry_time,
-                existing.entry_price,
-                existing.qty,
-                existing.direction,
-                existing.signal,
-            )
+        if existing is None:
+            # Opening fill: no prior position, nothing realized to book.
+            self.portfolio.apply_fill(fill)
+            return fill
+
+        # Pre-close facts captured before the fill mutates the position. The
+        # position object is reused (or moved to the closed ledger), so these
+        # reflect the state this fill closes against.
+        basis = existing.avg_price
+        direction = existing.direction
+        qty_before = existing.qty
+        entry_time = existing.entry_time
+        signal = existing.signal
+        # The opposing portion of this fill is what actually closes; a
+        # same-direction fill (adding to the position) realizes nothing.
+        opposing = fill.delta * existing.signed_qty < 0
+        closed_qty = min(abs(fill.delta), qty_before) if opposing else 0.0
+
         self.portfolio.apply_fill(fill)
+        pnl = 0.0
+        if closed_qty > 0:
+            pnl = order.instrument.pnl(basis, float(fill.price), closed_qty, direction)
+            self._running_equity += pnl
         after = self.portfolio.position(*key)
-        if existing is not None and after is None:
+        if after is None:
             self._settle_trade(
-                order, fill, pre, forced=bool(order.tag == "Force_Close")
+                order,
+                fill,
+                entry_time,
+                basis,
+                closed_qty,
+                direction,
+                signal,
+                pnl,
+                forced=bool(order.tag == "Force_Close"),
             )
         return fill
 
@@ -284,31 +319,44 @@ class BacktestExecutionClient:
         self,
         order: Order,
         fill: Fill,
-        pre: tuple | None,
+        entry_time: pd.Timestamp | None,
+        basis: float,
+        closed_qty: float,
+        direction: int,
+        signal: str,
+        pnl: float,
         *,
         forced: bool,
     ) -> None:
-        """Append one realized trade-log entry + update running equity."""
-        assert pre is not None  # only settled when a pre-close tuple exists
-        entry_time, entry_price, qty, direction, signal = pre
-        qty = float(qty or 0.0)
-        if qty <= 0:
+        """Append one trade-log entry for a fully closed position portion.
+
+        The dollar PnL was already booked into ``running_equity`` at apply
+        time; this entry records the same number (computed via
+        ``Instrument.pnl``, so the instrument's multiplier is honored) plus the
+        entry/exit facts the metrics layer reads.
+        """
+        if closed_qty <= 0:
             return
-        pnl = (float(fill.price) - float(entry_price)) * qty * direction
         exit_time = pd.Timestamp(fill.timestamp)
         reason = str(order.tag or ("Force_Close" if forced else "Signal"))
-        self._running_equity += pnl
+        if entry_time is not None:
+            duration_minutes = (
+                exit_time - pd.Timestamp(entry_time)
+            ).total_seconds() / 60.0
+        else:
+            # Untimestamped seam (direct submit without a tick clock): the
+            # fill carries no clock, so the holding duration is not defined.
+            duration_minutes = float("nan")
         trade = {
             "EntryTime": entry_time,
             "ExitTime": exit_time,
             "Signal": signal,
             "Direction": direction,
-            "EntryPrice": float(entry_price),
+            "EntryPrice": float(basis),
             "ExitPrice": float(fill.price),
-            "Contracts": qty,
+            "Contracts": closed_qty,
             "PnL": pnl,
-            "DurationMinutes": (exit_time - pd.Timestamp(entry_time)).total_seconds()
-            / 60.0,
+            "DurationMinutes": duration_minutes,
             "Reason": reason,
             "Confidence": 0.0,
         }
@@ -337,7 +385,19 @@ class BacktestExecutionClient:
             return
         exit_row = self.df_manage.iloc[-1]
         exit_time = pd.Timestamp(exit_row.name)
-        raw_market = tradable_close_at(exit_row)
+        try:
+            raw_market = tradable_close_at(exit_row)
+        except KeyError:
+            # A malformed manage frame (no Raw_Close/Close column) cannot price
+            # the forced close — keep the position open and skip loudly instead
+            # of crashing the end-of-run sweep.
+            self._log.warning(
+                "[%s] manage frame lacks a tradable close — skipping forced close "
+                "of %s",
+                order.strategy,
+                position.symbol,
+            )
+            return
         side_dir = 1 if side is Side.BUY else -1
         market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
         fill_price = self._resolve_fill_price(order, market)

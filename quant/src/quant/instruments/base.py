@@ -101,13 +101,15 @@ class Instrument:
         return math.floor(price / ts + 0.5) * ts
 
     def pnl(
-        self, entry_price: float, exit_price: float, n_contracts: int, direction: int
+        self, entry_price: float, exit_price: float, n_contracts: float, direction: int
     ) -> float:
         """Dollar P&L for ``n_contracts`` at ``direction`` (+1 long / -1 short).
 
         ``multiplier`` is dollars per 1.00 index point, so a +1.00 move on one
         contract yields exactly the multiplier (ES $50, MES $5, SR3 $2,500)
-        independent of the instrument's level. Requires a ``multiplier``.
+        independent of the instrument's level. ``n_contracts`` may be fractional
+        (the backtest venue simulates fractional quantities). Requires a
+        ``multiplier``.
         """
         if self.multiplier is None:
             raise ValueError(f"{type(self).__name__} needs a multiplier to compute P&L")
