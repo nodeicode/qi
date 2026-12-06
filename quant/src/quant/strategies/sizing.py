@@ -24,17 +24,22 @@ def _portfolio_equity(
 ) -> float:
     """Mark the portfolio's open positions so equity is current at *entry_price*.
 
-    Falls back to ``cash`` for a minimal read-only projection that exposes no
-    pricing surface (the author always faces at least cash).
+    Requires a portfolio exposing a callable ``equity(prices)`` — the
+    ``quant.portfolio.Portfolio`` primitive and its read-only view both do. An
+    incompatible portfolio raises instead of silently sizing off the wrong
+    base: ``cash`` is deliberately NOT a sizing fallback (an account holding
+    open positions would understate buying power), so sizing can never quietly
+    run against the wrong number.
     """
     prices = {(instrument.venue, instrument.symbol): float(entry_price)}
     equity = getattr(portfolio, "equity", None)
-    if callable(equity):
-        try:
-            return float(equity(prices))
-        except (TypeError, ValueError):
-            pass
-    return float(getattr(portfolio, "cash", 0.0))
+    if not callable(equity):
+        raise TypeError(
+            f"portfolio type {type(portfolio).__name__} is not compatible with "
+            "sizing: it must expose a callable equity(prices) (the "
+            "quant.portfolio.Portfolio primitive does)"
+        )
+    return float(equity(prices))
 
 
 def size_equity_lot(
