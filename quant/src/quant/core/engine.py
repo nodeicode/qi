@@ -463,9 +463,14 @@ class TradingEngine:
         position = intent.position
         if position is None:
             return None
-        instrument = getattr(position, "instrument", None)
+        # Prefer the strategy-declared resolution: it carries the complete
+        # contract (multiplier, tick size, margin). A snapshot- or dict-
+        # recovered position only holds an identity; its reconstructed
+        # instrument may be a bare placeholder without those facts, so it is a
+        # fallback, never the first choice when the strategy declares the symbol.
+        instrument = self._instrument_for(position)
         if instrument is None:
-            instrument = self._instrument_for(position)
+            instrument = getattr(position, "instrument", None)
         if instrument is None:
             self._log.warning(
                 "[%s] exit intent %s has no instrument — skipping exit",

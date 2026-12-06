@@ -22,8 +22,8 @@ from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType
-from quant.portfolio import Fill, Portfolio, Side
-from quant.strategies.base import Strategy
+from quant.portfolio import Fill, Portfolio, Position, Side
+from quant.strategies.base import ExitIntent, Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
 
@@ -523,6 +523,59 @@ class TestFillLedger:
         assert client.running_equity == pytest.approx(2_500.0)
         (trade,) = client.trade_log
         assert trade["PnL"] == pytest.approx(2_500.0)
+
+    def test_pnl_failure_leaves_account_unchanged(self) -> None:
+        """A PnL that cannot be computed must not mutate the account.
+
+        A default/reconstructed instrument has no multiplier, so ``Instrument.pnl``
+        raises. The realized PnL is computed before the portfolio is mutated, so
+        the failing close leaves the position open and running_equity / trade_log
+        untouched instead of applying the fill and then aborting mid-bookkeeping.
+        """
+        bare = FutureInstrument(symbol="ES", venue="backtest")  # multiplier=None
+        client = self._ledger([5_000.0, 5_050.0])
+
+        # Open with the complete declared instrument.
+        assert client.submit(_ES.make_order("BUY", 1, strategy="ledger")) is not None
+        assert client.running_equity == 0.0
+
+        # A close via a bare instrument (no multiplier) cannot resolve PnL.
+        with pytest.raises(ValueError, match="multiplier"):
+            client.submit(bare.make_order("SELL", 1, strategy="ledger"))
+
+        # Nothing was applied: no PnL booked, position still open.
+        assert client.running_equity == 0.0
+        assert client.trade_log == []
+        assert client.portfolio.position("backtest", "ES") is not None
+
+    def test_exit_prefers_declared_instrument_over_recovered_placeholder(
+        self,
+    ) -> None:
+        """An exit order uses the strategy-declared contract, not a placeholder.
+
+        A recovered position carries only an identity; its reconstructed
+        instrument may lack a multiplier. The engine must resolve the complete
+        declared instrument for the exit order so settlement can compute PnL.
+        """
+        bare = FutureInstrument(symbol="ES", venue="backtest")  # multiplier=None
+        pos = Position(
+            Fill(
+                venue="backtest",
+                symbol="ES",
+                side=Side.BUY,
+                qty=1,
+                price=5000.0,
+                strategy="order_strategy",
+                instrument=bare,
+            )
+        )
+        order = _engine()._exit_to_order(
+            ExitIntent("order_strategy", position=pos, reason="exit")
+        )
+
+        assert order is not None
+        # The declared ES (multiplier 50) is preferred over the bare placeholder.
+        assert order.instrument.multiplier == _ES.multiplier
 
     def test_force_close_skips_malformed_manage_frame(self) -> None:
         """A manage frame without a tradable close must not crash end-of-run.

@@ -296,8 +296,12 @@ class BacktestExecutionClient:
         opposing = fill.delta * existing.signed_qty < 0
         closed_qty = min(abs(fill.delta), qty_before) if opposing else 0.0
 
-        self.portfolio.apply_fill(fill)
         if closed_qty > 0:
+            # Realize before mutating the portfolio: Instrument.pnl (and the
+            # multiplier it needs) is validated up front, so a PnL failure
+            # (e.g. a default/reconstructed instrument without a multiplier)
+            # leaves the account, running_equity, and trade_log all unchanged
+            # instead of applying the fill and then aborting mid-bookkeeping.
             pnl = order.instrument.pnl(basis, float(fill.price), closed_qty, direction)
             self._running_equity += pnl
             # Log every realized portion (partial or full): keeping trade_log
@@ -314,6 +318,7 @@ class BacktestExecutionClient:
                 pnl,
                 forced=bool(order.tag == "Force_Close"),
             )
+        self.portfolio.apply_fill(fill)
         return fill
 
     def _settle_trade(
