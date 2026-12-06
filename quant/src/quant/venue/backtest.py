@@ -177,6 +177,18 @@ class BacktestExecutionClient:
         shared-loop parity with the live client and unused here.
         """
         del reference_price
+        # Qty floor aligned with the live seam: any positive quantity fills
+        # (fractional shares included); a non-positive magnitude is rejected
+        # here (the Order boundary already rejects negative / non-finite
+        # quantities upstream).
+        if float(order.quantity) <= 0:
+            self._log.warning(
+                "[%s] order %s has qty %s <= 0 — skipped",
+                order.strategy,
+                order.instrument.symbol,
+                order.quantity,
+            )
+            return None
         now_ts = pd.Timestamp(now) if now is not None else None
         if now_ts is not None:
             fill_config = self._fill_config

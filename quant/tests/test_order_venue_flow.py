@@ -10,7 +10,10 @@ client's market/limit fill semantics and the no-fill (``None``) paths.
 
 from __future__ import annotations
 
+from datetime import datetime
+from types import SimpleNamespace
 from typing import ClassVar
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -21,7 +24,7 @@ from quant.order import Order, OrderPriceType
 from quant.portfolio import Fill, Portfolio, Side
 from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.venue import BacktestExecutionClient, BacktestVenue
+from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
 
 _ES = FutureInstrument(symbol="ES", venue="backtest", multiplier=50.0, margin=12_000.0)
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
@@ -284,3 +287,82 @@ def test_composite_fill_styles_settle_identically_and_price() -> None:
     # skipped: market value values the position above cash alone.
     assert collapsed.market_value(collapse_marks) == pytest.approx(net_mark)
     assert collapsed.equity(collapse_marks) == pytest.approx(collapsed.cash + net_mark)
+
+
+# ========================================================================
+# Scenario: one order crosses both venue seams identically (P0.2)
+# ========================================================================
+
+
+class TestVenueSeamParity:
+    """The qty floor is aligned: both seams accept fractional magnitudes.
+
+    Backtest always simulated 0.5 shares while the live client silently
+    skipped ``qty < 1``; the floor is now positive-quantity in both (the
+    Order boundary rejects negative / non-finite quantities upstream). The
+    live client is driven by an offline broker stub, so no broker SDK is
+    touched.
+    """
+
+    @staticmethod
+    def _live(portfolio: Portfolio) -> tuple[LiveExecutionClient, MagicMock]:
+        """A session-open LiveExecutionClient writing fills into *portfolio*."""
+        broker = MagicMock()
+        broker.submit_order.return_value = MagicMock(id="o1")
+        client = LiveExecutionClient(
+            venue=SimpleNamespace(
+                id="alpaca",
+                allows_entry_at=lambda now: True,
+                session_for=lambda now: None,
+            ),
+            clients={"paper": broker},
+            strategies=[],
+            portfolio=portfolio,
+            price_source=lambda _order: 100.0,
+        )
+        return client, broker
+
+    def test_fractional_qty_fills_identically_in_both_seams(self) -> None:
+        order = _SPY.make_order("BUY", 0.5, strategy="seam")
+
+        bt_fill = BacktestExecutionClient(price_source=lambda _order: 100.0).submit(
+            order
+        )
+        live_client, _ = self._live(Portfolio(starting_equity=100_000.0))
+        live_fill = live_client.submit(order, now=datetime(2026, 1, 1, 15, 0))
+
+        assert bt_fill is not None and live_fill is not None
+        assert bt_fill.side is live_fill.side is Side.BUY
+        assert bt_fill.qty == live_fill.qty == 0.5
+        assert bt_fill.price == pytest.approx(100.0)
+        assert live_fill.price == pytest.approx(100.0)
+
+    def test_non_positive_qty_rejected_identically_in_both_seams(self) -> None:
+        """qty 0 (allowed by the Order boundary) is declined by both seams."""
+        order = _SPY.make_order("BUY", 0, strategy="seam")
+
+        bt_fill = BacktestExecutionClient(price_source=lambda _order: 100.0).submit(
+            order
+        )
+        live_client, _ = self._live(Portfolio(starting_equity=100_000.0))
+        live_fill = live_client.submit(order, now=datetime(2026, 1, 1, 15, 0))
+
+        assert bt_fill is None
+        assert live_fill is None
+
+    def test_str_side_reaches_broker_with_correct_direction(self) -> None:
+        """A str side coerced at the boundary keeps its direction live.
+
+        Without the coercion the identity mapping (``is Side.SELL``) would
+        route a "SELL" string to the BUY broker request.
+        """
+        from alpaca.trading.requests import OrderSide  # lazy — heavy SDK import
+
+        order = Order(side="SELL", quantity=1, instrument=_SPY, strategy="seam")
+        assert order.side is Side.SELL
+
+        live_client, broker = self._live(Portfolio(starting_equity=100_000.0))
+        live_client.submit(order, now=datetime(2026, 1, 1, 15, 0))
+
+        req = broker.submit_order.call_args.args[0]
+        assert req.side is OrderSide.SELL

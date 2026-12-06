@@ -171,3 +171,58 @@ def test_addon_data_never_enters_the_decision_transcript() -> None:
 def test_order_rejects_non_instrument() -> None:
     with pytest.raises(ValueError, match="typed Instrument"):
         Order(side=Side.BUY, quantity=1, instrument="SPY")  # type: ignore[arg-type]
+
+
+# ===========================================================================
+# P0.2 — boundary validation (LIMIT price, str side, non-finite qty)
+# ===========================================================================
+
+
+def test_limit_order_requires_price() -> None:
+    """A LIMIT order with no limit price is rejected (it used to fill at market)."""
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    with pytest.raises(ValueError, match="LIMIT orders require a price"):
+        Order(
+            side=Side.BUY,
+            quantity=1,
+            instrument=inst,
+            price_type=OrderPriceType.LIMIT,
+        )
+
+
+def test_market_order_price_remains_optional() -> None:
+    """Only a LIMIT order enforces a price — MARKET stays price-less."""
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    order = Order(side=Side.BUY, quantity=1, instrument=inst)
+    assert order.price_type is OrderPriceType.MARKET
+    assert order.price is None
+
+
+@pytest.mark.parametrize("qty", [float("nan"), float("inf"), float("-inf")])
+def test_order_rejects_non_finite_quantity(qty: float) -> None:
+    """NaN/±inf quantities are rejected (NaN slips past a ``< 0`` comparison)."""
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    with pytest.raises(ValueError, match="finite"):
+        Order(side=Side.BUY, quantity=qty, instrument=inst)
+
+
+def test_str_side_alias_is_coerced_to_side_enum() -> None:
+    """``side="BUY"/"SELL"`` normalizes to the typed enum at the boundary.
+
+    The live broker mapping and fill-direction math compare by identity
+    (``is Side.BUY``); a bare string would fall through to the wrong branch.
+    """
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    buy = Order(side="BUY", quantity=1, instrument=inst)  # type: ignore[arg-type]
+    sell = Order(side="SELL", quantity=1, instrument=inst)  # type: ignore[arg-type]
+    assert buy.side is Side.BUY
+    assert sell.side is Side.SELL
+    assert buy.to_schema()["side"] == "BUY"
+
+
+@pytest.mark.parametrize("side", ["buy", "HOLD", "", 1, None])
+def test_order_rejects_invalid_side(side) -> None:
+    """Anything that is neither a Side member nor a BUY/SELL alias is rejected."""
+    inst = EquityInstrument(symbol="SPY", venue="paper")
+    with pytest.raises(ValueError, match="Side"):
+        Order(side=side, quantity=1, instrument=inst)  # type: ignore[arg-type]

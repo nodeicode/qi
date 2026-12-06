@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -127,10 +128,34 @@ class Order:
     addon_data: dict[str, Any] = dataclasses.field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
-        if self.quantity is None or self.quantity < 0:
-            raise ValueError("Order requires a non-negative quantity")
+        if isinstance(self.side, str) and not isinstance(self.side, Side):
+            # Accept the string alias ("BUY"/"SELL") and normalize to the
+            # typed enum: the live broker mapping and fill-direction math
+            # compare by identity (``is Side.BUY``), so a bare string would
+            # silently flip both directions to SELL. Anything that is not a
+            # Side member or one of the two aliases is rejected.
+            try:
+                object.__setattr__(self, "side", Side(self.side))
+            except ValueError as exc:
+                raise ValueError(
+                    "Order side must be a Side member or 'BUY'/'SELL', "
+                    f"got {self.side!r}"
+                ) from exc
+        elif not isinstance(self.side, Side):
+            raise ValueError(
+                "Order side must be a Side member or 'BUY'/'SELL', got "
+                f"{type(self.side).__name__}"
+            )
+        if (
+            self.quantity is None
+            or not math.isfinite(self.quantity)
+            or self.quantity < 0
+        ):
+            raise ValueError("Order requires a finite, non-negative quantity")
         if not isinstance(self.instrument, Instrument):
             raise ValueError("Order requires a typed Instrument")
+        if self.price_type is OrderPriceType.LIMIT and self.price is None:
+            raise ValueError("LIMIT orders require a price")
 
     @property
     def venue(self) -> str:

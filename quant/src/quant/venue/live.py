@@ -127,9 +127,13 @@ class LiveExecutionClient:
                 reason,
             )
             return None
-        if float(order.quantity) < 1:
+        # Qty floor aligned with the backtest seam (fractional fills are
+        # simulated identically): the broker accepts any positive magnitude,
+        # so only a non-positive order is rejected here. The Order boundary
+        # already rejects negative / non-finite quantities upstream.
+        if float(order.quantity) <= 0:
             self._log.warning(
-                "[%s] order %s has qty %s < 1 — skipped",
+                "[%s] order %s has qty %s <= 0 — skipped",
                 order.strategy,
                 order.instrument.symbol,
                 order.quantity,
