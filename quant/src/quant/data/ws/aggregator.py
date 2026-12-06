@@ -22,6 +22,7 @@ writer signal read-side waiters without polling.
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 
@@ -30,6 +31,8 @@ import pandas as pd
 
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
 from quant.data.ws.protocols import MinuteBar
+
+_LOG = logging.getLogger(__name__)
 
 # Column order matches get_historical_data output (Title-case) plus the symbol column.
 _MEM_COLS = ("Open", "High", "Low", "Close", "Volume")
@@ -285,13 +288,24 @@ class MemBarsAggregator:
         Buckets are keyed by the floored minute stamp (integer ns math — no
         pandas floor in the per-minute path); a bucket is finalized as soon as
         its minutes are all present (finalize-on-last-minute).  Stale minutes
-        (older than the in-flight bucket) are ignored.
+        (older than the in-flight bucket) are ignored. A bar for an unknown
+        aggregation cadence is dropped loudly — never bucketed as the default
+        15-minute timeframe.
         """
         ts = pd.Timestamp(bar.timestamp)
         if ts.tzinfo is not None:
             ts = ts.tz_convert("UTC").tz_localize(None)
         ts_ns = ts.value
-        step_ns = 60_000_000_000 * self._interval_minutes(interval)
+        try:
+            minutes = self._interval_minutes(interval)
+        except ValueError:
+            _LOG.warning(
+                "dropping %s bar: unknown aggregation cadence %r",
+                bar.symbol,
+                interval,
+            )
+            return
+        step_ns = 60_000_000_000 * minutes
         bucket_ns = (ts_ns // step_ns) * step_ns
         key = (bar.symbol, interval)
         cur = self._buckets.get(key)
@@ -310,7 +324,7 @@ class MemBarsAggregator:
             # minute arrives at close + pipeline-delay): settle == REST's
             # publication boundary, so the engine's closed-bar request is banked
             # the moment DATA_DELAY expires.
-            if cur["count"] == self._interval_minutes(interval):
+            if cur["count"] == minutes:
                 self._finalize(bar.symbol, interval, cur)
                 self._buckets.pop(key, None)
             return
@@ -321,7 +335,16 @@ class MemBarsAggregator:
     # ── internals ────────────────────────────────────────────────────────────
     @staticmethod
     def _interval_minutes(interval: str) -> int:
-        return {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(interval, 15)
+        """Minutes per aggregation bucket; unknown cadences raise.
+
+        The previous fallback silently bucketed every unknown cadence as
+        15-minute bars; an unknown cadence means the stream subscription and
+        the aggregator disagree and must not fabricate a timeframe.
+        """
+        minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(interval)
+        if minutes is None:
+            raise ValueError(f"unknown bar aggregation cadence {interval!r}")
+        return minutes
 
     @staticmethod
     def _new_bucket(bucket_ts_ns: int, bar: MinuteBar) -> dict[str, Any]:

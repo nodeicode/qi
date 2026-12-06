@@ -373,20 +373,23 @@ class AlpacaDataHandler:
             return TimeFrame(3, TimeFrameUnit.Hour)  # ty: ignore[invalid-argument-type]
         elif interval in ["1d", "d"]:
             return TimeFrame.Day
-        else:
-            # Try to parse "Xm" or "Xh"
-            if interval.endswith("m"):
-                try:
-                    return TimeFrame(int(interval[:-1]), TimeFrameUnit.Minute)  # ty: ignore[invalid-argument-type]
-                except Exception:
-                    self.logger.debug("Could not parse minute interval: %s", interval)
-            if interval.endswith("h"):
-                try:
-                    return TimeFrame(int(interval[:-1]), TimeFrameUnit.Hour)  # ty: ignore[invalid-argument-type]
-                except Exception:
-                    self.logger.debug("Could not parse hour interval: %s", interval)
-
-            return TimeFrame(5, TimeFrameUnit.Minute)  # ty: ignore[invalid-argument-type]
+        # Try to parse "Xm" or "Xh" (e.g. 2h/4h); unknown cadences are
+        # rejected loudly rather than silently refetched as the wrong
+        # timeframe (previously every unknown spelled 5-minute bars).
+        if interval.endswith("m"):
+            try:
+                return TimeFrame(int(interval[:-1]), TimeFrameUnit.Minute)  # ty: ignore[invalid-argument-type]
+            except ValueError:
+                pass
+        if interval.endswith("h"):
+            try:
+                return TimeFrame(int(interval[:-1]), TimeFrameUnit.Hour)  # ty: ignore[invalid-argument-type]
+            except ValueError:
+                pass
+        raise ValueError(
+            f"unsupported bar interval {interval!r}: the Alpaca REST handler "
+            "serves minute / hour / day cadences only"
+        )
 
     def _wait_for_rate_limit(self):
         now = time.time()
@@ -504,12 +507,18 @@ class AlpacaDataHandler:
             )
             try:
                 bars_dict = self.stock_client.get_stock_bars(req)
-                # NOTE: do not change the below check, its correct and any other way breaks for empty data
-                if ticker != bars_dict[ticker][0].symbol or len(bars_dict[ticker]) == 0:
-                    # Even if empty, we do not want to mark coverage (might be error case)
+                # Empty/missing ticker entries first (never index [0] before the
+                # length check — that survived only via the swallowed IndexError
+                # below): skip without recording coverage (an empty response may
+                # be an error case and must not look fully covered).
+                try:
+                    bar_list = bars_dict[ticker]
+                except KeyError:
+                    bar_list = []
+                if not bar_list:
                     continue
-
-                bar_list = bars_dict[ticker]
+                if ticker != bar_list[0].symbol:
+                    continue
                 data = [
                     {
                         "symbol": x.symbol,
@@ -1046,19 +1055,35 @@ class AlpacaDataHandler:
             return "ohlcv-1h"
         if interval in ["1d", "d"]:
             return "ohlcv-1d"
-        return "ohlcv-1m"
+        # Never silently re-fetch an unknown cadence as 1-minute data; the
+        # previous fallback served the wrong schema for e.g. weekly/monthly.
+        raise ValueError(
+            f"unsupported bar interval {interval!r}: Databento schema "
+            "mapping covers minute / hour / day cadences only"
+        )
 
     def _fetch_from_databento(
         self, ticker: str, start: str, end: str, interval: str
     ) -> pd.DataFrame:
         """Fetch historical data from Databento."""
         schema = self._interval_to_schema(interval)
+        client = getattr(self, "databento_client", None)
+        if client is None:
+            # The provider was requested but init flipped to Alpaca (no
+            # DATABENTO_API_KEY at handler build): dereferencing the unset
+            # client would fail with a confusing AttributeError deep in the
+            # SDK path — surface a clear, actionable error instead.
+            raise HistoricalDataFetchError(
+                f"databento provider selected for {ticker} but no databento "
+                "client was initialized (DATABENTO_API_KEY missing at handler "
+                "build; the handler fell back to Alpaca)"
+            )
 
         try:
             # Suppress Databento warnings
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                data = self.databento_client.timeseries.get_range(
+                data = client.timeseries.get_range(
                     dataset="XNAS.ITCH",
                     symbols=ticker,
                     schema=schema,

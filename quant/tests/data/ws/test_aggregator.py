@@ -6,6 +6,8 @@ worker thread drives it in production (single writer).
 
 from __future__ import annotations
 
+import logging
+
 import pandas as pd
 import pytest
 
@@ -176,3 +178,25 @@ class TestSeed:
         frame, _ = agg.get(("SPY", "15m", "raw"))
         assert frame is not None and len(frame) == 1
         assert frame.loc["2026-01-05 14:30", "Open"] == 200.0
+
+
+# ===========================================================================
+# Unknown cadences (P0.7) — never fabricate a timeframe
+# ===========================================================================
+
+
+class TestUnknownCadence:
+    def test_interval_minutes_raises_on_unknown(self) -> None:
+        """The mapper rejects unknown cadences (the old fallback bucketed
+        everything as 15-minute bars)."""
+        with pytest.raises(ValueError, match="unknown bar aggregation cadence"):
+            MemBarsAggregator._interval_minutes("1wk")
+
+    def test_on_minute_drops_unknown_cadence_loudly(self, caplog) -> None:
+        agg = MemBarsAggregator()
+        with caplog.at_level(logging.WARNING, logger="quant.data.ws.aggregator"):
+            agg.on_minute(_mb("SPY", "2025-01-02 14:30"), interval="1wk")
+
+        assert not agg.has(("SPY", "1wk", "all"))
+        messages = " | ".join(r.message for r in caplog.records)
+        assert "unknown aggregation cadence" in messages
