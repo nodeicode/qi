@@ -1,6 +1,6 @@
 """Deterministic, offline bar source for demos and notebooks.
 
-``SyntheticDataHandler`` is a self-contained ``get_historical_data`` provider
+``SyntheticDataHandler`` is a self-contained ``get_data`` provider
 that needs no network and no API keys: it generates an oscillating equity
 series so a MA-cross style strategy actually crosses its windows and produces
 signals.  It is the keyless way to stand up a backtest or a quick research

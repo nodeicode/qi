@@ -13,7 +13,7 @@ Any handler that implements it drops into a venue and an engine unchanged.
 A request is a typed `Subscription(instrument, datatype, cadence)` (defined in
 `quant.data.subscription` alongside `Datatype`, `BARS_COLUMNS`, and
 `normalize_bars_frame`), not a bare ticker — so the handler returns bars for a
-specific instrument at a specific cadence with the canonical OHLCV shape. The
+specific instrument at a specific cadence with the canonical OHLCV shape.
 The ticker-based REST method `get_historical_data` (argued by ``ticker``,
 ``start``, ``end``, ``interval``) lives **only** on `AlpacaDataHandler` as its
 own broker method (and its subscription form `get_data` routes into it); it is

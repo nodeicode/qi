@@ -5,10 +5,10 @@ name: "CodeQL"
 # Split of responsibilities:
 #   - This workflow: correctness + security that static analysis can see
 #     (silent exception swallows, resource/lock handling, injection, crypto).
-#   - The DX health report + ruff/ty: self-containedness, magic-literals,
+#   - ruff/ty + the shared lint gates: self-containedness, magic-literals,
 #     duplication, readability — things a code analyzer cannot assess.
 # CodeQL is scoped to quant/src (see .github/codeql.yml) so vendor/docs/tests
-# never inflate signal, exactly the scope the report grades.
+# never inflate signal, exactly the scoped production surface CI gates.
 
 on:
   push:

@@ -17,7 +17,7 @@ strategy (declared subscriptions) ──▶ TradingEngine.process_strategy(strat
              Venue   ◀── the ONLY environment difference
                 │
         ┌───────┴────────┐
-   BacktestVenue      LiveVenue
+   BacktestVenue      AlpacaVenue
    (simulated fills)  (reconciled broker fills) ──▶ Portfolio (fills-only state machine)
 ```
 

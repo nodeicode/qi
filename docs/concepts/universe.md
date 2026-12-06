@@ -15,8 +15,9 @@ detects exactly that.
 
 ## Contract — runnable point-in-time parity check
 
-The exact block is guarded by `quant/tests/extensions/test_universe_concept.py`
-(task 11.2), which runs it against both the backtest and live roots.
+The exact block is guarded by the conformance test
+`quant/tests/extensions/test_universe_concept.py`, which runs it against both
+the backtest and live roots.
 
 ```python
 # compose instruments ∘ data ∘ membership rule, point-in-time
