@@ -30,7 +30,11 @@ def _is_legacy_three_method(strategy) -> bool:
 
 
 def load_strategies(
-    config: dict[str, Any], data_handler: AlpacaDataHandler, logger: logging.Logger
+    config: dict[str, Any],
+    data_handler: AlpacaDataHandler,
+    logger: logging.Logger,
+    *,
+    raise_on_empty: bool = False,
 ) -> list[LiveStrategyProtocol]:
     """
     Loads one strategy instance per (strategy, client) pair defined in config.
@@ -44,14 +48,20 @@ def load_strategies(
 
     Each (strategy, client) pair becomes an independent instance with a unique
     name of the form "<strategy_name>_<client_name>", its own state bucket,
-    data cache, and trading client.
+    data cache, and trading client. With ``raise_on_empty`` the loader raises
+    (instead of silently returning an empty book) when the config declared
+    strategies but none loaded while clients are registered — the boot-time
+    call sites pass ``True`` so a misconfigured basket is loud; update-path
+    calls keep the default so a transient load failure never wipes a running
+    strategy.
 
     To add a new client, register it in AlpacaDataHandler (via env vars) and
     reference its key in the 'clients' list — no loader changes required.
     """
     strategies = []
+    declared = config.get("strategies", [])
 
-    for strat_conf in config.get("strategies", []):
+    for strat_conf in declared:
         base_name = strat_conf.get("name")
         if not base_name:
             logger.warning("Strategy entry missing 'name', skipping.")
@@ -92,11 +102,29 @@ def load_strategies(
                     )
                     continue
 
-                # Apply Config Overrides
+                # Apply Config Overrides — guarded: a ``None`` or read-only
+                # config cannot take overrides, and silently discarding them
+                # would run the strategy with stale risk knobs.
                 overrides = strat_conf.get("config", {})
-                if hasattr(strategy, "config") and overrides:
-                    for k, v in overrides.items():
-                        setattr(strategy.config, k, v)
+                strat_config = getattr(strategy, "config", None)
+                if overrides:
+                    if strat_config is None:
+                        logger.error(
+                            f"Strategy '{base_name}' for client '{client_name}' has "
+                            f"no config object — cannot apply overrides "
+                            f"{overrides}, skipping."
+                        )
+                        continue
+                    try:
+                        for k, v in overrides.items():
+                            setattr(strat_config, k, v)
+                    except Exception as exc:
+                        logger.error(
+                            f"Strategy '{base_name}' for client '{client_name}' has "
+                            f"a read-only config ({type(strat_config).__name__}) — "
+                            f"cannot apply overrides {overrides}: {exc}, skipping."
+                        )
+                        continue
                     logger.info(
                         f"Config overrides for '{base_name}' (client '{client_name}'): {overrides}"
                     )
@@ -121,4 +149,12 @@ def load_strategies(
                     f"Failed to initialize '{base_name}' for client '{client_name}': {e}"
                 )
 
+    if raise_on_empty and not strategies and declared and data_handler.clients:
+        registered = ", ".join(str(c) for c in data_handler.clients)
+        raise RuntimeError(
+            f"strategy loader produced an empty book: {len(declared)} declared "
+            f"config entrie(s) loaded nothing while client(s) are registered "
+            f"({registered}). Check strategy names and client keys in the "
+            f"config payload."
+        )
     return strategies

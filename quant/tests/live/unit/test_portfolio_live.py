@@ -19,7 +19,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from quant.instruments import EquityInstrument
-from quant.live.trader import UnifiedTrader
+from quant.live.protocols import LivePositionDict, is_live_position
+from quant.live.trader import UnifiedTrader, _live_position_dict
 from quant.portfolio import Fill, Portfolio, Side
 from quant.venue.live import FillReport, LiveExecutionClient
 
@@ -183,3 +184,41 @@ class TestTraderRestartRecovery:
             trader._load_local_state()
         # default portfolio retained (fail closed), no crash
         assert trader.portfolio is not None
+
+
+# ===========================================================================
+# Live position schema (P0.6) — declaration, producer, and guard all agree
+# ===========================================================================
+
+
+def test_live_position_schema_uses_singular_order_id() -> None:
+    """``LivePositionDict`` declares the singular ``OrderId`` the producer
+    emits — the legacy plural ``OrderIds`` dict field is gone (never produced)."""
+    fields = set(LivePositionDict.__annotations__)
+    assert "OrderId" in fields
+    assert "OrderIds" not in fields
+
+
+def test_live_position_dict_producer_and_guard_agree() -> None:
+    """The producer emits ``OrderId`` (not ``OrderIds``) and the boundary
+    guard accepts the produced record."""
+    pf = Portfolio(starting_equity=10_000.0)
+    pf.apply_fill(
+        Fill(
+            venue="alpaca",
+            symbol="SPY",
+            side=Side.BUY,
+            qty=10,
+            price=100.0,
+            strategy="mom",
+            order_id="ord-001",
+        )
+    )
+    pos = pf.position("alpaca", "SPY")
+    assert pos is not None
+
+    d = _live_position_dict(pos)
+
+    assert d["OrderId"] == "ord-001"
+    assert "OrderIds" not in d
+    assert is_live_position(d)

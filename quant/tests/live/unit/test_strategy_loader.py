@@ -27,6 +27,7 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 import logging
 import sys
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -330,3 +331,102 @@ class TestLoadStrategies:
             result = load_strategies(config, _make_data_handler(["paper"]), _logger)
 
         assert result[0].config.SOME_PARAM == 42  # unchanged default
+
+
+# ===========================================================================
+# P0.6 — empty books and blocked overrides fail loudly
+# ===========================================================================
+
+
+class _NoConfigStrategy:
+    """A strategy whose config is None (never populated by the author)."""
+
+    def __init__(self) -> None:
+        self.name = "NoConfigStrategy"
+        self.env = ""
+        self.client_name = ""
+
+
+@dataclass(frozen=True)
+class _FrozenConfig:
+    """An immutable config surface — overrides cannot be applied to it."""
+
+    INTERVAL: str = "1h"
+    SOME_PARAM: int = 42
+
+
+class TestEmptyBookFailsLoudly:
+    _PATCH = "quant.live.strategy_loader.get_strategy"
+
+    def test_raise_on_empty_when_declared_but_nothing_loaded(self) -> None:
+        """The unregistered 'paper' client leaves an empty book; with clients
+        registered, the loader must raise instead of silently running nothing."""
+        config = {"strategies": [{"name": "FakeStrategy", "clients": ["paper"]}]}
+        dh = _make_data_handler(["prod"])  # 'paper' is NOT registered
+
+        with patch(self._PATCH) as mock_get:
+            mock_get.return_value = _FakeStrategy
+            with pytest.raises(RuntimeError, match="empty book"):
+                load_strategies(config, dh, _logger, raise_on_empty=True)
+
+    def test_raise_on_empty_skipped_for_pause_all_config(self) -> None:
+        """A legitimately empty strategies list (pause-all) never raises."""
+        assert (
+            load_strategies(
+                {"strategies": []}, _make_data_handler(), _logger, raise_on_empty=True
+            )
+            == []
+        )
+        assert (
+            load_strategies({}, _make_data_handler(), _logger, raise_on_empty=True)
+            == []
+        )
+
+    def test_default_keeps_silent_empty_for_update_path(self) -> None:
+        """Update-path call sites pass no flag: a transient load failure returns
+        an empty list without raising (a running strategy is never wiped)."""
+        config = {"strategies": [{"name": "FakeStrategy", "clients": ["paper"]}]}
+        dh = _make_data_handler(["prod"])
+
+        with patch(self._PATCH) as mock_get:
+            mock_get.return_value = _FakeStrategy
+            assert load_strategies(config, dh, _logger) == []
+
+    def test_override_on_missing_config_skips_loudly(self, caplog) -> None:
+        config = {
+            "strategies": [
+                {"name": "NoConfigStrategy", "clients": ["paper"], "config": {"X": 1}}
+            ]
+        }
+
+        with patch(self._PATCH) as mock_get:
+            mock_get.return_value = _NoConfigStrategy
+            with caplog.at_level(logging.ERROR, logger="test_strategy_loader"):
+                result = load_strategies(config, _make_data_handler(), _logger)
+
+        assert result == []
+        assert "no config object" in " | ".join(r.message for r in caplog.records)
+
+    def test_override_on_readonly_config_skips_loudly(self, caplog) -> None:
+        class _FrozenStrategy(_FakeStrategy):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = _FrozenConfig()
+
+        config = {
+            "strategies": [
+                {
+                    "name": "FrozenStrategy",
+                    "clients": ["paper"],
+                    "config": {"SOME_PARAM": 7},
+                }
+            ]
+        }
+
+        with patch(self._PATCH) as mock_get:
+            mock_get.return_value = _FrozenStrategy
+            with caplog.at_level(logging.ERROR, logger="test_strategy_loader"):
+                result = load_strategies(config, _make_data_handler(), _logger)
+
+        assert result == []
+        assert "read-only" in " | ".join(r.message for r in caplog.records)

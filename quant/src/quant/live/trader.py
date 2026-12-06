@@ -24,11 +24,12 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
 
-from quant.config import ConfigSync, EnvConfigSource, FileConfigSource
+from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
 from quant.core.engine import TradingEngine
 from quant.data.data_handler import AlpacaDataHandler
 
@@ -144,6 +145,26 @@ def _resolve_config_backend() -> str:
     return "file"
 
 
+def _config_backend_present(source: ConfigSource) -> bool:
+    """True when the selected config backend exists and should have a payload.
+
+    The documented zero-AWS no-config start is legitimate only when no local
+    file or inline env var exists; an existing file, a set env var, or an
+    explicitly selected SSM parameter means the backend is present — so a
+    first poll that returns nothing is a real boot problem, not a quiet start.
+    """
+    name = getattr(source, "name", "")
+    if name == "file":
+        # ``FileConfigSource`` always sets ``_path``; the branch guarantees it.
+        return Path(cast("FileConfigSource", source)._path).exists()
+    if name == "env":
+        env_source = cast("EnvConfigSource", source)
+        # A set env var means the backend exists and should hold a payload.
+        return env_source._key in env_source._env
+    # SSM and any future explicitly-selected backend is present by selection.
+    return True
+
+
 # -----------------------------------------------------------------------------
 # Unified Trader Class
 # -----------------------------------------------------------------------------
@@ -177,8 +198,21 @@ class UnifiedTrader:
         self.config_sync = ConfigSync(source=_source, logger=self.logger)
 
         # Initial config load — poll() returns the backend payload or None on
-        # any error / validation failure; fall back to empty so the trader starts.
-        self.config = self.config_sync.poll() or {"strategies": []}
+        # any error / validation failure. A silent no-config start is the
+        # documented zero-AWS state only when no backend is present (absent
+        # file / unset env var); a configured backend that yields nothing on
+        # the first poll is a boot problem the operator must see — announce it
+        # prominently instead of quietly running with zero strategies.
+        first_config = self.config_sync.poll()
+        if first_config is None and _config_backend_present(_source):
+            self.logger.error(
+                "[BOOT] config backend '%s' produced no usable payload on the "
+                "first poll (invalid/empty payload or backend error) — the "
+                "trader is starting with ZERO strategies; fix the backend "
+                "payload and restart.",
+                _source.name,
+            )
+        self.config = first_config or {"strategies": []}
 
         # Initialize Alpaca Clients
         self.data_handler = AlpacaDataHandler()
@@ -186,8 +220,12 @@ class UnifiedTrader:
         # Initialize Market Schedule
         self.market_schedule = MarketSchedule(self.logger)
 
-        # Initialize Strategies
-        self.strategies = load_strategies(self.config, self.data_handler, self.logger)
+        # Initialize Strategies — with ``raise_on_empty`` a config that declared
+        # strategies but loaded none (e.g. an unregistered client key) fails
+        # loudly at boot instead of silently running an empty book.
+        self.strategies = load_strategies(
+            self.config, self.data_handler, self.logger, raise_on_empty=True
+        )
 
         # Optional monitor emit hook (signal drift + latency telemetry). On by
         # default; MONITOR=0 to opt out. The consumer is the built-in
