@@ -54,7 +54,6 @@ class SyntheticDataHandler:
         naive-UTC normalization — the same typed shape the backtest root and
         the live handler emit.
         """
-        del use_cache, adjustment  # synthetic needs neither
         if subscription.datatype is not Datatype.BARS:
             raise ValueError(
                 f"SyntheticDataHandler ships bars only, got {subscription.datatype}"

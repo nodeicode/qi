@@ -11,6 +11,7 @@ from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
+from quant.order import make_order
 from quant.portfolio import Side
 from quant.strategies.base import ExitIntent, Strategy
 from quant.strategies.sizing import size_equity_lot
@@ -107,7 +108,7 @@ class DummyStrategy(Strategy, LiveStrategyProtocol):
             )
             if qty > 0:
                 out.append(
-                    self.instruments[0].make_order(Side.BUY, qty, strategy=self.name)
+                    make_order(self.instruments[0], Side.BUY, qty, strategy=self.name)
                 )
         return out
 

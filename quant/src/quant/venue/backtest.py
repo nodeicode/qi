@@ -30,7 +30,7 @@ from datetime import time
 import pandas as pd
 
 from quant.instruments.base import Instrument
-from quant.order import Order, OrderPriceType
+from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -177,7 +177,6 @@ class BacktestExecutionClient:
         portfolio to apply to, reports ``None``. ``reference_price`` is
         accepted for shared-loop parity with the live client and unused here.
         """
-        del reference_price
         # Qty floor aligned with the live seam: any positive quantity fills
         # (fractional shares included); a non-positive magnitude is rejected
         # here (the Order boundary already rejects negative / non-finite
@@ -380,7 +379,8 @@ class BacktestExecutionClient:
             return
         direction = int(position.direction or 1)
         side = Side.SELL if direction > 0 else Side.BUY
-        order = instrument.make_order(
+        order = make_order(
+            instrument,
             side,
             float(position.qty or 0.0),
             tag="Force_Close",

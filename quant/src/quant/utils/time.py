@@ -201,7 +201,7 @@ class SessionClock(Protocol):
         Convention: UTC-naive wall clock (same convention as equity entry
         timestamps throughout the engine/backtest).
         """
-        ...
+        raise NotImplementedError
 
 
 class EquitySessionClock:
@@ -268,12 +268,12 @@ class SessionClockRegistry:
         self._clocks[clock.name] = clock
 
     @overload
-    def get(self, name: str, *, strict: Literal[True]) -> SessionClock: ...
+    def get(self, name: str, *, strict: Literal[True]) -> SessionClock:
+        pass
 
     @overload
-    def get(
-        self, name: str, *, strict: Literal[False] = False
-    ) -> SessionClock | None: ...
+    def get(self, name: str, *, strict: Literal[False] = False) -> SessionClock | None:
+        pass
 
     def get(self, name: str, *, strict: bool = False) -> SessionClock | None:
         """Look up a session clock by name.

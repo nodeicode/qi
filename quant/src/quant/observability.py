@@ -140,14 +140,15 @@ class Emitter(Protocol):
     the sink, never in the hot path.
     """
 
-    def emit(self, event: MonitorEvent) -> None: ...
+    def emit(self, event: MonitorEvent) -> None:
+        raise NotImplementedError
 
 
 class NoopEmitter:
     """Adopt as the default: emit nothing, cost nothing."""
 
     def emit(self, event: MonitorEvent) -> None:
-        del event  # unused
+        """Accept an event and drop it — the noop emitter has no sink."""
 
 
 class JsonlEmitter:

@@ -8,7 +8,7 @@ body replaces the legacy two-half pipeline (``generate_signals`` + sizing for
 entries; ``manage_trade`` + the engine's manage-exit evaluation for exits).
 
 ``decide`` returns a list of decision items: typed ``Order``\ s the strategy
-builds through ``instrument.make_order``, or exit intents for positions held
+builds through ``make_order(instrument, …)`` (``quant.order``), or exit intents for positions held
 in the injected (read-only) portfolio. The strategy sizes from instrument
 contract facts + the portfolio — no engine- or registry-owned sizing exists on
 this surface.

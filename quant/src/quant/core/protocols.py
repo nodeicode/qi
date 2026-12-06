@@ -1,12 +1,17 @@
 from typing import Any, Protocol, runtime_checkable
 
-from quant.utils.positions import (
-    PositionDict,  # noqa: F401  (re-exported for consumers)
-)
+from quant.utils.positions import PositionDict
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.venue.base import (
-    DataSourceProtocol as DataHandlerProtocol,  # noqa: F401 (re-exported)
-)
+from quant.venue.base import DataSourceProtocol as DataHandlerProtocol
+
+# Re-exports made explicit so ruff and static analysis see them as used (a name
+# listed in ``__all__`` counts as a use); the live package imports DataHandler-
+# Protocol / PositionDict from this module.
+__all__ = [
+    "DataHandlerProtocol",
+    "PositionDict",
+    "StrategyProtocol",
+]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Strategy Protocol — catches bad strategies at construction time
@@ -35,7 +40,8 @@ class StrategyProtocol(Protocol):
     # strategy types them locally, so the protocol keeps them structural. The
     # concrete decision items a body returns are ``Order``/exit intents, but the
     # protocol leaves the element type as ``Any`` because authors extend locally.
-    def decide(self, events: object, portfolio: object) -> list[Any]: ...
+    def decide(self, events: object, portfolio: object) -> list[Any]:
+        raise NotImplementedError
 
 
 # The strategy-facing ``DataHandlerProtocol`` is the same get_data(subscription,

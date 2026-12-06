@@ -192,7 +192,8 @@ class ArrowIpcCache:
     @overload
     def _key_id(
         self, conn: sqlite3.Connection, key: CacheKey, *, create: Literal[True] = True
-    ) -> int: ...
+    ) -> int:
+        pass
 
     @overload
     def _key_id(
@@ -201,7 +202,8 @@ class ArrowIpcCache:
         key: CacheKey,
         *,
         create: Literal[False],
-    ) -> int | None: ...
+    ) -> int | None:
+        pass
 
     def _key_id(
         self, conn: sqlite3.Connection, key: CacheKey, *, create: bool = True

@@ -22,6 +22,7 @@ import pytest
 from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
+from quant.order import make_order
 from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import DAILY_CADENCES, is_daily_cadence
@@ -75,7 +76,7 @@ class _DecideStrategy(Strategy):
     venue = "backtest"
 
     def decide(self, events, portfolio) -> list[Any]:
-        return [_SPY.make_order("BUY", 1, strategy=self.name)]
+        return [make_order(_SPY, "BUY", 1, strategy=self.name)]
 
 
 def _gate_config(cadence: str) -> BaseStrategyConfig:

@@ -1,7 +1,7 @@
 """Venue is the order seam (spec `strategy-authoring` / `execution`).
 
 Verifies the order flow: the author body builds typed ``Order`` objects
-through ``instrument.make_order``, the engine submits them to the declared
+through ``make_order(instrument, …)``, the engine submits them to the declared
 venue's execution client, and the venue's reported fills feed the Portfolio
 the strategy reads. The strategy surface holds only the venue declaration and
 typed seams — no broker SDK is reachable. Covers the backtest execution
@@ -11,6 +11,7 @@ client's market/limit fill semantics and the no-fill (``None``) paths.
 from __future__ import annotations
 
 from datetime import datetime
+from functools import partial
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -21,7 +22,7 @@ import pytest
 from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
-from quant.order import Order, OrderPriceType
+from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.strategies.base import ExitIntent, Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -32,7 +33,7 @@ _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
 class OrderStrategy(Strategy):
-    """Declares a venue and builds its orders via ``instrument.make_order``."""
+    """Declares a venue and builds its orders via ``make_order(instrument, …)``."""
 
     name = "order_strategy"
     venue = "backtest"
@@ -59,7 +60,7 @@ class OrderStrategy(Strategy):
 
     def decide(self, events, portfolio) -> list:
         # No events/portfolio reading here: the body simply decides to act.
-        return [_ES.make_order("BUY", 8, strategy=self.name)]
+        return [make_order(_ES, "BUY", 8, strategy=self.name)]
 
 
 class _FakeDataHandler:
@@ -142,7 +143,7 @@ class TestFillFeedsPortfolio:
             price_source=lambda _order: 4_500.0, portfolio=pf
         )
         venue = BacktestVenue(execution_client=client)
-        order = _ES.make_order("BUY", 8, strategy="order_strategy")
+        order = make_order(_ES, "BUY", 8, strategy="order_strategy")
 
         fills = _engine().submit_decisions(venue, [order])
         assert len(fills) == 1 and fills[0] is not None
@@ -159,7 +160,7 @@ class TestFillFeedsPortfolio:
         client = BacktestExecutionClient(
             price_source=lambda _order: 100.0, portfolio=pf
         )
-        order = _SPY.make_order("SELL", 10, strategy="order_strategy")
+        order = make_order(_SPY, "SELL", 10, strategy="order_strategy")
 
         _engine().submit_decisions(BacktestVenue(execution_client=client), [order])
         pos = pf.position("backtest", "SPY")
@@ -208,7 +209,7 @@ class TestBacktestExecutionClient:
             price_source=lambda _order: 4_500.0,
             portfolio=Portfolio(starting_equity=100_000.0),
         )
-        fill = client.submit(_ES.make_order("BUY", 4, strategy="s"))
+        fill = client.submit(make_order(_ES, "BUY", 4, strategy="s"))
         assert fill is not None
         assert fill.price == pytest.approx(4_500.0)
         assert fill.qty == 4
@@ -222,32 +223,32 @@ class TestBacktestExecutionClient:
             portfolio=Portfolio(starting_equity=100_000.0),
         )
         fill = client.submit(
-            _ES.make_order("BUY", 4, price=4_500.0, price_type=OrderPriceType.LIMIT)
+            make_order(_ES, "BUY", 4, price=4_500.0, price_type=OrderPriceType.LIMIT)
         )
         assert fill is not None and fill.price == pytest.approx(4_400.0)
 
     def test_buy_limit_not_crossed_returns_none(self) -> None:
         client = BacktestExecutionClient(price_source=lambda _order: 4_600.0)
         fill = client.submit(
-            _ES.make_order("BUY", 4, price=4_500.0, price_type=OrderPriceType.LIMIT)
+            make_order(_ES, "BUY", 4, price=4_500.0, price_type=OrderPriceType.LIMIT)
         )
         assert fill is None
 
     def test_sell_limit_not_crossed_returns_none(self) -> None:
         client = BacktestExecutionClient(price_source=lambda _order: 4_400.0)
         fill = client.submit(
-            _ES.make_order("SELL", 4, price=4_500.0, price_type=OrderPriceType.LIMIT)
+            make_order(_ES, "SELL", 4, price=4_500.0, price_type=OrderPriceType.LIMIT)
         )
         assert fill is None
 
     def test_no_price_source_fills_nothing(self) -> None:
         # No portfolio either: the seam reports None, never a phantom fill.
         client = BacktestExecutionClient()  # no price source -> no fill
-        assert client.submit(_ES.make_order("BUY", 4)) is None
+        assert client.submit(make_order(_ES, "BUY", 4)) is None
 
     def test_zero_market_price_fills_nothing(self) -> None:
         client = BacktestExecutionClient(price_source=lambda _order: 0.0)
-        assert client.submit(_ES.make_order("BUY", 4)) is None
+        assert client.submit(make_order(_ES, "BUY", 4)) is None
 
 
 def test_composite_fill_styles_settle_identically_and_price() -> None:
@@ -333,7 +334,7 @@ class TestVenueSeamParity:
         return client, broker
 
     def test_fractional_qty_fills_identically_in_both_seams(self) -> None:
-        order = _SPY.make_order("BUY", 0.5, strategy="seam")
+        order = make_order(_SPY, "BUY", 0.5, strategy="seam")
 
         bt_fill = BacktestExecutionClient(
             price_source=lambda _order: 100.0,
@@ -350,7 +351,7 @@ class TestVenueSeamParity:
 
     def test_non_positive_qty_rejected_identically_in_both_seams(self) -> None:
         """qty 0 (allowed by the Order boundary) is declined by both seams."""
-        order = _SPY.make_order("BUY", 0, strategy="seam")
+        order = make_order(_SPY, "BUY", 0, strategy="seam")
 
         bt_fill = BacktestExecutionClient(price_source=lambda _order: 100.0).submit(
             order
@@ -466,7 +467,7 @@ class TestFillLedger:
                 {"Close": self._MANAGE_CLOSE}, index=self._MANAGE_IDX
             ),
         )
-        spy = _SPY.make_order
+        spy = partial(make_order, _SPY)
         for order in [
             spy("BUY", 10, strategy="ledger"),
             spy("SELL", 4, strategy="ledger"),
@@ -493,16 +494,16 @@ class TestFillLedger:
     def test_partial_reduction_books_realized_pnl_at_apply_time(self) -> None:
         """A partial reduction realizes PnL immediately, before the close."""
         client = self._ledger([100.0, 105.0, 110.0])
-        spy = _SPY.make_order
+        spy = partial(make_order, _SPY)
 
         assert client.submit(spy("BUY", 10, strategy="ledger")) is not None
         assert client.running_equity == 0.0  # nothing realized on the open
         assert client.submit(spy("SELL", 4, strategy="ledger")) is not None
         # 4 shares x +5.00 realize now — booked into running_equity AND logged.
         assert client.running_equity == pytest.approx(20.0)
-        (partial,) = client.trade_log
-        assert partial["Contracts"] == 4
-        assert partial["PnL"] == pytest.approx(20.0)
+        (partial_entry,) = client.trade_log
+        assert partial_entry["Contracts"] == 4
+        assert partial_entry["PnL"] == pytest.approx(20.0)
 
         assert client.submit(spy("SELL", 6, strategy="ledger")) is not None
         assert client.running_equity == pytest.approx(80.0)
@@ -514,7 +515,7 @@ class TestFillLedger:
     def test_settle_pnl_honors_instrument_multiplier(self) -> None:
         """Realized PnL is multiplier-inclusive (futures: $50/point)."""
         client = self._ledger([5_000.0, 5_050.0])
-        es = _ES.make_order
+        es = partial(make_order, _ES)
 
         assert client.submit(es("BUY", 1, strategy="ledger")) is not None
         assert client.submit(es("SELL", 1, strategy="ledger")) is not None
@@ -536,12 +537,12 @@ class TestFillLedger:
         client = self._ledger([5_000.0, 5_050.0])
 
         # Open with the complete declared instrument.
-        assert client.submit(_ES.make_order("BUY", 1, strategy="ledger")) is not None
+        assert client.submit(make_order(_ES, "BUY", 1, strategy="ledger")) is not None
         assert client.running_equity == 0.0
 
         # A close via a bare instrument (no multiplier) cannot resolve PnL.
         with pytest.raises(ValueError, match="multiplier"):
-            client.submit(bare.make_order("SELL", 1, strategy="ledger"))
+            client.submit(make_order(bare, "SELL", 1, strategy="ledger"))
 
         # Nothing was applied: no PnL booked, position still open.
         assert client.running_equity == 0.0
@@ -592,7 +593,7 @@ class TestFillLedger:
                 index=pd.to_datetime(["2024-01-02 15:00"])  # index only, no Close
             ),
         )
-        assert client.submit(_SPY.make_order("BUY", 10, strategy="ledger")) is not None
+        assert client.submit(make_order(_SPY, "BUY", 10, strategy="ledger")) is not None
 
         client.force_close_remaining()  # must not raise
 
@@ -609,7 +610,7 @@ class TestFillLedger:
             ),
         )
         fill = client.submit(
-            _SPY.make_order("BUY", 10, strategy="ledger"),
+            make_order(_SPY, "BUY", 10, strategy="ledger"),
             now=pd.Timestamp("2024-01-02 13:30"),
             cadence="1h",
         )

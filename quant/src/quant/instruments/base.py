@@ -18,11 +18,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:  # only needed for the make_order return/param annotations
-    from quant.order import Order, OrderPriceType
-    from quant.portfolio.base import Side
 from enum import StrEnum
 
 
@@ -114,42 +109,3 @@ class Instrument:
         if self.multiplier is None:
             raise ValueError(f"{type(self).__name__} needs a multiplier to compute P&L")
         return (exit_price - entry_price) * self.multiplier * n_contracts * direction
-
-    def make_order(
-        self,
-        side: Side | str,
-        qty: float,
-        *,
-        price: float | None = None,
-        price_type: OrderPriceType | None = None,
-        tag: str | None = None,
-        strategy: str | None = None,
-    ) -> Order:
-        """Build a typed :class:`~quant.order.Order` bound to this instrument.
-
-        ``side`` accepts a ``Side`` member or the string alias (``"BUY"`` /
-        ``"SELL"``); ``qty`` is a non-negative magnitude. A ``price`` without
-        an explicit ``price_type`` produces a LIMIT order; otherwise the order
-        is MARKET. ``venue`` is derived from the instrument, so the order can
-        never point at a different venue than its instrument.
-
-        Imported lazily to keep the dataclass layer free of an eager
-        ``quant.order`` dependency (``quant.order`` imports these instruments).
-        """
-        from quant.order import Order, OrderPriceType
-        from quant.portfolio.base import Side
-
-        side_member = Side(side.upper()) if isinstance(side, str) else side
-        if price_type is None:
-            price_type = (
-                OrderPriceType.LIMIT if price is not None else OrderPriceType.MARKET
-            )
-        return Order(
-            side=side_member,
-            quantity=qty,
-            instrument=self,
-            price_type=price_type,
-            price=price,
-            tag=tag,
-            strategy=strategy,
-        )

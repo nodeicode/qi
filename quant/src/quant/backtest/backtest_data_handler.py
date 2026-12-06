@@ -98,7 +98,6 @@ class BacktestDataHandler:
         current bar, so a mid-session cutoff never includes a bar that has not
         yet closed — the same closed-bar rule the live fetch path applies.
         """
-        del use_cache, adjustment
         if subscription.datatype is not Datatype.BARS:
             raise ValueError(
                 f"BacktestDataHandler ships bars only, got {subscription.datatype}"

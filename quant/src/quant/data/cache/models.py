@@ -73,7 +73,8 @@ class DatasetSpec(Protocol):
     timestamp_column: str
     identity_columns: tuple[str, ...]
 
-    def validate(self, table: pa.Table) -> None: ...
+    def validate(self, table: pa.Table) -> None:
+        raise NotImplementedError
 
 
 @dataclass(frozen=True, slots=True)

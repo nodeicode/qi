@@ -21,6 +21,7 @@ from typing import Any
 
 import pandas as pd
 
+from quant._types import Side
 from quant.instruments.base import Instrument
 from quant.instruments.equity import EquityInstrument
 from quant.instruments.future import FutureInstrument
@@ -72,13 +73,6 @@ _CANONICAL_MANAGED_KEYS = frozenset(
         "_extras",  # the canonical-schema extras payload (round-trips verbatim)
     }
 )
-
-
-class Side(StrEnum):
-    """Fill direction relative to the instrument (BUY adds to the long side)."""
-
-    BUY = "BUY"
-    SELL = "SELL"
 
 
 class PositionState(StrEnum):

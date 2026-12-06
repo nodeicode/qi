@@ -32,7 +32,7 @@ code unchanged.
    the same exit buffer as the calendar branch, never zero.
 5. **The order seam is typed orders in, fills out.** ``execution_client``
    accepts the typed ``Order`` the author body builds via
-   ``instrument.make_order`` (``ExecutionClientProtocol.submit``) and reports
+   ``make_order(instrument, …)`` (``quant.order``; ``ExecutionClientProtocol.submit``) and reports
    a ``Fill``; a reported fill feeds the Portfolio the strategy reads. The
    strategy never holds a broker object — only the venue declaration and its
    typed seams.

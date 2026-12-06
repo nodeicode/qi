@@ -21,6 +21,7 @@ from quant.backtest.backtester import Backtester
 from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
+from quant.order import make_order
 from quant.portfolio import Side
 from quant.strategies import STRATEGY_REGISTRY, get_strategy
 from quant.strategies.base import ExitIntent, Strategy
@@ -101,7 +102,7 @@ class DemoMAStrategy(Strategy):
                 out.append(ExitIntent(self.name, pos, reason="fast<slow"))
         if fast.iloc[-1] > slow.iloc[-1] and not portfolio.open_positions(self.name):
             instrument = self.config.instruments[0]
-            out.append(instrument.make_order(Side.BUY, 100, strategy=self.name))
+            out.append(make_order(instrument, Side.BUY, 100, strategy=self.name))
         return out
 
 

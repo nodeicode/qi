@@ -51,15 +51,15 @@ class ConfigSource(Protocol):
     @property
     def last_version(self) -> ConfigVersion | None:
         """The backend version last seen (``None`` before the first poll)."""
-        ...
+        raise NotImplementedError
 
     def scan(self) -> tuple[ConfigVersion, str | None] | None:
         """Return ``(current_version, raw_payload)`` or ``None`` on poll error."""
-        ...
+        raise NotImplementedError
 
     def poll(self, logger: logging.Logger | None = None) -> dict[str, Any] | None:
         """Validated config only on version change; ``None`` unchanged/on error."""
-        ...
+        raise NotImplementedError
 
 
 def validate_config(config: object) -> bool:

@@ -20,14 +20,13 @@ import enum
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any
 
+from quant._types import OrderPriceType, Side
 from quant.instruments.base import Instrument
 from quant.instruments.equity import EquityInstrument
 from quant.instruments.future import FutureInstrument
 from quant.instruments.option import OptionInstrument
-from quant.portfolio.base import Side
 
 # name -> dataclass constructor, used to rebuild an embedded instrument from
 # its canonical schema. Only the shipped concrete types are considered.
@@ -36,13 +35,6 @@ _INSTRUMENT_CLASSES: dict[str, type[Instrument]] = {
     FutureInstrument.__name__: FutureInstrument,
     OptionInstrument.__name__: OptionInstrument,
 }
-
-
-class OrderPriceType(StrEnum):
-    """Price context discriminator — whether the order carries a limit price."""
-
-    MARKET = "MARKET"
-    LIMIT = "LIMIT"
 
 
 def _inst_to_schema(inst: Instrument) -> dict:
@@ -195,3 +187,39 @@ class Order:
             filled_at=_ts_from_str(schema.get("filled_at")),
             addon_data=schema.get("addon_data", {}),
         )
+
+
+def make_order(
+    instrument: Instrument,
+    side: Side | str,
+    qty: float,
+    *,
+    price: float | None = None,
+    price_type: OrderPriceType | None = None,
+    tag: str | None = None,
+    strategy: str | None = None,
+) -> Order:
+    """Build a typed ``Order`` bound to *instrument*.
+
+    ``side`` accepts a ``Side`` member or the string alias (``"BUY"`` /
+    ``"SELL"``); ``qty`` is a non-negative magnitude. A ``price`` without an
+    explicit ``price_type`` produces a LIMIT order; otherwise the order is
+    MARKET. ``venue`` is derived from the instrument, so the order can never
+    point at a different venue than its instrument. Order construction is an
+    order-layer concern (not an instrument method), so the instrument package
+    never has to import the order primitive — keeping the module graph acyclic.
+    """
+    side_member = Side(side.upper()) if isinstance(side, str) else side
+    if price_type is None:
+        price_type = (
+            OrderPriceType.LIMIT if price is not None else OrderPriceType.MARKET
+        )
+    return Order(
+        side=side_member,
+        quantity=qty,
+        instrument=instrument,
+        price_type=price_type,
+        price=price,
+        tag=tag,
+        strategy=strategy,
+    )
