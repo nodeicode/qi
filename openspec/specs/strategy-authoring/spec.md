@@ -10,13 +10,13 @@ read-only Portfolio. `decide` **replaces both halves of the legacy pipeline**
 evaluates existing positions held in the Portfolio for exits (what
 `manage_trade` + `evaluate_manage_exit` did). Sizing is strategy-owned from
 instrument contract facts + the Portfolio; typed `Order`s built via
-`instrument.make_order` are submitted to the venue.
+`quant.order.make_order(instrument, ...)` are submitted to the venue.
 
 The collapsed post-change call chain is: `TradingEngine.process_strategy` →
 resolve declared subscriptions → serve closed bars from buffers → feed
 `decide(events, portfolio)` → strategy evaluates existing positions AND
 generates entries → returns typed order/exit intents →
-`instrument.make_order` → venue execution client → fill feeds the Portfolio.
+`quant.order.make_order(instrument, ...)` → venue execution client → fill feeds the Portfolio.
 
 ## Requirements
 
@@ -80,8 +80,9 @@ THEN no order is produced for that instrument
 
 ### Requirement: Venue is the order seam
 
-The strategy MUST build typed `Order`s through `instrument.make_order(side,
-qty, ...)` and return them from `decide`; the engine MUST submit them to the
+The strategy MUST build typed `Order`s through
+`quant.order.make_order(instrument, side, qty, ...)` and return them from
+`decide`; the engine MUST submit them to the
 strategy's declared venue's execution client. Fill reporting from the venue
 MUST feed the Portfolio the strategy reads, and the strategy MUST NOT talk to
 a broker client directly.
@@ -89,7 +90,7 @@ a broker client directly.
 #### Scenario: Order built on the instrument and submitted to the venue
 GIVEN the author body decides to act
 WHEN `decide` returns
-THEN the order is built via `instrument.make_order` and submitted by the engine to the declared venue's execution client
+THEN the order is built via `quant.order.make_order(instrument, ...)` and submitted by the engine to the declared venue's execution client
 
 #### Scenario: Fill reporting feeds the portfolio
 GIVEN a venue fill for a submitted order
@@ -111,6 +112,8 @@ concretely:
 
 ```python
 # quant/strategies/example_equity/strategy.py (declarative rewrite)
+from quant.order import make_order
+
 class ExampleEquityStrategy(DeclarativeStrategy):
     name = "example_equity"
     config = ExampleEquityConfig(
@@ -151,7 +154,7 @@ class ExampleEquityStrategy(DeclarativeStrategy):
                 bars.close.iloc[-1],
                 instrument=self.config.instruments[0],
             )
-            out.append(self.config.instruments[0].make_order("BUY", qty))
+            out.append(make_order(self.config.instruments[0], "BUY", qty))  # from quant.order
         return out
 ```
 

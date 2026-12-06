@@ -83,11 +83,11 @@ def validate_instrument(inst: Instrument) -> list[str]:
 
         order = make_order(inst, "BUY", 1)
     except Exception as exc:  # production code should not raise on a valid order
-        problems.append(f"instrument.make_order failed: {exc}")
+        problems.append(f"make_order(instrument, ...) failed: {exc}")
     else:
         if not isinstance(order, Order):
             problems.append(
-                "instrument.make_order must return a typed Order, "
+                "make_order(instrument, ...) must return a typed Order, "
                 f"got {type(order).__name__}"
             )
     # ── required equity contract facts ────────────────────────────────────

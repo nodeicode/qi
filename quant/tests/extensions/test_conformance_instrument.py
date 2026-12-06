@@ -85,7 +85,7 @@ def test_adapter_that_cannot_build_order_rejected() -> None:
         venue = "alpaca"
 
     problems = validate_instrument(_NoTypedInstrument())
-    assert any("instrument.make_order" in p for p in problems)
+    assert any("make_order" in p for p in problems)
     for root in ROOTS:
         try:
             conform(_NoTypedInstrument(), root)
