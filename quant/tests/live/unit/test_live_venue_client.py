@@ -163,3 +163,40 @@ class TestFailuresSurface:
         local_client._clients = {}
         with pytest.raises(RuntimeError, match="no broker client"):
             local_client.submit(_SPY.make_order("BUY", 10, strategy="s"), now=_NOW)
+
+
+# ===========================================================================
+# Unmapped strategies fail loudly (no first-client misrouting)
+# ===========================================================================
+
+
+class TestUnmappedStrategyRouting:
+    def test_unmapped_strategy_order_raises(self) -> None:
+        """An order naming a strategy outside the wired basket is rejected.
+
+        Previously it silently routed to the first registered client — an
+        order placed against the wrong account. With a wired basket, a
+        mismatched strategy name raises instead of misrouting.
+        """
+        broker = MagicMock()
+        broker.submit_order.return_value = MagicMock(id="o1")
+        client = LiveExecutionClient(
+            venue=_venue(),
+            clients={"paper": broker},
+            strategies=[SimpleNamespace(name="alpha")],
+            logger=MagicMock(),
+        )
+
+        with pytest.raises(RuntimeError, match="not among the wired"):
+            client.submit(_SPY.make_order("BUY", 1, strategy="other"), now=_NOW)
+
+    def test_ad_hoc_order_without_strategy_keeps_loud_fallback(self) -> None:
+        """A strategy-less order (direct seam use) keeps the first-client
+        fallback — but the fallback is logged, never silent.
+        """
+        client, broker = _client()  # strategies=[] basket, first-client fallback
+
+        fill = client.submit(_SPY.make_order("BUY", 1), now=_NOW)
+
+        assert fill is not None
+        broker.submit_order.assert_called_once()

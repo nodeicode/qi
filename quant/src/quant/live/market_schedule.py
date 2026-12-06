@@ -7,6 +7,8 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.models import Calendar
 from alpaca.trading.requests import GetCalendarRequest
 
+from quant.venue.base import to_utc_naive
+
 
 class MarketSchedule:
     def __init__(self, logger: logging.Logger | None = None) -> None:
@@ -70,6 +72,14 @@ class MarketSchedule:
     def is_market_open(
         self, client: TradingClient | None, now: datetime.datetime | None = None
     ) -> bool:
+        """True when *now* falls in the session window (default: the UTC clock).
+
+        **Naive-UTC contract:** *now* is normalized through the venue boundary
+        helper ``to_utc_naive`` before its wall time is compared to the UTC
+        open/close bounds. A caller may pass a tz-aware timestamp in any zone
+        or a naive timestamp (assumed UTC) — both yield the same UTC-wall
+        answer, so the comparison never sees a foreign local time.
+        """
         # Check for updates (e.g. day rollover)
         self.update_market_hours(client)
 
@@ -79,7 +89,7 @@ class MarketSchedule:
         if now is None:
             now = datetime.datetime.now(datetime.UTC)
 
-        now_time = now.time()
+        now_time = to_utc_naive(now).time()
         return self.market_open_time <= now_time <= self.market_close_time
 
     def wait_for_market_open(self, client: TradingClient | None) -> None:

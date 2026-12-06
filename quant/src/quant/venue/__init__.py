@@ -17,7 +17,6 @@ from quant.venue.alpaca import AlpacaCalendar, AlpacaVenue
 from quant.venue.backtest import BacktestExecutionClient, BacktestVenue
 from quant.venue.base import (
     DEFAULT_CLOSE,
-    DEFAULT_FORCE_CLOSE,
     DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
@@ -31,7 +30,6 @@ from quant.venue.live import FillReport, LiveExecutionClient
 
 __all__ = [
     "DEFAULT_CLOSE",
-    "DEFAULT_FORCE_CLOSE",
     "DEFAULT_OPEN",
     "AlpacaCalendar",
     "AlpacaVenue",

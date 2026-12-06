@@ -279,6 +279,27 @@ class TestIsMarketOpen:
 
         assert ms.is_market_open(MagicMock(), now=now) is True
 
+    def test_tz_aware_now_in_foreign_zone_equals_utc_answer(self) -> None:
+        """A tz-aware *now* is normalized to UTC before the wall-time compare.
+
+        The same instant expressed in Eastern time and in UTC must produce the
+        same (open) answer: 10:30 ET is 15:30 UTC, inside 13:30-20:00. A raw
+        wall-time comparison would see 10:30 and wrongly close the market.
+        """
+        ms = self._open_schedule()
+        now_et = datetime.datetime(
+            2025,
+            1,
+            15,
+            10,
+            30,
+            tzinfo=datetime.timezone(datetime.timedelta(hours=-5)),
+        )
+        now_utc = datetime.datetime(2025, 1, 15, 15, 30, tzinfo=datetime.UTC)
+
+        assert ms.is_market_open(MagicMock(), now=now_et) is True
+        assert ms.is_market_open(MagicMock(), now=now_utc) is True
+
     def test_one_second_before_open_returns_false(self) -> None:
         ms = self._open_schedule()
         now = datetime.datetime(2025, 1, 15, 13, 29, 59, tzinfo=datetime.UTC)

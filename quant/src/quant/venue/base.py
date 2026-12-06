@@ -22,11 +22,12 @@ if TYPE_CHECKING:
     from quant.portfolio.base import Fill
 
 # US-equity fallback hours (generous defaults, logged when the calendar is
-# unavailable). 13:30-20:00 ET with a 19:45 force-close is a wide US-equity
-# envelope used only when no trading calendar is resolvable.
+# unavailable). 13:30-20:00 ET is a wide US-equity envelope used only when
+# no trading calendar is resolvable; the forced-close buffer below is applied
+# to whatever close is in effect (calendar or default) in ``_build_session``,
+# so no session path can forget it.
 DEFAULT_OPEN = time(13, 30)
 DEFAULT_CLOSE = time(20, 0)
-DEFAULT_FORCE_CLOSE = time(19, 45)
 FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15
 
 
@@ -158,7 +159,6 @@ class BaseVenue:
         logger: logging.Logger | None = None,
         default_open: time = DEFAULT_OPEN,
         default_close: time = DEFAULT_CLOSE,
-        default_force_close: time = DEFAULT_FORCE_CLOSE,
         force_close_before_minutes: int = FALLBACK_FORCE_CLOSE_BEFORE_MINUTES,
         treat_no_calendar_as_closed: bool = True,
     ) -> None:
@@ -170,7 +170,6 @@ class BaseVenue:
         )
         self._default_open = default_open
         self._default_close = default_close
-        self._default_force_close = default_force_close
         self._force_close_before_minutes = force_close_before_minutes
         self._treat_no_calendar_as_closed = treat_no_calendar_as_closed
         self._cached_date: date | None = None
@@ -200,11 +199,15 @@ class BaseVenue:
                 self._logger.info(
                     "Market closed on %s (no calendar entry); using default hours", on
                 )
+            close_dt = _naive(on, self._default_close)
             return SessionDay(
                 on,
                 _naive(on, self._default_open),
-                _naive(on, self._default_close),
-                _naive(on, self._default_force_close),
+                close_dt,
+                # Forced close is derived once, from the close in effect minus
+                # the buffer — never a separately configured time, so the
+                # calendar-less fallback cannot forget the buffer.
+                close_dt - timedelta(minutes=self._force_close_before_minutes),
                 open_on_date=not self._treat_no_calendar_as_closed,
             )
         open_dt, close_dt = raw

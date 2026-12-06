@@ -486,7 +486,6 @@ class BacktestVenue(BaseVenue):
             logger=logger,
             default_open=open_time,
             default_close=close_time,
-            default_force_close=close_time,
             force_close_before_minutes=force_close_before_minutes,
             treat_no_calendar_as_closed=False,
         )
