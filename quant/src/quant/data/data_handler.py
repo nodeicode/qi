@@ -71,9 +71,6 @@ class AlpacaDataHandler:
     Fetches underlying historical data from Alpaca or Databento with local caching support.
     """
 
-    # Intervals that represent intraday (sub-daily) data
-    # Bounded bank-wait for the engine's boundary fire (get_historical_data). The
-    # single _INTRADAY_INTERVALS definition lives at class level (below).
     _MEM_EDGE_WAIT_S = 2.0  # max wait for the ws to bank the due decision bucket
     _MEM_HEAD_MERGE_WAIT_S = 0.5  # max wait for a worker-routed head merge to land
     _MEM_EDGE_POLL_S = 0.05  # poll cadence (50 ms); only runs on a due miss

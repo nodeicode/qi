@@ -1,6 +1,6 @@
 name: "CodeQL"
 
-# Static security/correctness analysis, tuned from docs/DX_health_report.md.
+# Static security/correctness analysis, scoped to production source.
 #
 # Split of responsibilities:
 #   - This workflow: correctness + security that static analysis can see
