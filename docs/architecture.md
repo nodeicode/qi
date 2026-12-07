@@ -20,9 +20,10 @@ strategy ──▶ TradingEngine.process_strategy / process_ticker
    (SimulatedFills)   (venue fills) ──▶ Portfolio (fills-only state machine)
 ```
 
-- **Engine** (`quant.core.engine.TradingEngine`) owns every decision:
-  signal generation, entry gating, sizing, `manage_trade`, and the canonical
-  position request — identical in both environments.
+- **Engine** (`quant.core.engine.TradingEngine`) owns the deterministic
+  decision path: resolve subscriptions → serve closed bars → drive the author
+  body `decide(events, portfolio)` → submit typed orders/exit intents —
+  identical in both environments.
 - **Executor** (`ExecutorProtocol`) is the single environment seam. In backtest
   the executor simulates fills; live it streams real venue fills. Because the
   seam is *only* there, drift is attributable to an executor, not the engine.
@@ -38,8 +39,8 @@ strategy ──▶ TradingEngine.process_strategy / process_ticker
    `process_ticker`; only the executor differs.
 2. **Adjusted bars** — signals run on adjusted bars only; `Raw_Close` is
    backtest-only execution.
-3. **Bar-driven scheduling** — `INTERVAL` (signal) and `MANAGE_INTERVAL`
-   (manage) gates drive the tick; no intra-`generate_signals` data fetches or
+3. **Bar-driven scheduling** — per-subscription cadence on closed bars plus the
+   venue session calendar drive the tick; no intra-body data fetches or
    ad-hoc clocks.
 4. **Determinism** — engine decisions are a pure function of inputs, guarded by
    the golden two-process test.

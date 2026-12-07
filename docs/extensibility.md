@@ -18,10 +18,11 @@ from quant.data import SyntheticDataHandler
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 ```
 
-- `ExampleEquityConfig(INTERVAL="1d", MANAGE_INTERVAL="1d")` → a runnable
-  `example_equity` config on daily bars.
+- `ExampleEquityConfig()` → a runnable `example_equity` config (declarative
+  surface: instruments / subscriptions / venue declared on the config).
 - `SyntheticDataHandler(days=...)` → deterministic offline bars (implements
-  `get_historical_data`, so it plugs straight into a `Backtester`).
+  the subscription-based `get_data(subscription, start, end)` seam, so it
+  plugs straight into a `Backtester`).
 
 ## 1. Add a strategy
 
@@ -29,28 +30,37 @@ A strategy is one class (protocol) + one registry line. Nothing else changes.
 
 ```bash
 uv run python - <<'PY'
-from quant.core.protocols import PositionDict
 from quant.backtest.backtester import Backtester
-from quant.data import SyntheticDataHandler
+from quant.data import SyntheticDataHandler, Subscription, Datatype
+from quant.instruments import EquityInstrument
+from quant.order import make_order
+from quant.strategies.base import Strategy
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 from quant.strategies import STRATEGY_REGISTRY
 
-class MyStrategy:
+class MyStrategy(Strategy):
     name = "my_strategy"
+    venue = "backtest"
+    instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
+    subscriptions = [Subscription(instrument=instruments[0], datatype=Datatype.BARS, cadence="1d")]
     def __init__(self, config):
         self.config = config
-    def calculate_indicators(self, df, **kw):
-        return df                       # no indicators yet
-    def generate_signals(self, df):
-        out = df.copy()
-        out["Signal"] = "BUY"; out["Confidence"] = 1.0; out["Reason"] = "always-buy"
-        return out
-    def manage_trade(self, position: PositionDict, df):
-        return -1                        # never managed-exit; end-of-run force close
+        super().__init__()
+    def decide(self, events, portfolio):
+        # One author body: evaluate entries from the closed bars and the
+        # injected read-only portfolio; return typed Order/ExitIntent items.
+        bars = events.bars("SPY")
+        if bars.empty:
+            return []
+        close = float(bars["Close"].iloc[-1])
+        if not portfolio.open_positions(self.name):
+            qty = 100.0  # fixed size for the recipe; size from contract facts in real strategies
+            return [make_order(self.instruments[0], "BUY", qty, strategy=self.name)]
+        return []
 
 STRATEGY_REGISTRY["my_strategy"] = MyStrategy   # one registry line
 
-cfg = ExampleEquityConfig(INTERVAL="1d", MANAGE_INTERVAL="1d")
+cfg = ExampleEquityConfig()
 bt = Backtester(cfg, MyStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
                 data_handler=SyntheticDataHandler())
 trades = bt.run_backtest()
@@ -65,19 +75,21 @@ with no fork.
 
 ## 2. Add a data source
 
-Implement `DataSourceProtocol.get_historical_data(...) -> DataFrame` and hand it
-to the backtester (or a venue); the engine stays deterministic as long as bars
-are adjusted + bar-driven.
+Implement the subscription-based `DataSourceProtocol` (`get_data(subscription,
+start, end) -> DataFrame`) and hand it to the backtester (or a venue); the
+engine stays deterministic as long as bars are adjusted + bar-driven.
 
 ```bash
 uv run python - <<'PY'
 from quant.venue.base import DataSourceProtocol
-from quant.data import SyntheticDataHandler
+from quant.data import SyntheticDataHandler, Subscription
+from quant.instruments import EquityInstrument
 
 src = SyntheticDataHandler()
 assert isinstance(src, DataSourceProtocol)   # runtime-checkable
 
-df = src.get_historical_data("SPY", "2024-01-02", "2024-01-10", "1d")
+sub = Subscription(EquityInstrument("SPY", venue="backtest"), Datatype.BARS, "1d")
+df = src.get_data(sub, "2024-01-02", "2024-01-10")
 print("columns:", df.columns.tolist())       # Open/High/Low/Close/Volume
 print("rows:", len(df))
 PY
@@ -86,6 +98,52 @@ PY
 Weave it into a venue and an engine the same way the reference backtest does:
 `Backtester(..., data_handler=your_source)` and attach it as a venue's
 `data_source`.
+
+## 2b. Add a custom schedule (replaceable DetermineDue body)
+
+Declare a pure scheduling rule on the strategy config's `node_bodies` map; the
+engine wraps it into the pinned `DetermineDue` node contract. The rule is a pure
+function of (declared subscriptions, now, venue calendar, last-delivered
+state) — it may implement any uneven/non-calendar schedule but stays bar-driven
+(no data fetches, no wall-clock reads):
+
+```bash
+uv run python - <<'PY'
+from quant.core.engine import TradingEngine
+from quant.utils.strategy_config import BaseStrategyConfig
+
+class SessionMarks:
+    """Due at every 30-minute mark (uneven, non-calendar schedule)."""
+    def due(self, subscriptions, now, venue, last_delivered):
+        del venue, last_delivered
+        if now.minute % 30 == 0:
+            return list(subscriptions)
+        return []
+
+strategy.config = BaseStrategyConfig(
+    ..., node_bodies={"DetermineDue": SessionMarks()},
+)
+engine = TradingEngine(strategy, data_handler=...)
+# GateBySession stays pinned — the venue session gate still bounds the run.
+```
+
+## 2c. Add a data adapter (non-subscription data seam)
+
+Contribute data that is not bar-subscription shaped — a sentiment feed,
+economic calendar, or account snapshot — to the typed `Events` surface via a
+config-declared adapter (the ServeBars→ShapeEvents seam):
+
+```python
+class SentimentAdapter:
+    def adapt(self, events, portfolio) -> dict[str, pd.DataFrame]:
+        del events, portfolio
+        return {"sentiment": frame}   # readable via events.data("sentiment")
+
+strategy.config = BaseStrategyConfig(..., data_adapters=[SentimentAdapter()])
+```
+
+The same adapter body runs backtest and live and replays identically (it is a
+pure body of its node inputs).
 
 ## 3. Add a venue
 
