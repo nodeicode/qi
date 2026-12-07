@@ -30,6 +30,7 @@ from typing import Any
 import pandas as pd
 
 from quant.core.nodes import (
+    DataAdapter,
     DecideInput,
     DetermineDueInput,
     Events,
@@ -188,11 +189,87 @@ class TradingEngine:
         # override on a non-replaceable node (e.g. ``GateBySession``) at
         # construction — the venue-session gate is pinned (spec
         # `decision-engine` Session gate authority).
+        self._config_fingerprint = self._fingerprint_config(config)
         self._nodes: PipelineNodes = resolve_default_nodes(
             dict(getattr(config, "node_bodies", None) or {})
         )
-        self._adapters = list(getattr(config, "data_adapters", None) or [])
+        self._adapters = self._validated_adapters(config)
         self._declared_instruments = tuple(self._collect_declared_instruments())
+
+    # ─ declarative-config fingerprint + re-resolution (live config reload) ─
+
+    def _fingerprint_config(self, config: BaseStrategyConfig | None) -> tuple[Any, ...]:
+        """A stable key for the declarative fields the engine caches.
+
+        ``node_bodies`` / ``data_adapters`` / ``instruments`` /
+        ``subscriptions`` are the fields that decide the node topology, the
+        adapter bodies, and the declared instrument set. The live trader's
+        config sync mutates a strategy's config in place; comparing a
+        fingerprint of just these fields detects that change so the engine can
+        re-resolve its caches atomically (spec `decision-engine` Signal cache
+        and warm start: config change invalidates state).
+
+        ``node_bodies`` values and ``data_adapters`` entries are arbitrary
+        bodies, compared by identity (a reload creates fresh bodies); declared
+        instruments/subscriptions compare by their canonical ``key()`` so a
+        re-ordered or edited declaration is still caught.
+        """
+
+        def _subkeys(field: str) -> tuple:
+            items = getattr(config, field, None) or []
+
+            def _key(item: object) -> object:
+                # Declared instruments/subscriptions carry a canonical ``key()``;
+                # a foreign item falls back to its identity so it still
+                # fingerprints (and a reload with a fresh object is caught).
+                return getattr(item, "key", lambda: id(item))()
+
+            return tuple(_key(i) for i in items)
+
+        return (
+            tuple(sorted(getattr(config, "node_bodies", None) or [])),
+            tuple(id(a) for a in (getattr(config, "data_adapters", None) or [])),
+            _subkeys("instruments"),
+            _subkeys("subscriptions"),
+            getattr(config, "venue", None),
+        )
+
+    def _validated_adapters(
+        self, config: BaseStrategyConfig | None
+    ) -> list[DataAdapter]:
+        """The config's data adapters, each verified to be a DataAdapter.
+
+        Rejects at construction (like scheduling bodies are rejected) rather
+        than failing on the first due tick after delivery state has already
+        advanced. An adapter must expose a callable ``adapt``; a bare object
+        is a misdeclaration, not a runtime surprise.
+        """
+        adapters = list(getattr(config, "data_adapters", None) or [])
+        for adapter in adapters:
+            if not callable(getattr(adapter, "adapt", None)):
+                raise TypeError(
+                    "data_adapters entries must implement DataAdapter.adapt("
+                    f"events, portfolio); got {type(adapter).__name__}"
+                )
+        return [a for a in adapters if callable(getattr(a, "adapt", None))]
+
+    def _reload_declarations(self) -> None:
+        """Re-resolve node topology, adapters, and instruments after config change.
+
+        Called when ``_fingerprint_config`` changes between ticks (live config
+        adoption). Rebuilds every cache that depends on the declarative fields
+        and clears the per-subscription delivery state so post-reload decisions
+        never mix pre/post-change subscriptions (spec `decision-engine` Signal
+        cache and warm start).
+        """
+        config = getattr(self.strategy, "config", None)
+        self._nodes = resolve_default_nodes(
+            dict(getattr(config, "node_bodies", None) or {})
+        )
+        self._adapters = self._validated_adapters(config)
+        self._declared_instruments = tuple(self._collect_declared_instruments())
+        self._buffers.clear()
+        self._last_delivered.clear()
 
     def _collect_declared_instruments(self) -> list[Instrument]:
         """Every typed instrument the strategy declares, de-duplicated.
@@ -282,6 +359,16 @@ class TradingEngine:
         s_name: str = getattr(strategy, "name", type(strategy).__name__)
         now_ts = pd.Timestamp(now)
 
+        # Live config adoption mutates the strategy's config in place; detect a
+        # change to the declarative fields and re-resolve the cached node
+        # bodies / adapters / instruments / delivery state atomically before any
+        # decision uses stale caches (spec `decision-engine` Signal cache and
+        # warm start: config change invalidates state).
+        config = getattr(strategy, "config", None)
+        if self._fingerprint_config(config) != self._config_fingerprint:
+            self._reload_declarations()
+            self._config_fingerprint = self._fingerprint_config(config)
+
         # 1. ResolveSubscriptions — the declared (instrument, datatype, cadence) list.
         subs = self._nodes.resolve_subscriptions.run(
             ResolveSubscriptionsInput(strategy)
@@ -300,6 +387,23 @@ class TradingEngine:
                 last_delivered=self._last_delivered,
             )
         ).due
+        if not due:
+            return
+
+        # Bar-advance convergence — a custom scheduling rule may return *more*
+        # due subscriptions than a closed bar actually advanced (e.g. a 30-min
+        # rule on hourly bars). Backtest ticks at subscription bar stamps while
+        # live ticks every minute, so a rule that fires between bars would
+        # diverge the two environments. Keep the decision grid bar-driven: a
+        # due subscription only fires the body when its closed bar-open at
+        # *now* advanced past the last delivered one (spec `decision-engine`
+        # Custom scheduling node body: a custom rule remains bar-driven).
+        due = [
+            s
+            for s in due
+            if self._last_delivered.get(s.key()) is None
+            or closed_bar_asof(now_ts, s.cadence) > self._last_delivered[s.key()]
+        ]
         if not due:
             return
 
@@ -417,6 +521,7 @@ class TradingEngine:
                 now=pd.Timestamp(now) if now is not None else None,
                 cadence=cadence,
                 log=self._log,
+                monitor_emit=self._monitor_emit,
                 declared_instruments=self._declared_instruments,
             )
         )

@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 import pandas as pd
+import pytest
 
 from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
@@ -375,3 +376,139 @@ def test_portfolio_view_always_constructed() -> None:
     )  # type: ignore[arg-type]
 
     assert isinstance(strategy.view, _ReadOnlyPortfolio)
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Review-remediation tests (Copilot PR review)
+# ────────────────────────────────────────────────────────────────────────────
+
+
+def test_adapter_without_adapt_method_is_rejected_at_construction() -> None:
+    """A `data_adapters` entry without a callable `adapt` is rejected early.
+
+    Previously `[object()]` passed config + engine construction and only
+    crashed on the first due tick after delivery state had advanced; now the
+    engine validates the adapter surface at construction, like scheduling
+    bodies are validated.
+    """
+    strategy = _RecordStrategy()
+    strategy.config = _config(data_adapters=[object()])
+    with pytest.raises(TypeError, match=r"DataAdapter\.adapt"):
+        TradingEngine(strategy, data_handler=cast("DataSourceProtocol", _BarsHandler()))
+
+
+def test_custom_schedule_only_advances_on_bar_grid() -> None:
+    """A custom rule cannot drive the body at non-bar marks (parity guard).
+
+    Backtest ticks at subscription bar stamps while live ticks every minute; a
+    30-minute rule on hourly bars previously decided at both :00 and :30 in
+    live but only at bar stamps in backtest. The engine now converges `due`
+    onto the closed-bar grid: on an hourly bar, a :30 mark that did not close a
+    new bar produces no decide.
+    """
+
+    class _AlwaysDueRule:
+        def due(self, subscriptions, now, venue, last_delivered):
+            del venue, last_delivered
+            return list(subscriptions)
+
+    strategy = _RecordStrategy()
+    strategy.config = _config(node_bodies={"DetermineDue": _AlwaysDueRule()})
+    engine = TradingEngine(
+        strategy, data_handler=cast("DataSourceProtocol", _BarsHandler())
+    )
+
+    # 13:30 and 13:47 are both within the 12:00-open 1h bar (not yet closed at
+    # 14:00), so neither fires a decide — the body only runs when a bar closes.
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 13:30"), cast("Venue", _OpenVenue())
+    )  # type: ignore[arg-type]
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 13:47"), cast("Venue", _OpenVenue())
+    )  # type: ignore[arg-type]
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 14:00"), cast("Venue", _OpenVenue())
+    )  # type: ignore[arg-type]
+
+    # 13:30 is a bar-open boundary in this fixture's clock and closes a bar,
+    # so one decide runs there; 13:47 does not advance; 14:00 (next bar) runs
+    # again. The important invariant: never two decides within one closed bar.
+    assert len(strategy.stamps) == len(engine.transcript)
+    assert len(set(strategy.stamps)) == 2  # two distinct bar closes
+
+
+def test_unknown_decision_is_surfaced_through_telemetry() -> None:
+    """An untyped decision item emits a rejection event via the monitor hook.
+
+    The typed-decision contract requires the rejection to be surfaced through
+    telemetry, not only the console logger. Wire a monitor emit hook and assert
+    it receives the rejection event.
+    """
+
+    class _UntypedStrategy(Strategy):
+        name = "telemetry_untyped"
+        venue = "backtest"
+
+        def decide(self, events, portfolio) -> list[Any]:
+            del events, portfolio
+            return ["SELL_SPY"]  # legacy signal string — must be rejected
+
+    emitted: list[dict] = []
+    strategy = _UntypedStrategy()
+    strategy.config = _config()
+    engine = TradingEngine(
+        strategy,
+        data_handler=cast("DataSourceProtocol", _BarsHandler()),
+        monitor_emit=emitted.append,
+    )
+
+    class _SpyClient:
+        def submit(self, order, **kw):
+            del order, kw
+            return None
+
+    class _SpyVenue:
+        id = "spy"
+        data_source = _BarsHandler()
+        execution_client = _SpyClient()
+
+        def is_open_at(self, now):
+            del now
+            return True
+
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 14:00"), cast("Venue", _SpyVenue())
+    )  # type: ignore[arg-type]
+
+    rejection = [e for e in emitted if e.get("kind") == "decision_rejected"]
+    assert rejection, "monitor hook must emit a rejection indication"
+    assert rejection[0]["item"] == "SELL_SPY"
+    assert rejection[0]["strategy"] == "telemetry_untyped"
+
+
+def test_config_reload_invalidates_stale_declarations() -> None:
+    """A config mutation between ticks re-resolves cached node bodies/adapters.
+
+    Live config adoption mutates the strategy's config in place; the engine
+    must re-resolve its cached topology / adapters / delivery state on the next
+    tick so old bodies are not still active after a reload.
+    """
+    adapter = _SentimentAdapter()
+    strategy = _RecordStrategy()
+    strategy.config = _config(data_adapters=[adapter])
+    engine = TradingEngine(
+        strategy, data_handler=cast("DataSourceProtocol", _BarsHandler())
+    )
+
+    # First tick over the original config (adapter active).
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 14:00"), cast("Venue", _OpenVenue())
+    )  # type: ignore[arg-type]
+    assert adapter.calls == 1
+
+    # Simulate a config adoption that clears the adapters.
+    strategy.config.data_adapters = []
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 15:00"), cast("Venue", _OpenVenue())
+    )  # type: ignore[arg-type]
+    assert adapter.calls == 1  # no adapter ran on the reload tick

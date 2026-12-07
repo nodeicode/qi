@@ -254,6 +254,7 @@ class SubmitInput:
     now: pd.Timestamp | None
     cadence: str | None
     log: logging.Logger
+    monitor_emit: MonitorEmit | None
     #: Strategy-declared typed instruments, resolved once by the engine and
     #: threaded in so exit-to-order resolution never re-derives them.
     declared_instruments: tuple[Instrument, ...]
@@ -547,6 +548,18 @@ class SubmitDecisionsNode:
                     getattr(inputs.strategy, "name", "?"),
                     item,
                 )
+                # Surface the rejection through telemetry too, so live
+                # monitoring can detect invalid author output (not just the
+                # console/file logger). DecideNode's timing event carries no
+                # rejection detail, so emit a dedicated event here.
+                if inputs.monitor_emit is not None:
+                    inputs.monitor_emit(
+                        {
+                            "kind": "decision_rejected",
+                            "strategy": getattr(inputs.strategy, "name", "?"),
+                            "item": str(item),
+                        }
+                    )
                 fills.append(None)
                 continue
             fills.append(submit(order, now=inputs.now, cadence=inputs.cadence))
@@ -578,7 +591,12 @@ class TranscriptNode:
     name = "Transcript"
 
     def run(self, inputs: TranscriptInput) -> TranscriptOutput:
-        return TranscriptOutput(transcript=[*inputs.transcript, inputs.record])
+        # Append in place (and return the same list) so a long run stays
+        # amortized O(1) per tick and callers holding the engine's transcript
+        # list keep seeing new records — copying ``[*old, record]`` each tick
+        # would be O(n) per tick, O(n^2) over a run.
+        inputs.transcript.append(inputs.record)
+        return TranscriptOutput(transcript=inputs.transcript)
 
 
 # ────────────────────────────────────────────────────────────────────────────
