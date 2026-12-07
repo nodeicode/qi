@@ -195,6 +195,7 @@ class TradingEngine:
         )
         self._adapters = self._validated_adapters(config)
         self._declared_instruments = tuple(self._collect_declared_instruments())
+        self._validate_distinct_subscriptions()
 
     # ─ declarative-config fingerprint + re-resolution (live config reload) ─
 
@@ -232,6 +233,9 @@ class TradingEngine:
             _subkeys("instruments"),
             _subkeys("subscriptions"),
             getattr(config, "venue", None),
+            # BARS_LOOKBACK_DAYS controls the served window; changing it must
+            # re-resolve so the author reads the new lookback, not a stale one.
+            getattr(config, "BARS_LOOKBACK_DAYS", None),
         )
 
     def _validated_adapters(
@@ -253,23 +257,60 @@ class TradingEngine:
                 )
         return [a for a in adapters if callable(getattr(a, "adapt", None))]
 
+    def _validate_distinct_subscriptions(self) -> None:
+        """Reject two declared subscriptions on the same symbol.
+
+        The author surface reads bars by symbol (``Events.bars(symbol)``), so
+        two different cadences on one symbol would silently collapse into a
+        single frame and the author body could never see both (spec
+        `decision-engine` Typed decision seam / Bar-driven scheduling). A clear
+        construction-time error beats silently dropping one cadence's data.
+        """
+        by_symbol: dict[str, str] = {}
+        for sub in self._nodes.resolve_subscriptions.run(
+            ResolveSubscriptionsInput(self.strategy)
+        ).subscriptions:
+            symbol = sub.instrument.symbol
+            prev = by_symbol.get(symbol)
+            if prev is not None and prev != sub.cadence:
+                raise ValueError(
+                    f"Strategy {getattr(self.strategy, 'name', '?')!r} declares "
+                    f"two subscriptions on symbol {symbol!r} ({prev} and "
+                    f"{sub.cadence}) — the author surface keys bars by symbol "
+                    "and could never read both cadences; use one cadence per "
+                    "symbol."
+                )
+            by_symbol[symbol] = sub.cadence
+
     def _reload_declarations(self) -> None:
         """Re-resolve node topology, adapters, and instruments after config change.
 
         Called when ``_fingerprint_config`` changes between ticks (live config
-        adoption). Rebuilds every cache that depends on the declarative fields
-        and clears the per-subscription delivery state so post-reload decisions
-        never mix pre/post-change subscriptions (spec `decision-engine` Signal
-        cache and warm start).
+        adoption). Rebuilds every cache that depends on the declarative fields,
+        refreshes the author-body lookback from the current config, and prunes
+        the per-subscription delivery state to the newly declared subscriptions
+        (dropping keys that are no longer declared). Delivery for a subscription
+        that survives the reload is preserved so its bars are not re-presented
+        as new history (spec `decision-engine` Signal cache and warm start).
         """
         config = getattr(self.strategy, "config", None)
+        self._lookback_days = int(getattr(config, "BARS_LOOKBACK_DAYS", 120))
         self._nodes = resolve_default_nodes(
             dict(getattr(config, "node_bodies", None) or {})
         )
         self._adapters = self._validated_adapters(config)
         self._declared_instruments = tuple(self._collect_declared_instruments())
-        self._buffers.clear()
-        self._last_delivered.clear()
+        self._validate_distinct_subscriptions()
+        declared_keys = {
+            sub.key()
+            for sub in self._nodes.resolve_subscriptions.run(
+                ResolveSubscriptionsInput(self.strategy)
+            ).subscriptions
+        }
+        for key in list(self._buffers):
+            if key not in declared_keys:
+                self._buffers.pop(key, None)
+                self._last_delivered.pop(key, None)
 
     def _collect_declared_instruments(self) -> list[Instrument]:
         """Every typed instrument the strategy declares, de-duplicated.
@@ -458,7 +499,7 @@ class TradingEngine:
                 strategy_name=s_name,
             )
         )
-        decisions: list[Any] = decided.decisions
+        decisions: list[Order | ExitIntent] = decided.decisions
 
         # 7. SubmitDecisions — submit to the venue, report fills.
         cadence = due[0].cadence if hasattr(due[0], "cadence") else "1h"

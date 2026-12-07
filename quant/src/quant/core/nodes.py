@@ -287,10 +287,17 @@ class SchedulingRule(Protocol):
     """A strategy-declared ``DetermineDue`` body (custom scheduling rule).
 
     A pure function of (declared subscriptions, now, venue calendar,
-    last-delivered state) that decides which subscriptions advanced on this
-    tick — including uneven or non-calendar schedules such as session-open
-    plus fixed intraday marks. Stays bar-driven: it must not fetch data, read
-    wall-clock time, or run ad-hoc clocks on the decision path.
+    last-delivered state) that decides *which* subscriptions are candidates
+    on this tick. A custom rule may implement an uneven/non-calendar
+    cadence (e.g. session-open plus fixed marks), but the engine still
+    converges its candidates onto the closed-bar grid: a subscription only
+    fires the author body when a bar of its declared cadence actually closed
+    since the last delivery (same bar-driven invariant as the default — see
+    `TradingEngine.process_strategy`). So a rule cannot be *finer* than the
+    subscription's cadence; choose the subscription cadence to match the
+    marks you want (a 30-minute rule needs a 30-minute subscription, not an
+    hourly one). Stays bar-driven: no data fetches, no wall-clock reads, no
+    ad-hoc clocks on the decision path.
     """
 
     def due(

@@ -512,3 +512,43 @@ def test_config_reload_invalidates_stale_declarations() -> None:
         strategy, pd.Timestamp("2024-01-02 15:00"), cast("Venue", _OpenVenue())
     )  # type: ignore[arg-type]
     assert adapter.calls == 1  # no adapter ran on the reload tick
+
+
+def test_same_symbol_multi_cadence_is_rejected_at_construction() -> None:
+    """Two subscriptions on one symbol are rejected (author surface keys by symbol).
+
+    Subtle Reviewer W1: `Events.bars(symbol)` returns one frame per symbol, so
+    two cadences on one symbol would silently collapse; a clear construction-time
+    error beats dropping one cadence's data.
+    """
+    aapl = EquityInstrument(symbol="AAPL", venue="backtest")
+    strategy = _RecordStrategy()
+    strategy.config = _config(
+        instruments=[_SPY, aapl],
+        subscriptions=[
+            Subscription(_SPY, Datatype.BARS, "1h"),
+            Subscription(_SPY, Datatype.BARS, "1d"),
+        ],
+    )
+    with pytest.raises(ValueError, match=r"two subscriptions on symbol.*SPY"):
+        TradingEngine(strategy, data_handler=cast("DataSourceProtocol", _BarsHandler()))
+
+
+def test_config_reload_refreshes_lookback_days() -> None:
+    """A live reload that changes BARS_LOOKBACK_DAYS takes effect immediately.
+
+    Reviewer W3: lookback was captured once at construction and stale after a
+    reload; `_reload_declarations` now re-reads it from the adopted config.
+    """
+    strategy = _RecordStrategy()
+    strategy.config = _config(BARS_LOOKBACK_DAYS=120)
+    engine = TradingEngine(
+        strategy, data_handler=cast("DataSourceProtocol", _BarsHandler())
+    )
+    assert engine._lookback_days == 120
+
+    strategy.config.BARS_LOOKBACK_DAYS = 45
+    engine.process_strategy(
+        strategy, pd.Timestamp("2024-01-02 14:00"), cast("Venue", _OpenVenue())
+    )  # type: ignore[arg-type]
+    assert engine._lookback_days == 45
