@@ -305,4 +305,7 @@ class TestEventsDueOnly:
         assert isinstance(lone, pd.DataFrame)
         spy_frame = events.bars("SPY")
         assert isinstance(spy_frame, pd.DataFrame) and not spy_frame.empty
-        assert events.bars("AAPL") is None  # non-due subscription -> None
+        # Typed decision seam (spec `decision-engine`): a non-advanced
+        # subscription reads as an empty frame, never None.
+        assert isinstance(events.bars("AAPL"), pd.DataFrame)
+        assert events.bars("AAPL").empty
