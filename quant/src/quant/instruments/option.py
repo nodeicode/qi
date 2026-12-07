@@ -1,4 +1,9 @@
-"""Option instrument — representable in v1, accounting deferred (D14).
+"""Option instrument — representable in v1, accounting deferred.
+
+Options are fully typed (their own instrument type a strategy can hold) so
+they are representable today, but their accounting and execution semantics are
+not yet implemented; that deferral is explicit so strategies can name options
+without implying live P&L support yet.
 
 An option's ``underlying`` points at another ``Instrument``; pointing it at a
 ``FutureInstrument`` yields an option-on-futures with no extra type or casing.

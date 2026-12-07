@@ -1,4 +1,4 @@
-# Portfolio — `quant.portfolio` (spec `portfolio`, design D4)
+# Portfolio — `quant.portfolio` (spec `portfolio`)
 
 The v1 portfolio surface is deliberately small and research-first: one
 `Position` state machine per (venue, symbol) driven only by fills, and one
@@ -14,6 +14,11 @@ construction — no forks.
    `opened -> adjusting -> closed` exclusively via `Position.apply(fill)` /
    `Portfolio.apply_fill(fill)`. Nothing on a position is changed by side
    effects; any code that writes a position field directly is a bug.
+
+   The engine hands the author body a read-only view (`portfolio.read_only()`)
+   — every read surface (equity, exposure, open positions, metrics) but no
+   mutator — so a strategy can size/exits against its positions but never
+   mutate state through the injected object (fills stay venue-owned).
 2. **Positions are keyed by `(venue, symbol)`.** Two positions on the same
    instrument at different venues are distinct objects. A typed
    `quant.instruments.Instrument` keeps the key source of truth; ticker strings

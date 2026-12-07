@@ -1,4 +1,4 @@
-# Runtime config — `quant.config` (spec `runtime-config`, design D6)
+# Runtime config — `quant.config` (spec `runtime-config`)
 
 Live configuration is a **passive, version-checked poll** with pluggable
 backends. Local env/file are the defaults so the SDK runs with zero AWS; SSM

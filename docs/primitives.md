@@ -1,8 +1,8 @@
-# Primitives — the counted index (design D11)
+# Primitives — the counted index
 
 Qi exposes a **closed, counted set of 8 primitives**. It is an editorial
-reduction, not a vocabulary: membership is derived by test, not vibes (D11),
-and numbering is for counting/indexing, never ranking.
+reduction, not a vocabulary: membership is derived by test, not taste, and
+numbering is for counting/indexing, never ranking.
 
 **Derivation** (why a thing is a primitive):
 
@@ -12,7 +12,7 @@ and numbering is for counting/indexing, never ranking.
 - **universal-seam** — every strategy touches this regardless of venue/asset
   (data, execution, config, observability).
 
-**Tier** (replaceability, D13 — decided by how Qi is used):
+**Tier** (replaceability — decided by how Qi is used):
 
 - **pinned** — the spine: engine decisions, portfolio/position accounting,
   instrument-ontology root rules;
@@ -48,9 +48,8 @@ replaceable; **port** members are replaced behind per-port conformance suites
 backtest and live roots. A replacement that passes its port's suite in both
 roots is parity-safe; one that does not must not paper/live a run.
 
-This index is mirrored in root `AGENTS.md` and in the OpenSpec design's D11;
-keep all three in sync when the set changes (membership is derived by test, so
-a change starts there).
+This index is mirrored in root `AGENTS.md`; keep the two in sync when the set
+changes (membership is derived by test, so a change starts there).
 
 ## Add-on channel on the traded primitives
 
