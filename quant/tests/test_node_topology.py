@@ -40,7 +40,7 @@ def test_node_order_is_the_pinned_arrow_list() -> None:
         "ResolveSubscriptions",
         "DetermineDue",
         "GateBySession",
-        "ServeBars",
+        "ServeData",
         "ShapeEvents",
         "Decide",
         "SubmitDecisions",

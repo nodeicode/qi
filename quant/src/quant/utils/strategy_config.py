@@ -83,7 +83,7 @@ class BaseStrategyConfig:
     #: construction: the venue-session gate is pinned and never
     #: strategy-selectable.
     node_bodies: dict = field(default_factory=dict)
-    #: Strategy-declared data adapters contributed at the ServeBars→ShapeEvents
+    #: Strategy-declared data adapters contributed at the ServeData→ShapeEvents
     #: seam (spec `decision-engine` Non-subscription data adapter seam). Each is
     #: a ``quant.core.nodes.DataAdapter``-compatible body run identically in
     #: backtest and live.

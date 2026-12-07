@@ -45,7 +45,7 @@ flowchart TB
         end
 
         subgraph STEP3["3. Serve + Shape"]
-            SB["ServeBars (closed adjusted bars)"]
+            SB["ServeData (closed adjusted bars)"]
             SE["ShapeEvents (typed events + read-only portfolio)"]
             SB --> SE
         end
@@ -85,7 +85,7 @@ typed node pipeline; anything environment-specific lives on the venue.
 1. ResolveSubscriptions   declared (instrument, datatype, cadence) list
 2. DetermineDue           cadence-advanced (or custom-rule) due subscriptions
 3. GateBySession          venue session calendar gates intraday bars (pinned)
-4. ServeBars              closed adjusted bars via get_data(subscription, ...)
+4. ServeData              closed adjusted bars via get_data(subscription, ...)
 5. ShapeEvents            typed Events + injected read-only portfolio
 6. Decide                 strategy.decide(events, portfolio)  [author body]
 7. SubmitDecisions        typed Order/ExitIntent → execution client
@@ -121,10 +121,10 @@ decision path.
 
 The decision path is a typed, acyclic **node pipeline** (`quant.core.nodes`)
 in pinned `NODE_ORDER` — ResolveSubscriptions → DetermineDue → GateBySession →
-ServeBars → ShapeEvents → decide → SubmitDecisions → Transcript —
+ServeData → ShapeEvents → decide → SubmitDecisions → Transcript —
 topologically identical in backtest and live (parity is the arrows). Only the
 *bodies* of the replaceable nodes are strategy-selectable: `DetermineDue`
-custom scheduling rules and data adapters at the ServeBars→ShapeEvents seam;
+custom scheduling rules and data adapters at the ServeData→ShapeEvents seam;
 the venue-session gate (`GateBySession`) is pinned and never replaceable. The
 strategy's config declares node overrides via `node_bodies` (custom
 scheduling) and `data_adapters` (non-subscription feeds).
@@ -133,7 +133,7 @@ scheduling) and `data_adapters` (non-subscription feeds).
 - **`ResolveSubscriptionsNode`** — the strategy's declared `(instrument, datatype, cadence)` list
 - **`DetermineDueNode` / `SchedulingRuleNode`** — cadence-advanced (or custom-rule) due subscriptions
 - **`GateBySessionNode`** (pinned) — venue session calendar gates intraday bars; daily bars always run
-- **`ServeBarsNode`** — serves closed adjusted bars through `get_data(subscription, start, end)`
+- **`ServeDataNode`** — serves closed adjusted bars through `get_data(subscription, start, end)`
 - **`ShapeEventsNode`** — typed `Events` + the injected read-only portfolio (always constructed)
 - **`DecideNode`** — the author body `strategy.decide(events, portfolio)` inside the `DECIDE` span
 - **`SubmitDecisionsNode`** — submits typed `Order`/`ExitIntent`; loud-rejects untyped items

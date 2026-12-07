@@ -131,7 +131,7 @@ engine = TradingEngine(strategy, data_handler=...)
 
 Contribute data that is not bar-subscription shaped — a sentiment feed,
 economic calendar, or account snapshot — to the typed `Events` surface via a
-config-declared adapter (the ServeBars→ShapeEvents seam):
+config-declared adapter (the ServeData→ShapeEvents seam):
 
 ```python
 class SentimentAdapter:

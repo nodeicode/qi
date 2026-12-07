@@ -92,7 +92,7 @@ THEN the divergence is attributable to the venue execution client (fill simulati
 All trading decisions MUST flow through `process_strategy(strategy, now,
 venue)` — the `executor: ExecutorProtocol` parameter becomes the venue.
 The reshaped loop is a typed, acyclic node pipeline in pinned order:
-`ResolveSubscriptions` → `DetermineDue` → `GateBySession` → `ServeBars` →
+`ResolveSubscriptions` → `DetermineDue` → `GateBySession` → `ServeData` →
 `ShapeEvents` → author body `decide(events, portfolio)` →
 `SubmitDecisions` → transcript. It resolves the declared subscriptions,
 serves closed bars from `self._buffers` (backtest replay or live
@@ -279,7 +279,7 @@ THEN `DECIDE` and submission spans are recorded through the shared telemetry pri
 
 The engine's decision path MUST be decomposed into named nodes with typed
 Input/Output contracts, executed in a fixed acyclic order
-(ResolveSubscriptions, DetermineDue, GateBySession, ServeBars, ShapeEvents,
+(ResolveSubscriptions, DetermineDue, GateBySession, ServeData, ShapeEvents,
 author body, SubmitDecisions, transcript). The topology — node order and
 connections — MUST be pinned and identical in backtest and live. A strategy
 MAY replace the body of a replaceable node; it MUST NOT reorder nodes, add

@@ -16,7 +16,7 @@ existing positions for exits and generates entries. The engine
 > **Architecture note:** All trading decisions flow through `TradingEngine`
 > (backtest and live instantiate one engine per strategy). The engine runs the
 > typed node pipeline — ResolveSubscriptions → DetermineDue → GateBySession →
-> ServeBars → ShapeEvents → your `decide` → SubmitDecisions → Transcript — so
+> ServeData → ShapeEvents → your `decide` → SubmitDecisions → Transcript — so
 > your strategy never needs to know whether it is running live or in backtest.
 > See [`quant/core/README.md`](../core/README.md) for the full pipeline
 > diagram.
@@ -73,7 +73,7 @@ strategy, per cycle (live) or per bar (backtest), over the node pipeline:
 1. ResolveSubscriptions   declared (instrument, datatype, cadence) list
 2. DetermineDue           cadence-advanced (or custom-rule) due subscriptions
 3. GateBySession          venue session calendar (pinned, non-replaceable)
-4. ServeBars              closed adjusted bars via get_data(subscription, ...)
+4. ServeData              closed adjusted bars via get_data(subscription, ...)
 5. ShapeEvents            typed Events + injected read-only portfolio
 6. Decide                 YOUR strategy.decide(events, portfolio)
 7. SubmitDecisions        typed Order/ExitIntent → venue execution client

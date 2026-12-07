@@ -5,10 +5,10 @@ environments drive: the class name, import path, and public entry points
 (``process_strategy(strategy, now, venue)`` and ``warmup(now)``) are
 unchanged. Its decision path is a typed, acyclic **node pipeline**
 (``quant.core.nodes``) in pinned order — ResolveSubscriptions → DetermineDue
-→ GateBySession → ServeBars → ShapeEvents → decide → SubmitDecisions →
+→ GateBySession → ServeData → ShapeEvents → decide → SubmitDecisions →
 Transcript — topologically identical in backtest and live (parity is the
 arrows). Only the *bodies* of the replaceable nodes (``DetermineDue`` custom
-scheduling, data adapters at the ServeBars→ShapeEvents seam) are
+scheduling, data adapters at the ServeData→ShapeEvents seam) are
 strategy-selectable; the venue-session gate is pinned and never replaceable.
 
 The engine resolves the strategy's declared subscriptions, serves closed
@@ -37,7 +37,7 @@ from quant.core.nodes import (
     GateInput,
     PipelineNodes,
     ResolveSubscriptionsInput,
-    ServeBarsInput,
+    ServeDataInput,
     ShapeEventsInput,
     SubmitInput,
     TranscriptInput,
@@ -162,7 +162,7 @@ class TradingEngine:
         # Data handler fulfilling ``get_data(subscription, ...)`` (live
         # AlpacaDataHandler, or the seeded BacktestDataHandler in backtest).
         # ``None`` is a real mode: bars then come from the venue's own
-        # ``data_source`` (the ServeBars node falls back per-tick).
+        # ``data_source`` (the ServeData node falls back per-tick).
         self.data_handler = data_handler
         self._monitor_emit = monitor_emit
         self._log = logging.getLogger(
@@ -457,11 +457,12 @@ class TradingEngine:
         if not due:
             return
 
-        # 4. ServeBars — serve the due subscriptions' closed adjusted bars
-        # into the per-subscription buffers; non-due subscriptions keep their
-        # last served frame.
-        served = self._nodes.serve_bars.run(
-            ServeBarsInput(
+        # 4. ServeData — serve the due subscriptions' data windows (bars
+        # today; any datatype on the subscription port) into the
+        # per-subscription buffers; non-due subscriptions keep their last
+        # served frame.
+        served = self._nodes.serve_data.run(
+            ServeDataInput(
                 subscriptions=due,
                 now=now_ts,
                 venue=venue,

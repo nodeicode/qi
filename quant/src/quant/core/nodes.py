@@ -5,7 +5,7 @@ The engine's decision path is a fixed sequence of named nodes with typed
 byte-for-byte by backtest and live. The topology — the arrows — is frozen
 (``NODE_ORDER``); only the *bodies* of the replaceable nodes are
 strategy-selectable: ``DetermineDue`` (custom scheduling) and the data
-adapters at the ``ServeBars`` → ``ShapeEvents`` seam. ``GateBySession`` is
+adapters at the ``ServeData`` → ``ShapeEvents`` seam. ``GateBySession`` is
 pinned: the venue's session calendar is never strategy-replaceable.
 
 Every frame in this module is a frozen dataclass with concrete fields — no
@@ -65,7 +65,7 @@ NODE_ORDER: tuple[str, ...] = (
     "ResolveSubscriptions",
     "DetermineDue",
     "GateBySession",
-    "ServeBars",
+    "ServeData",
     "ShapeEvents",
     "Decide",
     "SubmitDecisions",
@@ -199,7 +199,7 @@ class GateOutput:
 
 
 @dataclass(frozen=True)
-class ServeBarsInput:
+class ServeDataInput:
     subscriptions: list[Subscription]  # the due subscriptions to serve
     now: pd.Timestamp
     venue: Venue
@@ -211,7 +211,7 @@ class ServeBarsInput:
 
 
 @dataclass(frozen=True)
-class ServeBarsOutput:
+class ServeDataOutput:
     buffers: dict[tuple, pd.DataFrame]
     last_delivered: dict[tuple, pd.Timestamp]
     by_symbol: dict[str, pd.DataFrame]
@@ -389,19 +389,22 @@ class GateBySessionNode:
         return GateOutput(due=due)
 
 
-class ServeBarsNode:
-    """Default body: serve each due subscription's closed adjusted bars.
+class ServeDataNode:
+    """Default body: serve each due subscription's data window.
 
-    Reads through the venue's wired data source (or the engine's handler)
-    ``get_data(subscription, start, end)``; out-of-range/empty windows return
-    an empty frame without raising. Returns the updated per-subscription
-    buffers, the advanced last-delivered map, and the due frames keyed by
-    symbol for the author surface.
+    "Data" is the generic port term — a subscription is
+    ``(instrument, datatype, cadence)`` and ``bars`` is only today's shipped
+    datatype (option quotes and other feeds slot in without renaming this
+    node). Reads through the venue's wired data source (or the engine's
+    handler) ``get_data(subscription, start, end)``; out-of-range/empty
+    windows return an empty frame without raising. Returns the updated
+    per-subscription buffers, the advanced last-delivered map, and the due
+    frames keyed by symbol for the author surface.
     """
 
-    name = "ServeBars"
+    name = "ServeData"
 
-    def run(self, inputs: ServeBarsInput) -> ServeBarsOutput:
+    def run(self, inputs: ServeDataInput) -> ServeDataOutput:
         buffers = dict(inputs.buffers)
         last_delivered = dict(inputs.last_delivered)
         by_symbol: dict[str, pd.DataFrame] = {}
@@ -420,7 +423,7 @@ class ServeBarsNode:
             last_delivered[key] = closed_bar_asof(inputs.now, sub.cadence)
             due_keys.append(key)
             by_symbol[sub.instrument.symbol] = frame
-        return ServeBarsOutput(
+        return ServeDataOutput(
             buffers=buffers,
             last_delivered=last_delivered,
             by_symbol=by_symbol,
@@ -624,7 +627,7 @@ class PipelineNodes:
     resolve_subscriptions: ResolveSubscriptionsNode
     determine_due: DetermineDueNode
     gate_by_session: GateBySessionNode
-    serve_bars: ServeBarsNode
+    serve_data: ServeDataNode
     shape_events: ShapeEventsNode
     decide: DecideNode
     submit_decisions: SubmitDecisionsNode
@@ -636,7 +639,7 @@ class PipelineNodes:
             "ResolveSubscriptions": self.resolve_subscriptions,
             "DetermineDue": self.determine_due,
             "GateBySession": self.gate_by_session,
-            "ServeBars": self.serve_bars,
+            "ServeData": self.serve_data,
             "ShapeEvents": self.shape_events,
             "Decide": self.decide,
             "SubmitDecisions": self.submit_decisions,
@@ -653,7 +656,7 @@ _DEFAULT_BODIES: dict[str, Any] = {
     "ResolveSubscriptions": ResolveSubscriptionsNode(),
     "DetermineDue": DetermineDueNode(),
     "GateBySession": GateBySessionNode(),
-    "ServeBars": ServeBarsNode(),
+    "ServeData": ServeDataNode(),
     "ShapeEvents": ShapeEventsNode(),
     "Decide": DecideNode(),
     "SubmitDecisions": SubmitDecisionsNode(),
@@ -766,7 +769,7 @@ def resolve_default_nodes(node_bodies: dict[str, Any]) -> PipelineNodes:
         resolve_subscriptions=bodies["ResolveSubscriptions"],
         determine_due=bodies["DetermineDue"],
         gate_by_session=bodies["GateBySession"],
-        serve_bars=bodies["ServeBars"],
+        serve_data=bodies["ServeData"],
         shape_events=bodies["ShapeEvents"],
         decide=bodies["Decide"],
         submit_decisions=bodies["SubmitDecisions"],
