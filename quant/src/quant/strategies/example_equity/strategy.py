@@ -9,9 +9,8 @@ profitability — it is a harness, not an edge.
 It is written against the declarative surface (spec `strategy-authoring`):
 declare the typed instrument, a ``bars`` subscription, and a venue, then
 implement the single author body ``decide(events, portfolio)`` which BOTH
-evaluates the portfolio's open positions for exits (the folded
-manage/evaluate_manage_exit role) and generates entries (the folded
-generate_signals + sizing role). The MA windows stay the legacy 10/30 and the
+evaluates the portfolio's open positions for exits and generates entries —
+both roles folded into the one author body. The MA windows stay the legacy 10/30 and the
 entry sizing keeps the ~0.95 buying-power fraction so the entry decision
 sequence reproduces the pre-change reference over the same synthetic fixture —
 now sized on the instrument (lot/price precision) against the injected,
@@ -27,7 +26,7 @@ import pandas as pd
 
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
-from quant.order import make_order
+from quant.order import Order, make_order
 from quant.strategies.base import ExitIntent, Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
@@ -114,16 +113,17 @@ class ExampleEquityStrategy(Strategy):
         super().__init__()  # validates the declared venue id at construction
 
     # ── author body ────────────────────────────────────────────────────────
-    def decide(self, events, portfolio) -> list:
+    def decide(self, events, portfolio) -> list[Order | ExitIntent]:
         """Single decision body: exits for open positions, then entries.
 
         ``events.bars(_SYMBOL)`` is the closed adjusted Close series for the
-        1h subscription; ``portfolio`` is the injected read-only portfolio
+        1h subscription (an empty frame when the symbol is not due this tick —
+        never ``None``); ``portfolio`` is the injected read-only portfolio
         holding this strategy's open positions. Returns a list of typed
         ``Order`` (entries) and ``ExitIntent`` (manage-pass exits) items.
         """
         bars = events.bars(_SYMBOL)
-        if bars is None or bars.empty:
+        if bars.empty:
             return []
         close = bars["Close"]
         fast = close.rolling(self.config.fast_window).mean()
@@ -134,7 +134,7 @@ class ExampleEquityStrategy(Strategy):
         instrument = self.config.instruments[0]
         out: list = []
 
-        # Manage pass — the folded manage_trade / evaluate_manage_exit role.
+        # Manage pass — evaluate the portfolio's open positions for exits.
         out += [
             ExitIntent(self.name, position=pos, reason="exit")
             for pos in portfolio.open_positions(self.name)
@@ -142,7 +142,7 @@ class ExampleEquityStrategy(Strategy):
             or _crossed(fast, slow, down=True)
         ]
 
-        # Signal pass — the folded generate_signals + sizing role.
+        # Signal pass — generate entries from the due bars, sized on the lot.
         if (
             _crossed(fast, slow, down=False)
             and len(portfolio.open_positions(self.name))

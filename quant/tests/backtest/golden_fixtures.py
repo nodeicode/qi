@@ -89,7 +89,8 @@ class GoldenEquityStrategy(Strategy):
 
     def decide(self, events, portfolio) -> list:
         bars = events.bars(TICKER)
-        if bars is None or bars.empty:
+        # Typed decision seam: a non-due symbol reads as an empty frame, never None.
+        if bars.empty:
             return []
         now = bars.index[-1]
         close = float(bars["Close"].iloc[-1])
