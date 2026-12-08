@@ -193,9 +193,10 @@ THEN it follows the canonical typed-`Order` schema (`quant/order.py`) shared wit
 The engine MUST call a single author body (`decide(events, portfolio)`) with
 stable contracts over typed data: manage steps consume only closed data of
 the declared cadence and the author evaluates the portfolio's existing open
-positions for exits (engine-side `evaluate_manage_exit`/`call_manage_trade`
-replaced by the author's exit intents), the author reads the framework risk
-fields (`STOP_LOSS_PERCENT`/`TAKE_PROFIT_PERCENT`/`MAX_HOLDING_MINUTES`/
+positions for exits — returning (since decisions are orders only) an
+opposite-side `Order` at the author-chosen quantity, never a separate exit
+type. The author reads the framework risk fields
+(`STOP_LOSS_PERCENT`/`TAKE_PROFIT_PERCENT`/`MAX_HOLDING_MINUTES`/
 `USE_TRAIL_LOSS`) from its config to drive those exits, features are the
 author's own computation, CLOSED positions (`quant/portfolio/*`
 `PositionState`) are never managed, and a pre-fill bar never triggers an
@@ -368,3 +369,37 @@ THEN it receives an empty DataFrame, not `None`
 GIVEN any decision tick
 WHEN `decide` receives its arguments
 THEN `portfolio` is a constructed read-only view, never `None`
+
+### Requirement: Decisions are orders only
+
+The author body MUST return only typed `Order` items (`decide ->
+list[Order]`); an exit or reduce is an ordinary `Order` with the opposite
+side, author-chosen quantity, and an optional `tag` reason. The
+`ExitIntent` type and the engine's exit translation (`exit_to_order`,
+`_instrument_for`, the `isinstance` dispatch in `SubmitDecisionsNode`)
+MUST be removed; the submit node forwards each decision item to the venue
+as-is.
+
+#### Scenario: Partial reduce is first-class
+GIVEN an open position of 10 shares
+WHEN the author body returns a SELL order for 4 shares
+THEN the fill reduces the open position to 6 shares (the portfolio's
+order-book reconciliation applies the reduce; no full-close-only path is
+consulted)
+
+#### Scenario: Full close is an order too
+GIVEN an open position of 10 shares
+WHEN the author body returns the opposite-side order at the full open quantity
+THEN the fill closes the position and records realized PnL via the normal fill path
+
+#### Scenario: Every decision is submitted as-is
+GIVEN the author body returns N typed Orders for a tick
+WHEN the tick is processed
+THEN the submit node sends exactly those N orders to the venue execution
+client with no type branching or rewriting
+
+#### Scenario: Seam has no union
+GIVEN the decision seam
+WHEN the author surface is inspected
+THEN `decide` returns `list[Order]` — no `Order | ExitIntent`, no `Any`
+items (the typing contract from the node-pipeline change is completed)
