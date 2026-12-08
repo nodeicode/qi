@@ -211,7 +211,6 @@ class Backtester(BaseBacktester):
             config=getattr(self.strategy, "config", self.config),
             ticker=self.ticker,
             logger=self.logger,
-            df_signals=self._df_manage,
             df_manage=self._df_manage,
             active_positions=[],
             trade_log=self.trade_log,
