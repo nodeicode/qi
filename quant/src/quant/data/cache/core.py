@@ -700,6 +700,28 @@ class ArrowIpcCache:
     ) -> bool:
         return not self.missing_ranges(key, start, end, outcomes=outcomes)
 
+    def coverage_envelope(
+        self, key: CacheKey
+    ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+        """Earliest/latest covered stamp for *key* (min/max of its cover segments).
+
+        Returns ``(None, None)`` when *key* has no coverage rows yet. This is the
+        public envelope accessor so dataset facades never reach into the
+        catalog connection/keying internals.
+        """
+        with self._connect() as conn:
+            key_id = self._key_id(conn, key, create=False)
+            if key_id is None:
+                return None, None
+            row = conn.execute(
+                "SELECT MIN(start_ns) AS start_ns, MAX(end_ns) AS end_ns "
+                "FROM coverage_segments WHERE key_id=?",
+                (key_id,),
+            ).fetchone()
+        if row["start_ns"] is None:
+            return None, None
+        return from_ns(int(row["start_ns"])), from_ns(int(row["end_ns"]))
+
     def _collect_active_span(
         self, key_id: int, start_ns: int, end_ns: int
     ) -> list[pa.Table] | None:
