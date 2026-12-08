@@ -1153,3 +1153,123 @@ class TestMemBarsFastPath:
             assert len(df) == 4, label
             assert df.index[0] == pd.Timestamp("2026-01-05 20:00")
             assert df.index[-1] == pd.Timestamp("2026-01-05 20:45"), label
+
+
+# ---------------------------------------------------------------------------
+# Live stream alignment owned by the data source (spec `data-access` delta)
+# ---------------------------------------------------------------------------
+
+
+class _FakeBarSource:
+    """Offline BarSource double: records (tickers, interval) per start.
+
+    Mirrors `AlpacaDataHandler.start_bar_stream(tickers, interval, ...)` so
+    `reconcile_streams` drives it through the real argument shape.
+    """
+
+    def __init__(self):
+        self.starts: list[tuple[tuple[str, ...], str]] = []
+        self.stops: int = 0
+
+    def start(self, tickers, interval="15m", **kwargs) -> None:
+        del kwargs
+        self.starts.append((tuple(tickers), interval))
+
+    def stop(self) -> None:
+        self.stops += 1
+
+
+def _subscription(symbol: str, cadence: str = "15m"):
+    """One bars Subscription for *symbol* at *cadence* (offline instrument)."""
+    from quant.data import Datatype, Subscription
+    from quant.instruments import EquityInstrument
+
+    return Subscription(
+        instrument=EquityInstrument(symbol=symbol, venue="backtest"),
+        datatype=Datatype.BARS,
+        cadence=cadence,
+    )
+
+
+def test_reconcile_streams_derives_union_and_dedups_symbols(
+    handler: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two strategies on the same symbol+cadence produce exactly one stream.
+
+    The data source derives (symbols, interval) from the subscription union —
+    symbol-level dedup — so SPY @ 15m declared twice starts one SPY stream.
+    """
+    fake = _FakeBarSource()
+    monkeypatch.setattr(handler, "start_bar_stream", fake.start)
+    monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
+
+    handler.reconcile_streams(
+        [_subscription("SPY", "15m"), _subscription("SPY", "15m")]
+    )
+
+    assert fake.starts == [(("SPY",), "15m")]  # one stream, dedup'd symbols
+
+
+def test_reconcile_streams_noop_when_basket_unchanged(
+    handler: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unchanged subscription union never restarts the stream."""
+    fake = _FakeBarSource()
+    monkeypatch.setattr(handler, "start_bar_stream", fake.start)
+    monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
+
+    handler.reconcile_streams([_subscription("SPY", "15m")])
+    handler.reconcile_streams([_subscription("SPY", "15m")])  # same basket
+
+    assert len(fake.starts) == 1  # no restart on the no-op diff
+    assert fake.stops == 1  # the fresh first reconcile's pre-start stop is the only one
+
+
+def test_reconcile_streams_restarts_when_symbol_added(
+    handler: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adding a new symbol to the union restarts the stream (stop + start)."""
+    fake = _FakeBarSource()
+    monkeypatch.setattr(handler, "start_bar_stream", fake.start)
+    monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
+
+    handler.reconcile_streams([_subscription("SPY", "15m")])
+    handler.reconcile_streams(
+        [_subscription("SPY", "15m"), _subscription("QQQ", "15m")]
+    )
+
+    # The changed diff stopped the old stream. Reconcile always stops before
+    # starting, so the fresh first reconcile is one no-op stop + one real stop.
+    assert fake.stops == 2
+    # Symbols are sorted within the union (SPY, QQQ -> alphabetical).
+    assert fake.starts == [(("SPY",), "15m"), (("QQQ", "SPY"), "15m")]
+
+
+def test_reconcile_streams_skips_unsupported_interval(
+    handler: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A basket with no aggregator-supported cadence starts no stream.
+
+    Daily-only declarations keep the REST/cache path authoritative (no ws).
+    """
+    fake = _FakeBarSource()
+    monkeypatch.setattr(handler, "start_bar_stream", fake.start)
+    monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
+
+    handler.reconcile_streams([_subscription("SPY", "1d")])
+
+    assert fake.starts == []  # 1d is not bucketable from a minute stream
+
+
+def test_stop_streams_is_idempotent(
+    handler: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stop_streams is harmless twice, and with nothing active."""
+    fake = _FakeBarSource()
+    monkeypatch.setattr(handler, "start_bar_stream", fake.start)
+    monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
+
+    handler.stop_streams()
+    handler.stop_streams()
+
+    assert fake.stops == 2  # each call delegates to the underlying stop

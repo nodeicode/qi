@@ -46,7 +46,7 @@ from quant.live.protocols import (
     LiveStrategyProtocol,
     is_live_position,
 )
-from quant.live.strategy_loader import load_strategies
+from quant.live.strategy_loader import declared_subscriptions, load_strategies
 from quant.live.utils import (
     load_state,
     resolve_env,
@@ -56,25 +56,12 @@ from quant.live.utils import (
 from quant.observability import Span, SpanName
 from quant.portfolio import Portfolio
 from quant.venue import AlpacaCalendar, venue_by_name
-from quant.venue.live import FillReport, LiveExecutionClient
+from quant.venue.live import LiveExecutionClient
 
 # -----------------------------------------------------------------------------
 # Logging Setup
 # -----------------------------------------------------------------------------
 logger = setup_logging()
-
-
-def _declared_subscriptions(strategy) -> list:
-    """The strategy's declared ``(instrument, datatype, cadence)`` list.
-
-    Config is the source of truth (the declarative surface), falling back to
-    the strategy instance/class attributes for stubs and legacy test doubles.
-    """
-    config = getattr(strategy, "config", None)
-    subs = list(getattr(config, "subscriptions", None) or [])
-    if not subs:
-        subs = list(getattr(strategy, "subscriptions", None) or [])
-    return subs
 
 
 def _live_position_dict(position) -> dict:
@@ -333,6 +320,9 @@ class UnifiedTrader:
             data_source=self.data_handler,
             calendar=AlpacaCalendar(next(iter(self.clients.values()), None)),
         )
+        # The execution client owns broker fill reconciliation (its default
+        # resolver reads the broker's async order surface) — the loop only
+        # routes the client's reported fill back into the portfolio.
         self.execution_client = LiveExecutionClient(
             venue=self.venue,
             clients=self.clients,
@@ -340,8 +330,6 @@ class UnifiedTrader:
             portfolio=self.portfolio,
             logger=self.logger,
             lock=self.lock,
-            # Reconcile fills from the broker's async order surface.
-            fill_resolver=self._broker_fill_resolver,
         )
         self.venue.execution_client = self.execution_client
 
@@ -472,9 +460,11 @@ class UnifiedTrader:
                 )
 
         # Strategy basket may have changed (tickers/interval) - keep the live
-        # bar stream subscription aligned.
+        # bar stream subscription aligned (the data handler owns the diff).
         try:
-            self._reconcile_bar_stream()
+            self.data_handler.reconcile_streams(
+                subscriptions=self._stream_subscriptions()
+            )
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning(f"[ConfigSync] bar stream reconcile failed: {e}")
 
@@ -573,48 +563,6 @@ class UnifiedTrader:
                     )
             self.active_positions[s_name] = restored
 
-    @staticmethod
-    def _broker_fill_resolver(order_id: str, order, client) -> FillReport:
-        """Reconcile a submitted order from the broker's async order surface.
-
-        Reads ``client.get_order_by_id`` and reports the venue's filled/partial
-        state. A stub/offline client (no usable status string) is treated as a
-        full fill at the resolved price — reconciliation only splits a partial
-        fill when the venue actually says so.
-        """
-        raw = None
-        get_order = getattr(client, "get_order_by_id", None)
-        if get_order is not None:
-            raw = get_order(order_id)
-        status_raw = (
-            raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-        )
-        if not isinstance(status_raw, str) or not status_raw:
-            return FillReport(
-                order_id, "FILLED", order.quantity, order.quantity, 0.0, None
-            )
-
-        def _num(name: str, default: float | None) -> float | None:
-            value = raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
-            if value is None:
-                return default
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return default
-
-        qty = _num("qty", order.quantity) or order.quantity
-        filled = _num("filled_qty", order.quantity) or order.quantity
-        avg = _num("filled_avg_price", None)
-        return FillReport(
-            order_id,
-            str(status_raw).upper(),
-            qty,
-            filled,
-            max(0.0, qty - filled),
-            avg,
-        )
-
     # -------------------------------------------------------------------------
     # Data & Strategy Execution
     # -------------------------------------------------------------------------
@@ -691,82 +639,13 @@ class UnifiedTrader:
     # -------------------------------------------------------------------------
     # Main Loop
     # -------------------------------------------------------------------------
-    # Intervals the MemBars aggregator can bucket from minute bars.
-    _AGG_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h"})
+    def _stream_subscriptions(self) -> list:
+        """The union of every strategy's declared subscriptions (config-first).
 
-    def _desired_bar_stream(self) -> tuple[list[str], str | None]:
-        """Desired (tickers, interval) from the current strategy basket.
-
-        Tickers = union of the declared bar subscriptions' instrument symbols;
-        interval = first declared cadence the aggregator supports
-        (1m/5m/15m/30m/1h). Strategies with other cadences (e.g. 1d, or 2h/4h)
-        keep the existing HTTP/cache path. Returns (tickers, None) when nothing
-        is streamable.
+        The data handler owns stream alignment from this union; the loop only
+        derives it and triggers reconcile/stop.
         """
-        tickers = sorted(
-            {
-                str(sub.instrument.symbol).upper()
-                for s in self.strategies
-                for sub in _declared_subscriptions(s)
-            }
-        )
-        intervals = sorted(
-            {
-                str(sub.cadence).lower()
-                for s in self.strategies
-                for sub in _declared_subscriptions(s)
-            }
-        )
-        supported = [i for i in intervals if i in self._AGG_INTERVALS]
-        return tickers, (supported[0] if supported else None)
-
-    def _reconcile_bar_stream(self) -> None:
-        """Keep the live delayed-SIP subscription aligned with the strategies.
-
-        Feeds the data handler's in-memory bar store (MemBars), which then
-        serves fully-covered intraday ``get_historical_data`` windows without
-        touching stock_cache or HTTP. Alpaca enforces a single live stream
-        connection per account, and the handler guards against double-start.
-
-        Called at startup and after every config update: if the desired
-        ticker/interval basket changed, stop + restart the stream so
-        subscriptions follow strategy changes. The aggregator retains its
-        frames across restarts, and reads fall back to REST/cache during the
-        brief reconnect window. Best-effort: failure leaves the REST/cache
-        path authoritative; new-ticker seeds land at the next warmup.
-        """
-        if not hasattr(self.data_handler, "start_bar_stream"):
-            return
-        tickers, interval = self._desired_bar_stream()
-        desired = (tickers, interval)
-        if desired == getattr(self, "_active_bar_stream", None):
-            return  # unchanged
-        self._stop_bar_stream()  # no-op when nothing active
-        self._active_bar_stream = None
-        if not tickers:
-            self.logger.info("no tickers configured - bar stream not started")
-            return
-        if interval is None:
-            self.logger.info(
-                "no aggregator-supported interval configured - bar stream not started"
-            )
-            return
-        try:
-            self.data_handler.start_bar_stream(tickers=tickers, interval=interval)
-        except Exception as e:  # best-effort: HTTP/cache remains authoritative
-            self.logger.warning("bar stream failed to start: %s", e)
-            return
-        self._active_bar_stream = desired
-        self.logger.info("delayed-SIP bar stream: %s @ %s", tickers, interval)
-
-    def _stop_bar_stream(self) -> None:
-        """Stop live ingestion (shutdown); reads fall back to REST/cache."""
-        stop = getattr(self.data_handler, "stop_bar_stream", None)
-        if stop is not None:
-            try:
-                stop()
-            except Exception as e:
-                self.logger.warning("bar stream stop failed: %s", e)
+        return [sub for s in self.strategies for sub in declared_subscriptions(s)]
 
     def _warm_up_all(self, now: datetime.datetime) -> bool:
         """Best-effort strategy-agnostic cache warm-up for every engine.
@@ -816,7 +695,9 @@ class UnifiedTrader:
         # in-memory store while warm-up runs; the store then serves intraday
         # fetches without HTTP or stock_cache.
         try:
-            self._reconcile_bar_stream()
+            self.data_handler.reconcile_streams(
+                subscriptions=self._stream_subscriptions()
+            )
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning("bar stream failed to start: %s", e)
 
@@ -837,7 +718,7 @@ class UnifiedTrader:
         try:
             self._main_loop(pool)
         finally:
-            self._stop_bar_stream()
+            self.data_handler.stop_streams()
             pool.shutdown(wait=True)
 
     def _main_loop(self, pool: concurrent.futures.ThreadPoolExecutor) -> None:
@@ -914,7 +795,7 @@ class UnifiedTrader:
 
             except KeyboardInterrupt:
                 self.logger.info("Stopping...")
-                self._stop_bar_stream()
+                self.data_handler.stop_streams()
                 break
             except Exception as e:
                 self.logger.error(f"Main loop error: {e}")

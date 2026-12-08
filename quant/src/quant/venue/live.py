@@ -61,6 +61,50 @@ class FillReport:
     avg_price: float | None
 
 
+def broker_fill_resolver(
+    order_id: str, order: Order, client: TradingClient
+) -> FillReport:
+    """Reconcile a submitted order from the broker's async order surface.
+
+    The venue-owned default resolver: reads ``client.get_order_by_id`` and
+    reports the venue's filled/partial state. A stub/offline client (no usable
+    status string) is treated as a full fill at the resolved price —
+    reconciliation only splits a partial fill when the venue actually says so.
+    ``client`` is duck-typed (any object exposing ``get_order_by_id``) so the
+    resolver stays broker-implementation-agnostic here.
+    """
+    raw = None
+    get_order = getattr(client, "get_order_by_id", None)
+    if get_order is not None:
+        raw = get_order(order_id)
+    status_raw = (
+        raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
+    )
+    if not isinstance(status_raw, str) or not status_raw:
+        return FillReport(order_id, "FILLED", order.quantity, order.quantity, 0.0, None)
+
+    def _num(name: str, default: float | None) -> float | None:
+        value = raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
+        if value is None:
+            return default
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    qty = _num("qty", order.quantity) or order.quantity
+    filled = _num("filled_qty", order.quantity) or order.quantity
+    avg = _num("filled_avg_price", None)
+    return FillReport(
+        order_id,
+        str(status_raw).upper(),
+        qty,
+        filled,
+        max(0.0, qty - filled),
+        avg,
+    )
+
+
 class LiveExecutionClient:
     """Live execution client: gated submission + partial-fill reconciliation.
 
@@ -78,7 +122,11 @@ class LiveExecutionClient:
         portfolio: Portfolio | None = None,
         logger: logging.Logger | None = None,
         lock: threading.RLock | None = None,
-        fill_resolver: Callable[[str, Order, TradingClient], FillReport] | None = None,
+        # Defaults to the venue-owned broker resolver; an explicit ``None``
+        # keeps the no-resolver full-fill fallback for offline/adhoc clients.
+        fill_resolver: (
+            Callable[[str, Order, TradingClient], FillReport] | None
+        ) = broker_fill_resolver,
         price_source: Callable[[Order], float | None] | None = None,
     ) -> None:
         self.venue: Venue | None = venue
