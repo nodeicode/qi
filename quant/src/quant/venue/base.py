@@ -21,11 +21,12 @@ if TYPE_CHECKING:
     from quant.order import Order
     from quant.portfolio.base import Fill
 
-# US-equity fallback hours (generous defaults, logged when the calendar is
-# unavailable). 13:30-20:00 ET is a wide US-equity envelope used only when
-# no trading calendar is resolvable; the forced-close buffer below is applied
-# to whatever close is in effect (calendar or default) in ``_build_session``,
-# so no session path can forget it.
+# US-equity fallback hours (generous UTC envelope, logged when the calendar is
+# unavailable). 13:30-20:00 UTC spans the regular US session across DST
+# (≈09:30 EDT / 08:30 EST open → ≈16:00 / 15:00 close). Used only when no
+# trading calendar is resolvable; the forced-close buffer below is applied to
+# whatever close is in effect (calendar or default) in ``_build_session``, so
+# no session path can forget it.
 DEFAULT_OPEN = time(13, 30)
 DEFAULT_CLOSE = time(20, 0)
 FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15

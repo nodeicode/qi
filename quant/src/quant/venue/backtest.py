@@ -35,6 +35,8 @@ from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue.base import (
+    DEFAULT_CLOSE,
+    DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
     DataSourceProtocol,
@@ -483,8 +485,8 @@ class BacktestVenue(BaseVenue):
         calendar: CalendarProtocol | None = None,
         execution_client: ExecutionClientProtocol | None = None,
         logger: logging.Logger | None = None,
-        open_time: time = time(13, 30),
-        close_time: time = time(20, 0),
+        open_time: time = DEFAULT_OPEN,
+        close_time: time = DEFAULT_CLOSE,
         force_close_before_minutes: int = 15,
     ) -> None:
         super().__init__(
