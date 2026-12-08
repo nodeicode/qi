@@ -309,6 +309,49 @@ closure point (new asset class, provider, cadence, venue) touches exactly one se
 
 ---
 
+## 6.5 PR status — branch `lean/analysis-doc`
+
+**Done (conventional commits, suite green 666/84%):**
+
+| Commit | Item | Scope |
+|---|---|---|
+| `570da9b` | P0-3 | hoist 6× bars-column rename map to `_BARS_RENAME` |
+| `67b2bdf` | P0-2 | collapse AlpacaDataHandler client init to one `_BROKER_CLIENT_DEFS` loop |
+| `0dbc4e1` | P0-4 | move trader logging/atexit out of module import |
+| `77da675` | P0-1 | drop `wait_for_market_open`, monitor `emit_event` |
+| `d8d2d60` | P1-15 | correct UTC fallback-hours comment; unify default hours |
+| `a20cb05` | P0-5 | drop pass-through overrides; trader `process_strategy` → `None` |
+| `8e32cb3` | P0-7 | trim unused `BacktestExecutionClient` ctor params |
+| `f9ecbbd` | P1-10 | public `ArrowIpcCache.coverage_envelope`; drop `by_ticker` stub |
+| `6c59e65` | P1-11 | `ConfigSource.present()`; drop trader private reach-ins |
+| `ba83352` | P1-14 | remove backticked spec-name citations (comments/docstrings) |
+
+**Correction vs. the original draft:** several items originally marked "dead code" are
+**actively test-covered** and were correctly kept, not deleted:
+`trader._cleanup_expired_positions` (IC purge, tested in `test_trader_core.py`),
+`ConfigSync.validate` (`test_config.py`), `monitor.emit.ns/wall_ns`
+(`test_monitor_emit.py`), `size_futures_margin` (`test_strategy_sizing.py`). The
+analysis doc's earlier "dead code" claim overreached there.
+
+**Deferred (why):**
+
+- **P1-8 / P1-9 — split `AlpacaDataHandler` + extract `get_historical_data`** (the data
+  primitive's atomicity). High structural risk against the live MemBars/REST path;
+  needs its own focused PR with the split correctness reviewed. NOT folded into this
+  hygiene PR.
+- **P0-6 — MTM string/`t_type` direction heuristic** in `base_backtest` equity curve.
+  Behavioral change to realized/unrealized math; golden tests are long-only so a
+  change isn't proven safe for shorts. Needs a domain-confirmed rule.
+- **P1-12 — single instrument-class resolver** (3× enumeration). Touches position/
+  order round-trips; risk to goldens > value here.
+- **P1-13 — `_interval_timedelta` raise-on-unknown; canonical cadence table.**
+  Behavior change; verify all caller cadences first.
+- **P1-16 — read-only trade-history + turnover view** for the sector/tax recipe.
+  Requires an actual **fill ledger** on `Portfolio` (closed positions zero their
+  exit/price facts today), i.e. a feature, not a hygiene change → follow-up PR.
+  Ingest + multi-position have surfaces already (DataAdapter → `events.data`;
+  `open_positions`); only turnover / trade-history / tax-lot context is missing.
+
 ## 7. Implementation notes & verification
 
 - Work strictly on branch `lean/analysis-doc`; commit each P0/P1 item atomically with a
