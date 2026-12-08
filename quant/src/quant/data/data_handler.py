@@ -43,6 +43,18 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 # wrong data (falls through to REST after the edge deadline).
 _SESSION = EquitySessionClock()
 
+# Canonical lower->Title column rename for raw/vendor OHLCV bars (the live,
+# backtest, and cache shapes all pivot low/high/low/close/volume into the
+# canonical Title-case BARS_COLUMNS at the handler boundary). Defined once here
+# so every fetch/cache/repair path shares a single map instead of re-declaring.
+_BARS_RENAME: dict[str, str] = {
+    "open": "Open",
+    "high": "High",
+    "low": "Low",
+    "close": "Close",
+    "volume": "Volume",
+}
+
 
 class HistoricalDataCoverageError(RuntimeError):
     """Raised when requested market-data coverage cannot be completed exactly."""
@@ -303,15 +315,7 @@ class AlpacaDataHandler:
         disk_had_head = not disk_head.empty
         if disk_had_head:
             disk_head = self._finalize_equity_index(
-                disk_head.rename(
-                    columns={
-                        "open": "Open",
-                        "high": "High",
-                        "low": "Low",
-                        "close": "Close",
-                        "volume": "Volume",
-                    }
-                ),
+                disk_head.rename(columns=_BARS_RENAME),
                 interval,
             )
             disk_had_head = not disk_head.empty
@@ -642,15 +646,7 @@ class AlpacaDataHandler:
         final_df = final_df[~final_df.index.duplicated(keep="last")]
         final_df = final_df.sort_index()
 
-        final_df = final_df.rename(
-            columns={
-                "open": "Open",
-                "high": "High",
-                "low": "Low",
-                "close": "Close",
-                "volume": "Volume",
-            }
-        )
+        final_df = final_df.rename(columns=_BARS_RENAME)
 
         return final_df
 
@@ -897,15 +893,7 @@ class AlpacaDataHandler:
                     )
                 if repaired.empty:
                     return self._finalize_equity_index(repaired, interval)
-                repaired = repaired.rename(
-                    columns={
-                        "open": "Open",
-                        "high": "High",
-                        "low": "Low",
-                        "close": "Close",
-                        "volume": "Volume",
-                    }
-                )
+                repaired = repaired.rename(columns=_BARS_RENAME)
                 repaired["symbol"] = ticker
                 return self._finalize_equity_index(repaired, interval)
 
@@ -943,15 +931,7 @@ class AlpacaDataHandler:
                     if df is None:
                         df = pd.DataFrame()
                     if not df.empty:
-                        df = df.rename(
-                            columns={
-                                "open": "Open",
-                                "high": "High",
-                                "low": "Low",
-                                "close": "Close",
-                                "volume": "Volume",
-                            }
-                        )
+                        df = df.rename(columns=_BARS_RENAME)
                         df["symbol"] = ticker
                         self.logger.info(
                             "Cache hit for %s: %s to %s at %s interval, %d rows",
@@ -1011,15 +991,7 @@ class AlpacaDataHandler:
                 # 2. Mid (Cache)
                 if df_mid is not None and not df_mid.empty:
                     # Normalize columns to match API output (Title Case)
-                    df_mid = df_mid.rename(
-                        columns={
-                            "open": "Open",
-                            "high": "High",
-                            "low": "Low",
-                            "close": "Close",
-                            "volume": "Volume",
-                        }
-                    )
+                    df_mid = df_mid.rename(columns=_BARS_RENAME)
                     df_mid["symbol"] = ticker
                     parts.append(df_mid)
 
@@ -1148,14 +1120,7 @@ class AlpacaDataHandler:
                 return pd.DataFrame()
 
             # Rename columns to match Alpaca format
-            column_mapping = {
-                "ts_event": "timestamp",
-                "open": "Open",
-                "high": "High",
-                "low": "Low",
-                "close": "Close",
-                "volume": "Volume",
-            }
+            column_mapping = {"ts_event": "timestamp", **_BARS_RENAME}
             df = df.rename(columns=column_mapping)
 
             if "timestamp" in df.columns:
