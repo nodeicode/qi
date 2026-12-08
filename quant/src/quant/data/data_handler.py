@@ -55,6 +55,22 @@ _BARS_RENAME: dict[str, str] = {
     "volume": "Volume",
 }
 
+# Broker trading-account definitions: (client key, candidate key env vars,
+# candidate secret env vars, paper flag). Each paper bucket is an independent
+# strategy-testing account; ``paper`` also falls back to the generic ALPACA_*
+# vars. The first present candidate wins; a key+secret pair builds the client.
+_BROKER_CLIENT_DEFS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], bool], ...] = (
+    (
+        "paper",
+        ("ALPACA_PAPER_API_KEY", "ALPACA_API_KEY"),
+        ("ALPACA_PAPER_API_SECRET", "ALPACA_API_SECRET"),
+        True,
+    ),
+    ("paper1", ("ALPACA_PAPER1_API_KEY",), ("ALPACA_PAPER1_API_SECRET",), True),
+    ("paper2", ("ALPACA_PAPER2_API_KEY",), ("ALPACA_PAPER2_API_SECRET",), True),
+    ("prod", ("ALPACA_LIVE_API_KEY",), ("ALPACA_LIVE_API_SECRET",), False),
+)
+
 
 class HistoricalDataCoverageError(RuntimeError):
     """Raised when requested market-data coverage cannot be completed exactly."""
@@ -119,52 +135,16 @@ class AlpacaDataHandler:
 
         # Initialize Trading Clients (Paper & Live)
         self.clients: dict[str, TradingClient] = {}
-
-        # Paper Client
-        paper_key = os.getenv("ALPACA_PAPER_API_KEY") or os.getenv("ALPACA_API_KEY")
-        paper_secret = os.getenv("ALPACA_PAPER_API_SECRET") or os.getenv(
-            "ALPACA_API_SECRET"
-        )
-        if paper_key and paper_secret:
-            try:
-                self.clients["paper"] = TradingClient(
-                    api_key=paper_key, secret_key=paper_secret, paper=True
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Paper Client: %s", e)
-
-        # Paper Client 1 (account 1 — strategy testing)
-        paper1_key = os.getenv("ALPACA_PAPER1_API_KEY")
-        paper1_secret = os.getenv("ALPACA_PAPER1_API_SECRET")
-        if paper1_key and paper1_secret:
-            try:
-                self.clients["paper1"] = TradingClient(
-                    api_key=paper1_key, secret_key=paper1_secret, paper=True
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Paper1 Client: %s", e)
-
-        # Paper Client 2 (account 2 — strategy testing)
-        paper2_key = os.getenv("ALPACA_PAPER2_API_KEY")
-        paper2_secret = os.getenv("ALPACA_PAPER2_API_SECRET")
-        if paper2_key and paper2_secret:
-            try:
-                self.clients["paper2"] = TradingClient(
-                    api_key=paper2_key, secret_key=paper2_secret, paper=True
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Paper2 Client: %s", e)
-
-        # Live Client
-        live_key = os.getenv("ALPACA_LIVE_API_KEY")
-        live_secret = os.getenv("ALPACA_LIVE_API_SECRET")
-        if live_key and live_secret:
-            try:
-                self.clients["prod"] = TradingClient(
-                    api_key=live_key, secret_key=live_secret, paper=False
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Live Client: %s", e)
+        for name, key_envs, secret_envs, paper in _BROKER_CLIENT_DEFS:
+            key = next((os.getenv(k) for k in key_envs if os.getenv(k)), None)
+            secret = next((os.getenv(s) for s in secret_envs if os.getenv(s)), None)
+            if key and secret:
+                try:
+                    self.clients[name] = TradingClient(
+                        api_key=key, secret_key=secret, paper=paper
+                    )
+                except Exception as e:
+                    self.logger.warning("Failed to init %s Client: %s", name, e)
 
         self.stock_client = StockHistoricalDataClient(
             api_key=os.getenv("ALPACA_API_KEY", ""),
