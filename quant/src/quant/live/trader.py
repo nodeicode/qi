@@ -61,7 +61,7 @@ from quant.venue.live import LiveExecutionClient
 # -----------------------------------------------------------------------------
 # Logging Setup
 # -----------------------------------------------------------------------------
-logger = setup_logging()
+logger = logging.getLogger(__name__)
 
 
 def _live_position_dict(position) -> dict:
@@ -90,9 +90,6 @@ def _live_position_dict(position) -> dict:
 def cleanup():
     logger.info("Shutting down trader...")
     logging.shutdown()
-
-
-atexit.register(cleanup)
 
 
 # -----------------------------------------------------------------------------
@@ -168,8 +165,8 @@ def _config_backend_present(source: ConfigSource) -> bool:
 # Unified Trader Class
 # -----------------------------------------------------------------------------
 class UnifiedTrader:
-    def __init__(self):
-        self.logger = logger
+    def __init__(self, *, logger: logging.Logger | None = None) -> None:
+        self.logger = logger or logging.getLogger(__name__)
 
         # Build the runtime-config backend selected by configuration and wrap
         # it in the generic ConfigSync shell. ConfigSync is a passive poller:
@@ -802,6 +799,18 @@ class UnifiedTrader:
                 time.sleep(60)
 
 
+def main() -> None:
+    """Bootstrap the live trader: configure logging, then run the loop.
+
+    Logging setup and the atexit shutdown hook are owned by this entry point —
+    importing ``quant.live.trader`` must not reconfigure logging or write
+    ``trader.log`` into the current directory, so only the script entry runs
+    them.
+    """
+    configured = setup_logging()
+    atexit.register(cleanup)
+    UnifiedTrader(logger=configured).run()
+
+
 if __name__ == "__main__":  # pragma: no cover
-    trader = UnifiedTrader()
-    trader.run()
+    main()
