@@ -19,6 +19,15 @@ stream edge rather than fabricating a bar) MUST apply per subscription.
 Stream gaps MUST fall back to seed/edge without serving a bar newer than the
 stream has closed.
 
+The live data source MUST own the lifecycle of the stream that fulfills these
+subscriptions: given the union of declared `Subscription`s (derived from the
+strategy declarations by the loading layer), it derives the `(symbol, …)`
+basket and the streamable interval, starts the stream, diffs against the
+active stream and restarts only when the basket changes, and stops it
+idempotently on shutdown. The live loop MUST NOT re-derive the stream basket
+or reach into concrete stream methods — it only triggers alignment (at
+startup and after a config change) and stop.
+
 #### Scenario: Stream appends settled bars to the subscription buffer
 GIVEN a live stream for a bars subscription
 WHEN a minute bucket fully settles
@@ -33,6 +42,21 @@ THEN both append the identical typed shape to the subscription buffer, and the e
 GIVEN a stream gap for a subscription
 WHEN a read crosses the gap on the live path
 THEN the handler falls back to seed/cache or waits for the stream edge — it never serves a bar newer than the stream has closed
+
+#### Scenario: Multiple strategies on the same basket reconcile to one stream
+GIVEN two strategies both declaring SPY @ 15m
+WHEN alignment runs
+THEN the data source opens exactly one SPY stream (symbol-level dedup), and `get_data` for either strategy reads the same underlying store bucket
+
+#### Scenario: Unchanged basket is a no-op
+GIVEN an aligned live data source serving SPY @ 15m
+WHEN alignment runs again with a subscription union that adds no new symbol or streamable interval
+THEN no stream restart occurs — the diff against the active stream is empty
+
+#### Scenario: Stop is idempotent
+GIVEN a live data source with an active stream
+WHEN stop is invoked twice, or once with no active stream
+THEN the second invocation is a harmless no-op and reads fall back to REST/cache without error
 
 ### Requirement: Data source protocol
 

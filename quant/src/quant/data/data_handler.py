@@ -75,6 +75,11 @@ class AlpacaDataHandler:
     _MEM_HEAD_MERGE_WAIT_S = 0.5  # max wait for a worker-routed head merge to land
     _MEM_EDGE_POLL_S = 0.05  # poll cadence (50 ms); only runs on a due miss
 
+    #: Cadences the MemBars aggregator can bucket from the live minute stream.
+    #: A reconciliation with no declared cadence in this set keeps the
+    #: REST/cache path authoritative (no stream is started for it).
+    _STREAM_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h"})
+
     def __init__(
         self,
         cache_dir: str | None = None,
@@ -186,6 +191,9 @@ class AlpacaDataHandler:
         # so the disk probe runs once per seed; the hot path is a lookup.
         self._mem_head_cache: dict = {}
         self._mem_head_lock = threading.RLock()
+        # The currently-active stream basket (symbols, interval): the diff
+        # target for `reconcile_streams`, so an unchanged basket is a no-op.
+        self._active_bar_stream: tuple[tuple[str, ...], str | None] | None = None
 
     def seed_mem_bars(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
         """Seed one adjustment key from a REST frame (warmup hook). Off the decision
@@ -342,6 +350,50 @@ class AlpacaDataHandler:
         if self._bar_worker is not None:
             self._bar_worker.stop()
             self._bar_worker = None
+
+    def reconcile_streams(self, subscriptions: list[Subscription]) -> None:
+        """Keep the live delayed-SIP stream aligned with the declared subscription union.
+
+        The data source owns its stream lifecycle: it derives the
+        ``(tickers, interval)`` basket from the subscription union, diffs it
+        against the active stream, and restarts only when the basket actually
+        changed — so N strategies on the same symbol+cadence share one stream
+        and an unchanged basket is a no-op. Best-effort: a failed start leaves
+        the REST/cache path authoritative; new-ticker seeds land at the next
+        warmup.
+        """
+        tickers = sorted({str(sub.instrument.symbol).upper() for sub in subscriptions})
+        intervals = sorted({str(sub.cadence).lower() for sub in subscriptions})
+        supported = [i for i in intervals if i in self._STREAM_INTERVALS]
+        interval = supported[0] if supported else None
+        desired = (tuple(tickers), interval)
+        if desired == self._active_bar_stream:
+            return  # unchanged
+        self.stop_bar_stream()  # no-op when nothing active
+        self._active_bar_stream = None
+        if not tickers:
+            self.logger.info("no tickers configured - bar stream not started")
+            return
+        if interval is None:
+            self.logger.info(
+                "no aggregator-supported interval configured - bar stream not started"
+            )
+            return
+        try:
+            self.start_bar_stream(tickers=tickers, interval=interval)
+        except Exception as e:  # best-effort: HTTP/cache remains authoritative
+            self.logger.warning("bar stream failed to start: %s", e)
+            return
+        self._active_bar_stream = desired
+        self.logger.info("delayed-SIP bar stream: %s @ %s", tickers, interval)
+
+    def stop_streams(self) -> None:
+        """Stop live ingestion (shutdown); reads fall back to REST/cache."""
+        try:
+            self.stop_bar_stream()
+        except Exception as e:
+            self.logger.warning("bar stream stop failed: %s", e)
+        self._active_bar_stream = None
 
     def register_client(self, name: str, key: str, secret: str, paper: bool = True):
         """
