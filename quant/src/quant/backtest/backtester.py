@@ -152,14 +152,6 @@ class Backtester(BaseBacktester):
         self.log_reason_statistics()
         return pd.DataFrame(self.trade_log)
 
-    def compute_equity_curve(self):
-        super().compute_equity_curve()
-
-    def calculate_performance_metrics(
-        self,
-        benchmark_ticker: str | None = None,
-    ) -> dict:
-        return super().calculate_performance_metrics(benchmark_ticker)
 
     # ==================================================================
     # Declared surface resolution

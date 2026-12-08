@@ -565,7 +565,7 @@ class UnifiedTrader:
     # -------------------------------------------------------------------------
     def process_strategy(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime
-    ) -> list:
+    ) -> None:
         """Delegate to ``engine.process_strategy`` via the live venue.
 
         Scheduling, data serving, the author body, and order execution all
@@ -600,7 +600,6 @@ class UnifiedTrader:
                     for p in self.portfolio.open_positions(strategy.name)
                 ],
             )
-        return []
 
     def _process_strategy_timed(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime, submit_ns: int
