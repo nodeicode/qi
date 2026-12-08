@@ -12,7 +12,7 @@ public reference is `example_equity` (`quant.strategies.example_equity`).
 1. **Declarative surface, one author body.** A strategy declares typed
    `instruments`, typed `subscriptions` (`(instrument, datatype, cadence)`),
    and a `venue` id on its `config` (a `BaseStrategyConfig` subclass) and
-   implements `decide(events, portfolio) -> list[Order | ExitIntent]`. The
+   implements `decide(events, portfolio) -> list[Order]`. The
    engine REJECTS a strategy whose `config` is not a `BaseStrategyConfig`, or
    whose `venue` is not registered, at construction (spec scenario). The
    legacy 3-method contract (`calculate_indicators` / `generate_signals` /
@@ -21,7 +21,8 @@ public reference is `example_equity` (`quant.strategies.example_equity`).
    invalid config (wrong type, or a bad field value) fails at strategy/engine
    construction — never silently at decision time (spec scenario).
 3. **Decisions are typed and clock-free.** `decide` returns typed `Order`
-   (built with `quant.order.make_order`) and/or `ExitIntent` items — no signal
+   items only (built with `quant.order.make_order`) — an exit/reduce is an
+   opposite-side `Order` sized by the author from the open position. No signal
    strings, no untyped items (rejected loudly). Scheduling is
    per-subscription cadence on closed bars plus the venue session calendar
    (`config.node_bodies` may declare a custom `DetermineDue` rule); no
@@ -53,9 +54,9 @@ strategy cannot schedule around a closed market.
    `StrategyProtocol`) and declare `name`, `config`, `instruments`,
    `subscriptions`, `venue`.
 2. Implement `decide(events, portfolio)` — evaluate the portfolio's open
-   positions for exits, generate entries from the due bars, size from
-   instrument facts + the portfolio, and return typed `Order`/`ExitIntent`
-   items.
+   positions for exits (opposite-side `Order`s), generate entries from the
+   due bars, size from instrument facts + the portfolio, and return typed
+   `Order` items.
 3. Register it: `STRATEGY_REGISTRY["my_strategy"] = MyStrategy` (built-in
    registry) or the `quant.strategies` entry-point group — one line, no fork.
 

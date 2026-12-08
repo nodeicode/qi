@@ -22,8 +22,8 @@ strategy ──▶ TradingEngine.process_strategy / process_ticker
 
 - **Engine** (`quant.core.engine.TradingEngine`) owns the deterministic
   decision path: resolve subscriptions → serve closed bars → drive the author
-  body `decide(events, portfolio)` → submit typed orders/exit intents —
-  identical in both environments.
+  body `decide(events, portfolio)` → submit typed orders — identical in
+  both environments.
 - **Executor** (`ExecutorProtocol`) is the single environment seam. In backtest
   the executor simulates fills; live it streams real venue fills. Because the
   seam is *only* there, drift is attributable to an executor, not the engine.

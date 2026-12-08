@@ -185,7 +185,7 @@
       "ExitPrice": 112.5,
       "ExitTime": "2024-01-18T14:30:00",
       "PnL": 58.5,
-      "Reason": "Signal",
+      "Reason": "max hold",
       "Signal": "golden_equity"
     },
     {
@@ -198,7 +198,7 @@
       "ExitPrice": 116.5,
       "ExitTime": "2024-01-30T14:30:00",
       "PnL": 31.5,
-      "Reason": "Signal",
+      "Reason": "max hold",
       "Signal": "golden_equity"
     },
     {
@@ -211,7 +211,7 @@
       "ExitPrice": 123.5,
       "ExitTime": "2024-02-19T14:30:00",
       "PnL": 28.0,
-      "Reason": "Signal",
+      "Reason": "max hold",
       "Signal": "golden_equity"
     },
     {
@@ -428,11 +428,15 @@
     {
       "decisions": [
         {
-          "kind": "exit",
-          "qty": 0.0,
-          "reason": "max hold",
+          "kind": "order",
+          "price": null,
+          "price_type": "MARKET",
+          "qty": 18.0,
+          "side": "SELL",
           "strategy": "golden_equity",
-          "symbol": "TEST"
+          "symbol": "TEST",
+          "tag": "max hold",
+          "venue": "backtest"
         }
       ],
       "due_subscriptions": [
@@ -578,11 +582,15 @@
     {
       "decisions": [
         {
-          "kind": "exit",
-          "qty": 0.0,
-          "reason": "max hold",
+          "kind": "order",
+          "price": null,
+          "price_type": "MARKET",
+          "qty": 9.0,
+          "side": "SELL",
           "strategy": "golden_equity",
-          "symbol": "TEST"
+          "symbol": "TEST",
+          "tag": "max hold",
+          "venue": "backtest"
         }
       ],
       "due_subscriptions": [
@@ -812,11 +820,15 @@
     {
       "decisions": [
         {
-          "kind": "exit",
-          "qty": 0.0,
-          "reason": "max hold",
+          "kind": "order",
+          "price": null,
+          "price_type": "MARKET",
+          "qty": 8.0,
+          "side": "SELL",
           "strategy": "golden_equity",
-          "symbol": "TEST"
+          "symbol": "TEST",
+          "tag": "max hold",
+          "venue": "backtest"
         },
         {
           "kind": "order",
@@ -1002,11 +1014,15 @@
     {
       "decisions": [
         {
-          "kind": "exit",
+          "kind": "order",
+          "price": null,
+          "price_type": "MARKET",
           "qty": 24.0,
-          "reason": "max hold",
+          "side": "SELL",
           "strategy": "golden_equity",
-          "symbol": "TEST"
+          "symbol": "TEST",
+          "tag": "max hold",
+          "venue": "backtest"
         }
       ],
       "due_subscriptions": [
@@ -1026,11 +1042,15 @@
     {
       "decisions": [
         {
-          "kind": "exit",
+          "kind": "order",
+          "price": null,
+          "price_type": "MARKET",
           "qty": 24.0,
-          "reason": "max hold",
+          "side": "SELL",
           "strategy": "golden_equity",
-          "symbol": "TEST"
+          "symbol": "TEST",
+          "tag": "max hold",
+          "venue": "backtest"
         }
       ],
       "due_subscriptions": [

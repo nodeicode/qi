@@ -5,7 +5,7 @@ through `TradingEngine.process_strategy(strategy, now, venue)`, **shared
 byte-for-byte by backtest and live**. The engine resolves the strategy's
 declared subscriptions, serves closed bars from its per-subscription buffers,
 calls the author body `decide(events, read_only_portfolio)`, submits the
-returned typed `Order`/`ExitIntent` items to the venue's execution client, and
+returned typed `Order` items to the venue's execution client, and
 records a deterministic decision transcript. The venue is the only seam that
 differs between backtest and live — the parity guarantee: research results are
 truthful previews of live behavior.
@@ -41,9 +41,9 @@ does, in order:
    cannot mutate state through it.
 6. **Submit typed decisions.** `submit_decisions(venue, decisions, *, now,
    cadence)` routes every returned typed `Order` to the venue's
-   `execution_client.submit(order)`; each `ExitIntent` is translated into a
-   closing typed `Order` (opposite side, open quantity) on the position's
-   instrument and submitted. Explicitly-measured with the `SpanName.DECIDE`
+   `execution_client.submit(order)` — an exit/reduce is already an
+   opposite-side `Order` the author built, submitted as-is (no translation).
+   Explicitly-measured with the `SpanName.DECIDE`
    span. A returned fill is reported per item (`None` for a rejected/gated
    order).
 7. **Append a deterministic transcript.** `self.transcript` grows one record
@@ -73,9 +73,10 @@ failure just means the first tick runs cold.
    both environments. `Raw_Close` is backtest-only execution; it is never
    readable on the live decision path.
 4. **Typed decisions, no signal strings.** The author body returns typed
-   `Order` (`make_order`, from `quant.order`) and/or `ExitIntent` (from
-   `quant.strategies.base`) items. There is no signal-string driver and no
-   three-method indicator/signal/manage contract on the engine.
+   `Order` items only (`make_order`, from `quant.order`) — an exit/reduce is
+   an opposite-side `Order` sized by the author from the open position. There
+   is no signal-string driver and no three-method indicator/signal/manage
+   contract on the engine.
 5. **Read-only portfolio injection.** The engine hands `decide` a
    `read_only()` portfolio view (equity, exposure, open positions, metrics) —
    never a mutator. Fills are venue-owned and flow through

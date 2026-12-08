@@ -23,8 +23,8 @@ from quant.core.engine import TradingEngine
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
-from quant.portfolio import Fill, Portfolio, Position, Side
-from quant.strategies.base import ExitIntent, Strategy
+from quant.portfolio import Fill, Portfolio, Side
+from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
 
@@ -549,34 +549,26 @@ class TestFillLedger:
         assert client.trade_log == []
         assert client.portfolio.position("backtest", "ES") is not None
 
-    def test_exit_prefers_declared_instrument_over_recovered_placeholder(
-        self,
-    ) -> None:
-        """An exit order uses the strategy-declared contract, not a placeholder.
+    def test_exit_order_submitted_verbatim(self) -> None:
+        """An author-built opposite-side order is submitted unchanged.
 
-        A recovered position carries only an identity; its reconstructed
-        instrument may lack a multiplier. The engine must resolve the complete
-        declared instrument for the exit order so settlement can compute PnL.
+        The decision surface is orders only: the engine no longer translates a
+        separate exit type, so the author's closing order must reach the venue
+        with the exact side/qty/instrument it specifies.
         """
-        bare = FutureInstrument(symbol="ES", venue="backtest")  # multiplier=None
-        pos = Position(
-            Fill(
-                venue="backtest",
-                symbol="ES",
-                side=Side.BUY,
-                qty=1,
-                price=5000.0,
-                strategy="order_strategy",
-                instrument=bare,
-            )
-        )
-        order = _engine()._exit_to_order(
-            ExitIntent("order_strategy", position=pos, reason="exit")
-        )
+        submissions: list[Order] = []
+        venue = BacktestVenue(execution_client=_spy_client(submissions))
+        built = make_order(_ES, Side.SELL, 1, strategy="order_strategy", tag="exit")
 
-        assert order is not None
-        # The declared ES (multiplier 50) is preferred over the bare placeholder.
-        assert order.instrument.multiplier == _ES.multiplier
+        _engine().submit_decisions(venue, [built])
+
+        assert len(submissions) == 1
+        sub = submissions[0]
+        assert sub.side is Side.SELL
+        assert sub.quantity == 1
+        assert sub.instrument is _ES
+        assert sub.strategy == "order_strategy"
+        assert sub.tag == "exit"
 
     def test_force_close_skips_malformed_manage_frame(self) -> None:
         """A manage frame without a tradable close must not crash end-of-run.

@@ -27,7 +27,8 @@ import pandas as pd
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
-from quant.strategies.base import ExitIntent, Strategy
+from quant.portfolio import Side
+from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -113,14 +114,15 @@ class ExampleEquityStrategy(Strategy):
         super().__init__()  # validates the declared venue id at construction
 
     # ── author body ────────────────────────────────────────────────────────
-    def decide(self, events, portfolio) -> list[Order | ExitIntent]:
+    def decide(self, events, portfolio) -> list[Order]:
         """Single decision body: exits for open positions, then entries.
 
         ``events.bars(_SYMBOL)`` is the closed adjusted Close series for the
         1h subscription (an empty frame when the symbol is not due this tick —
         never ``None``); ``portfolio`` is the injected read-only portfolio
         holding this strategy's open positions. Returns a list of typed
-        ``Order`` (entries) and ``ExitIntent`` (manage-pass exits) items.
+        ``Order`` objects only — an exit/reduce is an opposite-side ``Order``
+        sized by the author from the open position, with the reason on ``tag``.
         """
         bars = events.bars(_SYMBOL)
         if bars.empty:
@@ -135,12 +137,18 @@ class ExampleEquityStrategy(Strategy):
         out: list = []
 
         # Manage pass — evaluate the portfolio's open positions for exits.
-        out += [
-            ExitIntent(self.name, position=pos, reason="exit")
-            for pos in portfolio.open_positions(self.name)
-            if exit_risk_hit(pos, self.config, spot=last_close, at=at)
-            or _crossed(fast, slow, down=True)
-        ]
+        for pos in portfolio.open_positions(self.name):
+            if not (
+                exit_risk_hit(pos, self.config, spot=last_close, at=at)
+                or _crossed(fast, slow, down=True)
+            ):
+                continue
+            # An exit is the opposite-side order at the open quantity, reason
+            # on ``tag`` — no separate exit type.
+            side = Side.SELL if pos.direction > 0 else Side.BUY
+            out.append(
+                make_order(instrument, side, pos.qty, strategy=self.name, tag="exit")
+            )
 
         # Signal pass — generate entries from the due bars, sized on the lot.
         if (
@@ -155,8 +163,6 @@ class ExampleEquityStrategy(Strategy):
                 buying_power_fraction=self.config.buying_power_fraction,
             )
             if qty > 0:
-                from quant.portfolio import Side
-
                 out.append(make_order(instrument, Side.BUY, qty, strategy=self.name))
         return out
 

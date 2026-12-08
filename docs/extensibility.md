@@ -47,8 +47,8 @@ class MyStrategy(Strategy):
         self.config = config
         super().__init__()
     def decide(self, events, portfolio):
-        # One author body: evaluate entries from the closed bars and the
-        # injected read-only portfolio; return typed Order/ExitIntent items.
+        # One author body: evaluate entries and exits from the closed bars
+        # and the injected read-only portfolio; return typed Order items.
         bars = events.bars("SPY")
         if bars.empty:
             return []

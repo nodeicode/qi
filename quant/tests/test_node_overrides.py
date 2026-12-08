@@ -22,6 +22,8 @@ import pandas as pd
 import pytest
 
 from quant.core.engine import TradingEngine
+from quant.core.nodes import DecideOutput, SubmitInput
+from quant.core.protocols import StrategyProtocol
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.strategies.base import Strategy
@@ -284,12 +286,28 @@ print(','.join(str(x) for x in frame['score'].tolist()), frame.index[0])
 # ────────────────────────────────────────────────────────────────────────────
 
 
+def test_decision_seam_is_orders_only() -> None:
+    """The decision seam is typed ``Order`` items only — no union, no ``Any``.
+
+    Spec `Decisions are orders only`: ``decide`` returns ``list[Order]`` and
+    the pipeline frames carry the same concrete type, so an exit/reduce is an
+    ordinary opposite-side ``Order`` and nothing in the seam allows a separate
+    exit-intent type.
+    """
+    # ``from __future__ import annotations`` keeps these as strings; compare
+    # the declaration text directly (``get_type_hints`` would need ``Order``
+    # live in the protocol module's namespace).
+    assert StrategyProtocol.decide.__annotations__["return"] == "list[Order]"
+    assert DecideOutput.__annotations__["decisions"] == "list[Order]"
+    assert SubmitInput.__annotations__["decisions"] == "list[Order]"
+
+
 def test_unknown_decision_item_is_rejected_loudly() -> None:
     """An untyped decision item is logged, never submitted, and recorded.
 
-    Spec `Typed decision seam`: only typed ``Order``/``ExitIntent`` items are
-    supported; anything else is rejected loudly for that tick and the tick
-    stays deterministic (the transcript records it as ``kind: other``).
+    Spec `Typed decision seam`: only typed ``Order`` items are supported;
+    anything else is rejected loudly for that tick and the tick stays
+    deterministic (the transcript records it as ``kind: other``).
     """
 
     class _UntypedStrategy(Strategy):

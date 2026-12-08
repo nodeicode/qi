@@ -52,7 +52,7 @@ flowchart TB
 
         subgraph STEP4["4. Author body + Submit"]
             DE["strategy.decide(events, portfolio)"]
-            SUB["SubmitDecisions (typed Order/ExitIntent)"]
+            SUB["SubmitDecisions (typed Orders)"]
             DE --> SUB
         end
 
@@ -88,7 +88,7 @@ typed node pipeline; anything environment-specific lives on the venue.
 4. ServeData              closed adjusted bars via get_data(subscription, ...)
 5. ShapeEvents            typed Events + injected read-only portfolio
 6. Decide                 strategy.decide(events, portfolio)  [author body]
-7. SubmitDecisions        typed Order/ExitIntent → execution client
+7. SubmitDecisions        typed Orders → execution client
 8. Transcript             deterministic decision record
 ```
 
@@ -136,7 +136,7 @@ scheduling) and `data_adapters` (non-subscription feeds).
 - **`ServeDataNode`** — serves closed adjusted bars through `get_data(subscription, start, end)`
 - **`ShapeEventsNode`** — typed `Events` + the injected read-only portfolio (always constructed)
 - **`DecideNode`** — the author body `strategy.decide(events, portfolio)` inside the `DECIDE` span
-- **`SubmitDecisionsNode`** — submits typed `Order`/`ExitIntent`; loud-rejects untyped items
+- **`SubmitDecisionsNode`** — submits typed `Order`s as-is; loud-rejects untyped items
 - **`TranscriptNode`** — appends the deterministic decision record
 
 ### Engine surface (`quant.core.engine`)

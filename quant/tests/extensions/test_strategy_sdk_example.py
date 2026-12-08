@@ -24,7 +24,7 @@ from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.portfolio import Side
 from quant.strategies import STRATEGY_REGISTRY, get_strategy
-from quant.strategies.base import ExitIntent, Strategy
+from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 
 
@@ -99,7 +99,18 @@ class DemoMAStrategy(Strategy):
         out: list = []
         for pos in portfolio.open_positions(self.name):
             if fast.iloc[-1] < slow.iloc[-1]:
-                out.append(ExitIntent(self.name, pos, reason="fast<slow"))
+                # An exit is the opposite-side order at the open qty, reason
+                # on ``tag`` — no separate exit-intent type.
+                side = Side.SELL if pos.direction > 0 else Side.BUY
+                out.append(
+                    make_order(
+                        self.config.instruments[0],
+                        side,
+                        pos.qty,
+                        strategy=self.name,
+                        tag="fast<slow",
+                    )
+                )
         if fast.iloc[-1] > slow.iloc[-1] and not portfolio.open_positions(self.name):
             instrument = self.config.instruments[0]
             out.append(make_order(instrument, Side.BUY, 100, strategy=self.name))
