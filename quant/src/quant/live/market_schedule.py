@@ -1,6 +1,5 @@
 import datetime
 import logging
-import time
 
 import pandas as pd
 from alpaca.trading.client import TradingClient
@@ -87,11 +86,3 @@ class MarketSchedule:
 
         now_time = to_utc_naive(now).time()
         return self.market_open_time <= now_time <= self.market_close_time
-
-    def wait_for_market_open(self, client: TradingClient | None) -> None:
-        """
-        Blocks until market is open.
-        """
-        while not self.is_market_open(client):
-            self.logger.info("Market is closed. Waiting...")
-            time.sleep(60)
