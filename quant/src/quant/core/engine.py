@@ -15,7 +15,7 @@ The engine resolves the strategy's declared subscriptions, serves closed
 bars from per-subscription ``_buffers`` (backtest replay or live data
 source), feeds the author body ``decide(events, portfolio)`` the typed event
 stream plus the injected read-only Portfolio, submits the returned typed
-``Order``/``ExitIntent`` items to the venue's execution client, and records
+``Order`` items to the venue's execution client, and records
 a deterministic decision transcript — so replay of (event stream + body +
 venue) reproduces identical decisions. The venue is the only seam that
 differs between backtest and live.
@@ -41,18 +41,13 @@ from quant.core.nodes import (
     ShapeEventsInput,
     SubmitInput,
     TranscriptInput,
-    exit_to_order,
     resolve_default_nodes,
 )
 from quant.core.protocols import StrategyProtocol
-from quant.instruments.base import Instrument
 from quant.observability import MonitorEmit
 from quant.order import Order
 from quant.portfolio import Portfolio as _Portfolio
 from quant.portfolio.base import Fill
-from quant.strategies.base import (  # layering-ok (author items the engine routes)
-    ExitIntent,
-)
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
 from quant.venue.base import DataSourceProtocol, Venue, to_utc_naive
@@ -89,25 +84,10 @@ def _order_record(order: Order) -> dict:
     }
 
 
-def _exit_record(intent: ExitIntent) -> dict:
-    """Deterministic transcript record for an ``ExitIntent`` manage-pass item."""
-    pos = intent.position
-    qty = float(getattr(pos, "qty", 0.0) or 0.0)
-    return {
-        "kind": "exit",
-        "strategy": intent.strategy,
-        "symbol": str(getattr(pos, "symbol", getattr(pos, "Ticker", "?"))),
-        "qty": qty,
-        "reason": intent.reason,
-    }
-
-
-def _item_record(item: Order | ExitIntent) -> dict:
-    """Transcript record for one decision item (typed Order / ExitIntent / other)."""
+def _item_record(item: Order) -> dict:
+    """Transcript record for one decision item (a typed ``Order`` or unknown)."""
     if isinstance(item, Order):
         return _order_record(item)
-    if isinstance(item, ExitIntent):
-        return _exit_record(item)
     return {"kind": "other", "value": str(item)}
 
 
@@ -130,7 +110,7 @@ class TradingEngine:
 
     One per strategy. ``process_strategy`` runs the typed node pipeline over
     the strategy's declared subscriptions, closed bars, and the read-only
-    Portfolio; submits typed orders/exit intents to the venue; and records a
+    Portfolio; submits typed orders to the venue; and records a
     deterministic decision transcript. Scheduling is per-subscription cadence
     on closed data PLUS the venue's session calendar.
     """
@@ -194,7 +174,6 @@ class TradingEngine:
             dict(getattr(config, "node_bodies", None) or {})
         )
         self._adapters = self._validated_adapters(config)
-        self._declared_instruments = tuple(self._collect_declared_instruments())
         self._validate_distinct_subscriptions()
 
     # ─ declarative-config fingerprint + re-resolution (live config reload) ─
@@ -299,7 +278,6 @@ class TradingEngine:
             dict(getattr(config, "node_bodies", None) or {})
         )
         self._adapters = self._validated_adapters(config)
-        self._declared_instruments = tuple(self._collect_declared_instruments())
         self._validate_distinct_subscriptions()
         declared_keys = {
             sub.key()
@@ -311,34 +289,6 @@ class TradingEngine:
             if key not in declared_keys:
                 self._buffers.pop(key, None)
                 self._last_delivered.pop(key, None)
-
-    def _collect_declared_instruments(self) -> list[Instrument]:
-        """Every typed instrument the strategy declares, de-duplicated.
-
-        Declared instruments and the subscription instruments merge (a
-        strategy may trade symbols it only declares, and subscribe to symbols
-        it only reads); the same key is kept once so an exit order resolves
-        the complete contract even when the position came from a snapshot.
-        """
-        config = getattr(self.strategy, "config", None)
-        insts = list(getattr(config, "instruments", None) or [])
-        if not insts:
-            insts = list(getattr(self.strategy, "instruments", None) or [])
-        infra = [
-            sub.instrument
-            for sub in self._nodes.resolve_subscriptions.run(
-                ResolveSubscriptionsInput(self.strategy)
-            ).subscriptions
-        ]
-        merged = [*insts, *infra]
-        out: list[Instrument] = []
-        seen: set[tuple] = set()
-        for i in merged:
-            key = i.key()
-            if key not in seen:
-                seen.add(key)
-                out.append(i)
-        return out
 
     # ─────────────────────────────────────────────────────────────────
     # Warm start (off the decision path)
@@ -500,7 +450,7 @@ class TradingEngine:
                 strategy_name=s_name,
             )
         )
-        decisions: list[Order | ExitIntent] = decided.decisions
+        decisions: list[Order] = decided.decisions
 
         # 7. SubmitDecisions — submit to the venue, report fills.
         cadence = due[0].cadence if hasattr(due[0], "cadence") else "1h"
@@ -541,19 +491,18 @@ class TradingEngine:
     def submit_decisions(
         self,
         venue: Venue,
-        decisions: list[Order | ExitIntent],
+        decisions: list[Order],
         *,
         now: datetime.datetime | pd.Timestamp | None = None,
         cadence: str | None = None,
     ) -> list[Fill | None]:
         """Submit the author body's decisions to *venue* and report fills.
 
-        Every typed ``Order`` is submitted to the venue's execution client;
-        each ``ExitIntent`` is translated into a closing typed ``Order`` for
-        the position (opposite side, open quantity) built on the position's
-        instrument, then submitted. Returns one reported fill per decision
-        item (``None`` for a rejected/gated order). Unknown decision items
-        are rejected loudly (logged) and never submitted.
+        Every typed ``Order`` is submitted to the venue's execution client
+        as-is (an exit/reduce is already an opposite-side order the author
+        built). Returns one reported fill per decision item (``None`` for a
+        rejected/gated order). Unknown decision items are rejected loudly
+        (logged) and never submitted.
         """
         out = self._nodes.submit_decisions.run(
             SubmitInput(
@@ -564,20 +513,6 @@ class TradingEngine:
                 cadence=cadence,
                 log=self._log,
                 monitor_emit=self._monitor_emit,
-                declared_instruments=self._declared_instruments,
             )
         )
         return out.fills
-
-    def _exit_to_order(self, intent: ExitIntent) -> Order | None:
-        """A closing typed ``Order`` for one manage-pass ``ExitIntent``.
-
-        Pinned-node body shared with the pipeline (kept as a stable method so
-        callers/tests drive the same translation the pipeline uses).
-        """
-        return exit_to_order(
-            intent,
-            self.strategy,
-            self._log,
-            self._declared_instruments,
-        )

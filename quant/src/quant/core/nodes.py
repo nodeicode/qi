@@ -24,16 +24,11 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 import pandas as pd
 
 from quant.data.subscription import Subscription
-from quant.instruments.base import Instrument
 from quant.observability import MonitorEmit, Span, SpanName
-from quant.order import Order, make_order
+from quant.order import Order
 from quant.portfolio import Portfolio as _Portfolio
-from quant.portfolio import Side
-from quant.portfolio.base import Fill, Position
+from quant.portfolio.base import Fill
 from quant.portfolio.portfolio import _ReadOnlyPortfolio
-from quant.strategies.base import (  # layering-ok (author items the engine routes)
-    ExitIntent,
-)
 from quant.utils.time import closed_bar_asof, is_daily_cadence
 from quant.venue.base import DataSourceProtocol, Venue
 
@@ -52,7 +47,6 @@ __all__ = [
     "PipelineNodes",
     "SchedulingRule",
     "SchedulingRuleNode",
-    "exit_to_order",
     "resolve_default_nodes",
 ]
 
@@ -243,21 +237,18 @@ class DecideInput:
 
 @dataclass(frozen=True)
 class DecideOutput:
-    decisions: list[Order | ExitIntent]
+    decisions: list[Order]
 
 
 @dataclass(frozen=True)
 class SubmitInput:
     venue: Venue
-    decisions: list[Order | ExitIntent]
+    decisions: list[Order]
     strategy: StrategyProtocol
     now: pd.Timestamp | None
     cadence: str | None
     log: logging.Logger
     monitor_emit: MonitorEmit | None
-    #: Strategy-declared typed instruments, resolved once by the engine and
-    #: threaded in so exit-to-order resolution never re-derives them.
-    declared_instruments: tuple[Instrument, ...]
 
 
 @dataclass(frozen=True)
@@ -496,8 +487,8 @@ class DecideNode:
     """The author body seam: ``strategy.decide(events, portfolio_view)``.
 
     The single decision function both environments drive; returns typed
-    ``Order``/``ExitIntent`` items (never untyped signal strings). Author
-    body errors fail this tick loudly (logged + monitored), not silently.
+    ``Order`` items only (never untyped signal strings). Author body errors
+    fail this tick loudly (logged + monitored), not silently.
     """
 
     name = "Decide"
@@ -517,13 +508,12 @@ class DecideNode:
 class SubmitDecisionsNode:
     """Default body: submit every typed decision item to the venue's client.
 
-    Every typed ``Order`` is submitted; each ``ExitIntent`` is translated
-    into a closing typed ``Order`` for the position (opposite side, open
-    quantity) built on the position's instrument, then submitted. Returns one
-    reported fill per decision item (``None`` for a rejected/gated order).
-    Unknown decision items are rejected loudly — logged + surfaced through
-    telemetry — and never submitted (spec `decision-engine` Typed decision
-    seam).
+    Every typed ``Order`` is submitted as-is — the author already expressed
+    an exit/reduce as an opposite-side order, so no translation happens here.
+    Returns one reported fill per decision item (``None`` for a
+    rejected/gated order). Unknown decision items are rejected loudly —
+    logged + surfaced through telemetry — and never submitted (spec
+    `decision-engine` Decisions are orders only).
     """
 
     name = "SubmitDecisions"
@@ -543,51 +533,30 @@ class SubmitDecisionsNode:
 
         fills: list[Fill | None] = []
         for item in inputs.decisions:
-            if isinstance(item, ExitIntent):
-                order = self._exit_to_order(item, inputs)
-                if order is None:
-                    fills.append(None)
-                    continue
-            elif isinstance(item, Order):
-                order = item
-            else:
-                # Not a typed decision item: loud rejection, never submitted.
-                inputs.log.error(
-                    "[%s] author body returned untyped decision item %r — "
-                    "rejected for this tick (only Order/ExitIntent are supported)",
-                    getattr(inputs.strategy, "name", "?"),
-                    item,
-                )
-                # Surface the rejection through telemetry too, so live
-                # monitoring can detect invalid author output (not just the
-                # console/file logger). DecideNode's timing event carries no
-                # rejection detail, so emit a dedicated event here.
-                if inputs.monitor_emit is not None:
-                    inputs.monitor_emit(
-                        {
-                            "kind": "decision_rejected",
-                            "strategy": getattr(inputs.strategy, "name", "?"),
-                            "item": str(item),
-                        }
-                    )
-                fills.append(None)
+            if isinstance(item, Order):
+                fills.append(submit(item, now=inputs.now, cadence=inputs.cadence))
                 continue
-            fills.append(submit(order, now=inputs.now, cadence=inputs.cadence))
+            # Not a typed decision item: loud rejection, never submitted.
+            inputs.log.error(
+                "[%s] author body returned untyped decision item %r — "
+                "rejected for this tick (only Order is supported)",
+                getattr(inputs.strategy, "name", "?"),
+                item,
+            )
+            # Surface the rejection through telemetry too, so live monitoring
+            # can detect invalid author output (not just the console/file
+            # logger). DecideNode's timing event carries no rejection detail,
+            # so emit a dedicated event here.
+            if inputs.monitor_emit is not None:
+                inputs.monitor_emit(
+                    {
+                        "kind": "decision_rejected",
+                        "strategy": getattr(inputs.strategy, "name", "?"),
+                        "item": str(item),
+                    }
+                )
+            fills.append(None)
         return SubmitOutput(fills=fills)
-
-    def _exit_to_order(self, intent: ExitIntent, inputs: SubmitInput) -> Order | None:
-        """A closing typed ``Order`` for one manage-pass ``ExitIntent``.
-
-        Node-local thin wrapper; the shared translation body is
-        :func:`exit_to_order` so the engine's public ``_exit_to_order`` and the
-        pipeline translate exits through the exact same code path.
-        """
-        return exit_to_order(
-            intent,
-            inputs.strategy,
-            inputs.log,
-            inputs.declared_instruments,
-        )
 
 
 class TranscriptNode:
@@ -662,57 +631,6 @@ _DEFAULT_BODIES: dict[str, Any] = {
     "SubmitDecisions": SubmitDecisionsNode(),
     "Transcript": TranscriptNode(),
 }
-
-
-def exit_to_order(
-    intent: ExitIntent,
-    strategy: StrategyProtocol,
-    log: logging.Logger,
-    declared_instruments: tuple[Instrument, ...],
-) -> Order | None:
-    """A closing typed ``Order`` for one manage-pass ``ExitIntent``.
-
-    Shared by the ``SubmitDecisions`` node and the engine's public
-    ``submit_decisions``/``_exit_to_order`` surface: prefer the
-    strategy-declared resolution (it carries the complete contract —
-    multiplier, tick size, margin). A snapshot- or dict-recovered position
-    only holds an identity; its reconstructed instrument may be a bare
-    placeholder without those facts, so it is a fallback, never the first
-    choice when the strategy declares the symbol.
-    """
-    position = intent.position
-    if position is None:
-        return None
-    instrument = _instrument_for(position, declared_instruments)
-    if instrument is None:
-        instrument = position.instrument
-    if instrument is None:
-        log.warning(
-            "[%s] exit intent %s has no instrument — skipping exit",
-            getattr(strategy, "name", "?"),
-            intent,
-        )
-        return None
-    direction = int(getattr(position, "direction", 1) or 1)
-    side = Side.SELL if direction > 0 else Side.BUY
-    qty = float(getattr(position, "qty", 0.0) or 0.0)
-    if qty <= 0:
-        return None
-    return make_order(instrument, side, qty, strategy=intent.strategy)
-
-
-def _instrument_for(
-    position: Position,
-    declared_instruments: tuple[Instrument, ...],
-) -> Instrument | None:
-    """Resolve a position's typed instrument from the strategy declarations."""
-    symbol = position.symbol
-    if not symbol:
-        return None
-    for inst in declared_instruments:
-        if inst.symbol == symbol:
-            return inst
-    return None
 
 
 class SchedulingRuleNode(DetermineDueNode):

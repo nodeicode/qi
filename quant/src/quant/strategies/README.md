@@ -49,7 +49,7 @@ structural `StrategyProtocol`) and declares:
 The author body is the entire decision logic:
 
 ```python
-def decide(self, events, portfolio) -> list[Order | ExitIntent]:
+def decide(self, events, portfolio) -> list[Order]:
 ```
 
 - `events` — closed adjusted bars for the due subscriptions (`events.bars(symbol)`
@@ -57,8 +57,9 @@ def decide(self, events, portfolio) -> list[Order | ExitIntent]:
   feeds read via `events.data(feed)`);
 - `portfolio` — the injected read-only portfolio holding this strategy's open
   positions (always a constructed view, never `None`);
-- returns typed `Order` items (built with `quant.order.make_order`) and/or
-  `ExitIntent` items (from `quant.strategies.base`) — no signal strings.
+- returns typed `Order` items (built with `quant.order.make_order`) — an
+  exit/reduce is an opposite-side `Order` sized by the author from the open
+  position, reason on `tag` — no signal strings and no separate exit type.
 
 There is no 3-method contract (`calculate_indicators` / `generate_signals` /
 `manage_trade`), no signal-string routing, and no engine-side
@@ -76,7 +77,7 @@ strategy, per cycle (live) or per bar (backtest), over the node pipeline:
 4. ServeData              closed adjusted bars via get_data(subscription, ...)
 5. ShapeEvents            typed Events + injected read-only portfolio
 6. Decide                 YOUR strategy.decide(events, portfolio)
-7. SubmitDecisions        typed Order/ExitIntent → venue execution client
+7. SubmitDecisions        typed Orders → venue execution client
 8. Transcript             deterministic decision record
 ```
 

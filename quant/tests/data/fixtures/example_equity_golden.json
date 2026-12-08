@@ -3853,7 +3853,7 @@
       "ExitPrice": 99.03232337997063,
       "ExitTime": "2024-01-04T15:00:00",
       "PnL": -4251.079444954176,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     },
     {
@@ -3866,7 +3866,7 @@
       "ExitPrice": 101.96799395383398,
       "ExitTime": "2024-01-12T15:00:00",
       "PnL": -4864.598103801644,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     },
     {
@@ -3879,7 +3879,7 @@
       "ExitPrice": 104.30462745661873,
       "ExitTime": "2024-01-15T15:00:00",
       "PnL": -3739.831332613005,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     },
     {
@@ -3892,7 +3892,7 @@
       "ExitPrice": 107.293313224781,
       "ExitTime": "2024-01-23T15:00:00",
       "PnL": -4179.520301727462,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     },
     {
@@ -3905,7 +3905,7 @@
       "ExitPrice": 109.57470223922276,
       "ExitTime": "2024-01-26T15:00:00",
       "PnL": -3311.9531618017672,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     },
     {
@@ -3918,7 +3918,7 @@
       "ExitPrice": 112.61954450475267,
       "ExitTime": "2024-02-03T15:00:00",
       "PnL": -3613.6781041628383,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     },
     {
@@ -3931,7 +3931,7 @@
       "ExitPrice": 114.84244399436803,
       "ExitTime": "2024-02-06T15:00:00",
       "PnL": -2953.375897760379,
-      "Reason": "Signal",
+      "Reason": "exit",
       "Signal": "example_equity"
     }
   ]

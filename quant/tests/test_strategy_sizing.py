@@ -18,9 +18,9 @@ import pytest
 
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
-from quant.order import make_order
+from quant.order import Order, make_order
 from quant.portfolio import Fill, Portfolio, Side
-from quant.strategies.base import ExitIntent, Strategy
+from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot, size_futures_margin
 
@@ -252,20 +252,24 @@ class FuturesMaCross(Strategy):
         Subscription(instrument=_ES, datatype=Datatype.BARS, cadence="1h")
     ]
 
-    def decide(self, events, portfolio) -> list:
+    def decide(self, events, portfolio) -> list[Order]:
         bars = events.bars(_ES.symbol)
         spot = float(bars["Close"].iloc[-1])
         at = bars.index[-1]
-        out: list = []
+        out: list[Order] = []
 
         # Manage pass — the folded risk-exit evaluation over the portfolio.
         # The injected portfolio exposes its open positions read-only; the
         # author filters for its own strategy's positions to evaluate exits.
+        # An exit is the opposite-side order at the open qty, reason on ``tag``.
         for pos in portfolio.positions.values():
             if pos.strategy != self.name:
                 continue
             if exit_risk_hit(pos, self.config, spot=spot, at=at):
-                out.append(ExitIntent(self.name, position=pos, reason="risk_exit"))
+                side = Side.SELL if pos.direction > 0 else Side.BUY
+                out.append(
+                    make_order(_ES, side, pos.qty, strategy=self.name, tag="risk_exit")
+                )
 
         # Signal pass — sizing from margin/multiplier + portfolio, no order
         # when the sizing is zero.
@@ -283,23 +287,24 @@ class TestDecideFoldsSizingAndRiskExits:
         bars = _ohlcv(close=4_136.0, n=1, start="2024-01-02 10:00")
         out = FuturesMaCross().decide(_Events(bars), pf)
 
-        assert any(isinstance(item, ExitIntent) for item in out)
-        risk_exit = next(item for item in out if isinstance(item, ExitIntent))
-        assert risk_exit.reason == "risk_exit"
+        # The manage-pass exit is the opposite-side order at the open qty,
+        # with the reason carried on ``tag``.
+        risk_exit = next(item for item in out if item.tag == "risk_exit")
+        assert risk_exit.side is Side.SELL  # long 1 -> opposing sell
+        assert risk_exit.quantity == 1
+        assert risk_exit.strategy == "futures_ma"
 
-        orders = [item for item in out if not isinstance(item, ExitIntent)]
-        assert orders  # entry order for the cross
-        order = orders[0]
-        assert order.instrument is _ES
-        assert order.quantity == 8  # 100_000 // 12_000 margin
-        assert order.strategy == "futures_ma"
+        entry = next(item for item in out if item.tag is None)
+        assert entry.instrument is _ES
+        assert entry.quantity == 8  # 100_000 // 12_000 margin
+        assert entry.strategy == "futures_ma"
 
     def test_zero_sizing_produces_no_order(self) -> None:
         pf = Portfolio(starting_equity=10_000.0)
         bars = _ohlcv(close=4_500.0, n=1)
         out = FuturesMaCross().decide(_Events(bars), pf)
-        # 10_000 < 12_000 margin → no contracts → no order emitted.
-        assert all(isinstance(item, ExitIntent) for item in out) or out == []
+        # 10_000 < 12_000 margin and no open position → no order emitted.
+        assert out == []
 
     def test_risk_exits_fire_on_the_legacy_max_hold_condition(self) -> None:
         pf = Portfolio(starting_equity=100_000.0)
@@ -308,13 +313,7 @@ class TestDecideFoldsSizingAndRiskExits:
         # condition the old manage evaluation classified as a max_hold exit.
         bars = _ohlcv(close=4_400.0, n=1, start="2024-01-02 13:00")
         out = FuturesMaCross().decide(_Events(bars), pf)
-        assert any(isinstance(item, ExitIntent) for item in out)
-
-
-def test_exit_intent_carries_strategy_position_reason() -> None:
-    intent = ExitIntent("futures_ma", position=object(), reason="stop")
-    assert intent.strategy == "futures_ma"
-    assert intent.reason == "stop"
+        assert any(item.tag == "risk_exit" for item in out)
 
 
 # ========================================================================

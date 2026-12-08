@@ -8,41 +8,21 @@ body replaces the legacy two-half pipeline (separate indicator/signal/manage
 methods plus engine-side exit evaluation) — that contracted surface no longer
 exists anywhere in the SDK.
 
-``decide`` returns a list of decision items: typed ``Order``\ s the strategy
-builds through ``make_order(instrument, …)`` (``quant.order``), or exit intents for positions held
-in the injected (read-only) portfolio. The strategy sizes from instrument
-contract facts + the portfolio — no engine- or registry-owned sizing exists on
-this surface. The 3-method contracted surface (separate indicator / signal /
-manage methods) no longer exists anywhere in the SDK; every strategy uses this
-one author body.
+``decide`` returns a list of typed ``Order``\ s the strategy builds through
+``make_order(instrument, …)`` (``quant.order``) — an exit or reduce is simply
+an opposite-side ``Order`` sized by the author from the open position.
+The strategy sizes from instrument contract facts + the portfolio — no
+engine- or registry-owned sizing exists on this surface. The 3-method
+contracted surface (separate indicator / signal / manage methods) no longer
+exists anywhere in the SDK; every strategy uses this one author body.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, ClassVar
 
-from quant.portfolio.base import Position
+from quant.order import Order
 from quant.venue import registered_venues, venue_registered
-
-if TYPE_CHECKING:
-    from quant.order import Order
-
-
-@dataclass(frozen=True)
-class ExitIntent:
-    """One manage-pass exit request for a position held in the injected portfolio.
-
-    The author body returns these alongside entry orders: each intent names
-    the strategy owning the position and the open position itself (read from
-    the injected ``portfolio``), plus an optional human-readable reason. The
-    engine routes every returned intent to the venue — no engine-side
-    evaluate_manage_exit machinery runs.
-    """
-
-    strategy: str
-    position: Position
-    reason: str = ""
 
 
 class Strategy:
@@ -83,13 +63,15 @@ class Strategy:
                 f"{venue!r}; registered venues: {registered_venues()}"
             )
 
-    def decide(self, events, portfolio) -> list[Order | ExitIntent]:
+    def decide(self, events, portfolio) -> list[Order]:
         """Author body: generate entries and evaluate positions for exits.
 
         ``events`` are closed bars delivered for the strategy's subscriptions;
         ``portfolio`` is the injected read-only portfolio holding this
-        strategy's open positions. Returns a list of typed ``Order``/exit
-        intents (empty = do nothing).
+        strategy's open positions. Returns a list of typed ``Order`` objects
+        the author builds through ``make_order``; an exit/reduce is an
+        opposite-side ``Order`` sized by the author from the open position
+        (empty = do nothing).
         """
         raise NotImplementedError(
             f"Strategy {type(self).__name__!r} must implement decide(events, portfolio)"

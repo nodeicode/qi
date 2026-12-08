@@ -13,7 +13,7 @@ from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Side
-from quant.strategies.base import ExitIntent, Strategy
+from quant.strategies.base import Strategy
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
 from tests.live.conftest import always_open_venue
@@ -93,10 +93,20 @@ class DummyStrategy(Strategy, LiveStrategyProtocol):
         close = float(bars["Close"].iloc[-1])
         out: list = []
 
-        # Manage pass — exit an open position when the toggle is set.
+        # Manage pass — exit an open position when the toggle is set: an exit
+        # is the opposite-side order at the open qty, reason on ``tag``.
         for pos in portfolio.open_positions(self.name):
             if self.exit_on:
-                out.append(ExitIntent(self.name, pos, reason="test exit"))
+                side = Side.SELL if pos.direction > 0 else Side.BUY
+                out.append(
+                    make_order(
+                        self.instruments[0],
+                        side,
+                        pos.qty,
+                        strategy=self.name,
+                        tag="test exit",
+                    )
+                )
 
         # Signal pass — BUY when flat, sized on the instrument lot + buying power.
         if not self.exit_on and not portfolio.open_positions(self.name):

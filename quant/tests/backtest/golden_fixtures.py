@@ -21,9 +21,9 @@ import pandas as pd
 
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
-from quant.order import make_order
+from quant.order import Order, make_order
 from quant.portfolio import Side
-from quant.strategies.base import ExitIntent, Strategy
+from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -87,19 +87,30 @@ class GoldenEquityStrategy(Strategy):
         self._n = max(1, int(n))
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
+    def decide(self, events, portfolio) -> list[Order]:
         bars = events.bars(TICKER)
         # Typed decision seam: a non-due symbol reads as an empty frame, never None.
         if bars.empty:
             return []
         now = bars.index[-1]
         close = float(bars["Close"].iloc[-1])
-        out: list = []
+        out: list[Order] = []
 
-        # Manage pass — the folded exit evaluation (legacy manage_trade role).
+        # Manage pass — the folded exit evaluation (legacy manage_trade role):
+        # an exit is an opposite-side order at the open qty, reason on ``tag``.
         for pos in portfolio.open_positions(self.name):
-            if exit_risk_hit(pos, self.config, spot=close, at=now):
-                out.append(ExitIntent(self.name, pos, reason="max hold"))
+            if not exit_risk_hit(pos, self.config, spot=close, at=now):
+                continue
+            side = Side.SELL if pos.direction > 0 else Side.BUY
+            out.append(
+                make_order(
+                    self.instruments[0],
+                    side,
+                    pos.qty,
+                    strategy=self.name,
+                    tag="max hold",
+                )
+            )
 
         # Signal pass — BUY every N-th served bar, sized on the instrument lot.
         if (

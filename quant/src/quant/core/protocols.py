@@ -8,9 +8,6 @@ from quant.venue.base import DataSourceProtocol as DataHandlerProtocol
 
 if TYPE_CHECKING:
     from quant.order import Order
-    from quant.strategies.base import (  # layering-ok (author exit intents on the protocol)
-        ExitIntent,
-    )
 
 # Re-exports made explicit so ruff and static analysis see them as used (a name
 # listed in ``__all__`` counts as a use); the live package imports DataHandler-
@@ -33,7 +30,7 @@ class StrategyProtocol(Protocol):
     A strategy declares its typed instruments, data subscriptions, and venue,
     then implements a single author body ``decide(events, portfolio)`` that
     BOTH generates entries and evaluates the portfolio's existing open
-    positions for exits. It returns typed ``Order``/exit intents — no signal
+    positions for exits. It returns typed ``Order`` items only — no signal
     strings or 3-method contracted ``calculate_indicators`` /
     ``generate_signals`` / ``manage_trade`` surface appears here.
     """
@@ -46,9 +43,9 @@ class StrategyProtocol(Protocol):
 
     # ``events`` and ``portfolio`` are the engine-injected author surfaces; a
     # strategy types them locally, so the protocol keeps them structural. The
-    # return is concrete: typed ``Order``/``ExitIntent`` items only (spec
-    # `decision-engine` Typed decision seam) — never ``Any`` items.
-    def decide(self, events: object, portfolio: object) -> list[Order | ExitIntent]:
+    # return is concrete: typed ``Order`` items only (spec `decision-engine`
+    # Typed decision seam) — never ``Any`` items.
+    def decide(self, events: object, portfolio: object) -> list[Order]:
         raise NotImplementedError
 
 
