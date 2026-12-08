@@ -1,19 +1,24 @@
-"""Trading Engine — shared decision harness for backtest and live (strategy-dataflow).
+"""Trading Engine — shared decision harness for backtest and live (node pipeline).
 
 ``TradingEngine`` is the single deterministic decision entry point both
 environments drive: the class name, import path, and public entry points
 (``process_strategy(strategy, now, venue)`` and ``warmup(now)``) are
-unchanged, only the internal pipeline is reshaped in place. It is no longer a
-signal-string driver: it resolves the strategy's declared subscriptions,
-serves closed bars from per-subscription ``_buffers`` (backtest replay or live
-data source), feeds the author body ``decide(events, portfolio)`` the typed
-event stream plus the injected read-only Portfolio, submits the returned typed
-``Order``/``ExitIntent`` items to the venue's execution client, and records a
-deterministic decision transcript — so replay of (event stream + body + venue)
-reproduces identical decisions.
+unchanged. Its decision path is a typed, acyclic **node pipeline**
+(``quant.core.nodes``) in pinned order — ResolveSubscriptions → DetermineDue
+→ GateBySession → ServeData → ShapeEvents → decide → SubmitDecisions →
+Transcript — topologically identical in backtest and live (parity is the
+arrows). Only the *bodies* of the replaceable nodes (``DetermineDue`` custom
+scheduling, data adapters at the ServeData→ShapeEvents seam) are
+strategy-selectable; the venue-session gate is pinned and never replaceable.
 
-Gates, sizing, and the manage-pass live in the author body, not here; the venue
-is the only seam that differs between backtest and live.
+The engine resolves the strategy's declared subscriptions, serves closed
+bars from per-subscription ``_buffers`` (backtest replay or live data
+source), feeds the author body ``decide(events, portfolio)`` the typed event
+stream plus the injected read-only Portfolio, submits the returned typed
+``Order``/``ExitIntent`` items to the venue's execution client, and records
+a deterministic decision transcript — so replay of (event stream + body +
+venue) reproduces identical decisions. The venue is the only seam that
+differs between backtest and live.
 """
 
 from __future__ import annotations
@@ -24,19 +29,32 @@ from typing import Any
 
 import pandas as pd
 
+from quant.core.nodes import (
+    DataAdapter,
+    DecideInput,
+    DetermineDueInput,
+    Events,
+    GateInput,
+    PipelineNodes,
+    ResolveSubscriptionsInput,
+    ServeDataInput,
+    ShapeEventsInput,
+    SubmitInput,
+    TranscriptInput,
+    exit_to_order,
+    resolve_default_nodes,
+)
 from quant.core.protocols import StrategyProtocol
-from quant.data.subscription import Subscription
 from quant.instruments.base import Instrument
-from quant.observability import MonitorEmit, Span, SpanName
-from quant.order import Order, make_order
+from quant.observability import MonitorEmit
+from quant.order import Order
 from quant.portfolio import Portfolio as _Portfolio
-from quant.portfolio.base import Fill, Position
-from quant.portfolio.portfolio import _ReadOnlyPortfolio
+from quant.portfolio.base import Fill
 from quant.strategies.base import (  # layering-ok (author items the engine routes)
     ExitIntent,
 )
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.utils.time import closed_bar_asof, is_daily_cadence
+from quant.utils.time import closed_bar_asof
 from quant.venue.base import DataSourceProtocol, Venue, to_utc_naive
 
 __all__ = ["Events", "TradingEngine"]
@@ -54,35 +72,6 @@ def _iso(value: datetime.datetime | pd.Timestamp) -> str:
         return to_utc_naive(pd.Timestamp(value)).isoformat()
     except (TypeError, ValueError):
         return str(value)
-
-
-class Events:
-    """Typed event stream delivered to the author body on one processing tick.
-
-    Due-only by design: the stream carries the closed-bar frames of the
-    subscriptions whose cadence advanced on this tick (``process_strategy``
-    serves exactly the due subscriptions). A subscription that closed no new
-    bar since the previous tick is absent, and ``events.bars(symbol)``
-    returns ``None`` for it — the author body must not read a non-due
-    subscription as up-to-date. ``events.bars()`` with no argument returns
-    the lone due frame, or a dict keyed by symbol when several subscriptions
-    advanced.
-    """
-
-    def __init__(self, buffers: dict[str, pd.DataFrame]) -> None:
-        # ``buffers`` is the due subscription frames keyed by symbol (built by
-        # ``process_strategy``), not the engine's full per-key cache.
-        self._buffers = buffers
-
-    def bars(
-        self, symbol: str | None = None
-    ) -> pd.DataFrame | dict[str, pd.DataFrame] | None:
-        """Closed adjusted due frames, or ``None`` for a non-advanced symbol."""
-        if symbol is None:
-            if len(self._buffers) == 1:
-                return next(iter(self._buffers.values()))
-            return dict(self._buffers)
-        return self._buffers.get(symbol)
 
 
 def _order_record(order: Order) -> dict:
@@ -139,9 +128,9 @@ def _fill_record(fill: Fill | None) -> dict | None:
 class TradingEngine:
     """Shared decision harness used by both backtester and live trader.
 
-    One per strategy. ``process_strategy`` serves the strategy's declared
-    subscriptions, drives the author body over closed bars + the read-only
-    Portfolio, submits typed orders/exit intents to the venue, and records a
+    One per strategy. ``process_strategy`` runs the typed node pipeline over
+    the strategy's declared subscriptions, closed bars, and the read-only
+    Portfolio; submits typed orders/exit intents to the venue; and records a
     deterministic decision transcript. Scheduling is per-subscription cadence
     on closed data PLUS the venue's session calendar.
     """
@@ -173,7 +162,7 @@ class TradingEngine:
         # Data handler fulfilling ``get_data(subscription, ...)`` (live
         # AlpacaDataHandler, or the seeded BacktestDataHandler in backtest).
         # ``None`` is a real mode: bars then come from the venue's own
-        # ``data_source`` (``_serve_window`` falls back per-tick).
+        # ``data_source`` (the ServeData node falls back per-tick).
         self.data_handler = data_handler
         self._monitor_emit = monitor_emit
         self._log = logging.getLogger(
@@ -194,33 +183,162 @@ class TradingEngine:
         # effects) — the artifact replay/determinism goldens are pinned to.
         self.transcript: list[dict] = []
 
-    def _prune_buffers(self) -> None:
-        """Enforce ``_BUFFER_MAXLEN``: evict the oldest subscription buffer.
+        # The typed pipeline: default bodies overlaid with the strategy's
+        # config-declared node overrides (``config.node_bodies`` /
+        # ``config.data_adapters``). ``resolve_default_nodes`` rejects any
+        # override on a non-replaceable node (e.g. ``GateBySession``) at
+        # construction — the venue-session gate is pinned (spec
+        # `decision-engine` Session gate authority).
+        self._config_fingerprint = self._fingerprint_config(config)
+        self._nodes: PipelineNodes = resolve_default_nodes(
+            dict(getattr(config, "node_bodies", None) or {})
+        )
+        self._adapters = self._validated_adapters(config)
+        self._declared_instruments = tuple(self._collect_declared_instruments())
+        self._validate_distinct_subscriptions()
 
-        ``_buffers`` is insertion-ordered, so the first key inserted is the
-        oldest; dropping it keeps memory bounded when a run widens the
-        subscription set, making the max-len contract real rather than claimed.
+    # ─ declarative-config fingerprint + re-resolution (live config reload) ─
+
+    def _fingerprint_config(self, config: BaseStrategyConfig | None) -> tuple[Any, ...]:
+        """A stable key for the declarative fields the engine caches.
+
+        ``node_bodies`` / ``data_adapters`` / ``instruments`` /
+        ``subscriptions`` are the fields that decide the node topology, the
+        adapter bodies, and the declared instrument set. The live trader's
+        config sync mutates a strategy's config in place; comparing a
+        fingerprint of just these fields detects that change so the engine can
+        re-resolve its caches atomically (spec `decision-engine` Signal cache
+        and warm start: config change invalidates state).
+
+        ``node_bodies`` values and ``data_adapters`` entries are arbitrary
+        bodies, compared by identity (a reload creates fresh bodies); declared
+        instruments/subscriptions compare by their canonical ``key()`` so a
+        re-ordered or edited declaration is still caught.
         """
-        while len(self._buffers) > self._BUFFER_MAXLEN:
-            oldest = next(iter(self._buffers))
-            del self._buffers[oldest]
-            self._last_delivered.pop(oldest, None)
 
-    # ─────────────────────────────────────────────────────────────────
-    # Declared surface resolution
-    # ─────────────────────────────────────────────────────────────────
+        def _subkeys(field: str) -> tuple:
+            items = getattr(config, field, None) or []
 
-    def _resolve_subscriptions(self, strategy: StrategyProtocol) -> list[Any]:
-        """The strategy's declared ``(instrument, datatype, cadence)`` list.
+            def _key(item: object) -> object:
+                # Declared instruments/subscriptions carry a canonical ``key()``;
+                # a foreign item falls back to its identity so it still
+                # fingerprints (and a reload with a fresh object is caught).
+                return getattr(item, "key", lambda: id(item))()
 
-        Config is the source of truth, falling back to the strategy class/all
-        instance attributes (the declarative ``Strategy`` base surface).
+            return tuple(_key(i) for i in items)
+
+        return (
+            tuple(sorted(getattr(config, "node_bodies", None) or [])),
+            tuple(id(a) for a in (getattr(config, "data_adapters", None) or [])),
+            _subkeys("instruments"),
+            _subkeys("subscriptions"),
+            getattr(config, "venue", None),
+            # BARS_LOOKBACK_DAYS controls the served window; changing it must
+            # re-resolve so the author reads the new lookback, not a stale one.
+            getattr(config, "BARS_LOOKBACK_DAYS", None),
+        )
+
+    def _validated_adapters(
+        self, config: BaseStrategyConfig | None
+    ) -> list[DataAdapter]:
+        """The config's data adapters, each verified to be a DataAdapter.
+
+        Rejects at construction (like scheduling bodies are rejected) rather
+        than failing on the first due tick after delivery state has already
+        advanced. An adapter must expose a callable ``adapt``; a bare object
+        is a misdeclaration, not a runtime surprise.
         """
-        config = getattr(strategy, "config", None)
-        subs = list(getattr(config, "subscriptions", None) or [])
-        if not subs:
-            subs = list(getattr(strategy, "subscriptions", None) or [])
-        return subs
+        adapters = list(getattr(config, "data_adapters", None) or [])
+        for adapter in adapters:
+            if not callable(getattr(adapter, "adapt", None)):
+                raise TypeError(
+                    "data_adapters entries must implement DataAdapter.adapt("
+                    f"events, portfolio); got {type(adapter).__name__}"
+                )
+        return [a for a in adapters if callable(getattr(a, "adapt", None))]
+
+    def _validate_distinct_subscriptions(self) -> None:
+        """Reject two declared subscriptions on the same symbol.
+
+        The author surface reads bars by symbol (``Events.bars(symbol)``), so
+        two different cadences on one symbol would silently collapse into a
+        single frame and the author body could never see both (spec
+        `decision-engine` Typed decision seam / Bar-driven scheduling). A clear
+        construction-time error beats silently dropping one cadence's data.
+        """
+        by_symbol: dict[str, str] = {}
+        for sub in self._nodes.resolve_subscriptions.run(
+            ResolveSubscriptionsInput(self.strategy)
+        ).subscriptions:
+            symbol = sub.instrument.symbol
+            prev = by_symbol.get(symbol)
+            if prev is not None and prev != sub.cadence:
+                raise ValueError(
+                    f"Strategy {getattr(self.strategy, 'name', '?')!r} declares "
+                    f"two subscriptions on symbol {symbol!r} ({prev} and "
+                    f"{sub.cadence}) — the author surface keys bars by symbol "
+                    "and could never read both cadences; use one cadence per "
+                    "symbol."
+                )
+            by_symbol[symbol] = sub.cadence
+
+    def _reload_declarations(self) -> None:
+        """Re-resolve node topology, adapters, and instruments after config change.
+
+        Called when ``_fingerprint_config`` changes between ticks (live config
+        adoption). Rebuilds every cache that depends on the declarative fields,
+        refreshes the author-body lookback from the current config, and prunes
+        the per-subscription delivery state to the newly declared subscriptions
+        (dropping keys that are no longer declared). Delivery for a subscription
+        that survives the reload is preserved so its bars are not re-presented
+        as new history (spec `decision-engine` Signal cache and warm start).
+        """
+        config = getattr(self.strategy, "config", None)
+        self._lookback_days = int(getattr(config, "BARS_LOOKBACK_DAYS", 120))
+        self._nodes = resolve_default_nodes(
+            dict(getattr(config, "node_bodies", None) or {})
+        )
+        self._adapters = self._validated_adapters(config)
+        self._declared_instruments = tuple(self._collect_declared_instruments())
+        self._validate_distinct_subscriptions()
+        declared_keys = {
+            sub.key()
+            for sub in self._nodes.resolve_subscriptions.run(
+                ResolveSubscriptionsInput(self.strategy)
+            ).subscriptions
+        }
+        for key in list(self._buffers):
+            if key not in declared_keys:
+                self._buffers.pop(key, None)
+                self._last_delivered.pop(key, None)
+
+    def _collect_declared_instruments(self) -> list[Instrument]:
+        """Every typed instrument the strategy declares, de-duplicated.
+
+        Declared instruments and the subscription instruments merge (a
+        strategy may trade symbols it only declares, and subscribe to symbols
+        it only reads); the same key is kept once so an exit order resolves
+        the complete contract even when the position came from a snapshot.
+        """
+        config = getattr(self.strategy, "config", None)
+        insts = list(getattr(config, "instruments", None) or [])
+        if not insts:
+            insts = list(getattr(self.strategy, "instruments", None) or [])
+        infra = [
+            sub.instrument
+            for sub in self._nodes.resolve_subscriptions.run(
+                ResolveSubscriptionsInput(self.strategy)
+            ).subscriptions
+        ]
+        merged = [*insts, *infra]
+        out: list[Instrument] = []
+        seen: set[tuple] = set()
+        for i in merged:
+            key = i.key()
+            if key not in seen:
+                seen.add(key)
+                out.append(i)
+        return out
 
     # ─────────────────────────────────────────────────────────────────
     # Warm start (off the decision path)
@@ -242,7 +360,9 @@ class TradingEngine:
             return False
         end = pd.Timestamp(now)
         warmed = False
-        for sub in self._resolve_subscriptions(self.strategy):
+        for sub in self._nodes.resolve_subscriptions.run(
+            ResolveSubscriptionsInput(self.strategy)
+        ).subscriptions:
             start = end - pd.Timedelta(days=self._lookback_days)
             try:
                 window = get_data(sub, start, end)
@@ -259,60 +379,6 @@ class TradingEngine:
         return warmed
 
     # ─────────────────────────────────────────────────────────────────
-    # Closed-bar serving
-    # ─────────────────────────────────────────────────────────────────
-
-    def _serve_window(
-        self,
-        sub: Subscription,
-        now: pd.Timestamp,
-        venue: Venue,
-    ) -> pd.DataFrame:
-        """Serve *sub*'s closed adjusted bars through ``closed_bar_asof(now)``.
-
-        Reads through the venue's wired data source (or the engine's handler)
-        ``get_data(subscription, start, end)``; out-of-range/empty windows
-        return an empty frame without raising.
-        """
-        end = closed_bar_asof(now, sub.cadence)
-        start = end - pd.Timedelta(days=self._lookback_days)
-        source = getattr(venue, "data_source", None) or self.data_handler
-        get_data = getattr(source, "get_data", None)
-        if get_data is None:
-            get_data = getattr(self.data_handler, "get_data", None)
-        if get_data is None:
-            return pd.DataFrame()
-        try:
-            window = get_data(sub, start, end)
-        except Exception as e:  # pragma: no cover - defensive boundary
-            self._log.exception(
-                "[%s] data source error serving %s: %s",
-                getattr(self.strategy, "name", "?"),
-                sub.key(),
-                e,
-            )
-            return pd.DataFrame()
-        if window is None:
-            return pd.DataFrame()
-        return window if isinstance(window, pd.DataFrame) else pd.DataFrame()
-
-    def _due_subscriptions(self, subs: list[Any], now: pd.Timestamp) -> list[Any]:
-        """Subscriptions whose cadence has advanced past the last served bar.
-
-        A subscription is due when ``closed_bar_asof(now, cadence)`` is newer
-        than the last bar-open already delivered, or it has never delivered —
-        so manage-only ticks naturally skip subscriptions that have not closed
-        a new bar (no signal fetches, per spec `decision-engine`).
-        """
-        due: list[Any] = []
-        for sub in subs:
-            last_closed = closed_bar_asof(now, sub.cadence)
-            prev = self._last_delivered.get(sub.key())
-            if prev is None or last_closed > prev:
-                due.append(sub)
-        return due
-
-    # ─────────────────────────────────────────────────────────────────
     # Top-level orchestration (live + backtest entrypoint)
     # ─────────────────────────────────────────────────────────────────
 
@@ -324,96 +390,152 @@ class TradingEngine:
     ) -> None:
         """Run one processing tick for *strategy* at *now* through *venue*.
 
-        ``venue`` is the wired ``Venue`` (backtest or live): its session
-        calendar gates the run (a closed session skips the body entirely) and
-        its ``execution_client`` is the fill seam. The author body decides over
-        the closed bars of the due subscriptions plus the injected read-only
-        portfolio; a subscription that did not close a new bar at *now* is
-        absent from the events stream (``events.bars(symbol)`` reads ``None``
-        for it — due-only semantics). Returned typed ``Order``/``ExitIntent``
-        items are submitted to the venue and recorded in the deterministic
-        decision transcript.
+        Executes the typed node pipeline in pinned order: resolve
+        subscriptions → determine due → gate by the venue's session calendar
+        (pinned, never replaceable) → serve closed bars → shape typed events
+        + the read-only portfolio → author body ``decide`` → submit to the
+        venue → append the decision transcript. Backtest and live traverse the
+        same arrows; the venue is the only divergence.
         """
         s_name: str = getattr(strategy, "name", type(strategy).__name__)
         now_ts = pd.Timestamp(now)
 
-        subs = self._resolve_subscriptions(strategy)
+        # Live config adoption mutates the strategy's config in place; detect a
+        # change to the declarative fields and re-resolve the cached node
+        # bodies / adapters / instruments / delivery state atomically before any
+        # decision uses stale caches (spec `decision-engine` Signal cache and
+        # warm start: config change invalidates state).
+        config = getattr(strategy, "config", None)
+        if self._fingerprint_config(config) != self._config_fingerprint:
+            self._reload_declarations()
+            self._config_fingerprint = self._fingerprint_config(config)
+
+        # 1. ResolveSubscriptions — the declared (instrument, datatype, cadence) list.
+        subs = self._nodes.resolve_subscriptions.run(
+            ResolveSubscriptionsInput(strategy)
+        ).subscriptions
         if not subs:
             self._log.warning("[%s] No subscriptions declared — skipping.", s_name)
             return
 
-        due = self._due_subscriptions(subs, now_ts)
+        # 2. DetermineDue — the due subscriptions for this tick (custom
+        # scheduling rule or the cadence default).
+        due = self._nodes.determine_due.run(
+            DetermineDueInput(
+                subscriptions=subs,
+                now=now_ts,
+                venue=venue,
+                last_delivered=self._last_delivered,
+            )
+        ).due
         if not due:
             return
 
-        # Closed-session gate (spec `decision-engine` Bar-driven scheduling):
-        # an intraday decision tick outside the venue's session hours does not
-        # run new entries. A daily-cadence decision bar represents its whole
-        # trading session (stamped at session midnight), so it is never gated
-        # by intraday session hours.
-        intraday_due = [s for s in due if not is_daily_cadence(s.cadence)]
-        is_open = getattr(venue, "is_open_at", None)
-        if intraday_due and callable(is_open) and not is_open(now_ts):
-            # Venue closed: gate only the intraday decision bars. Any due
-            # daily-or-longer bar still runs — it represents its whole trading
-            # session (see is_daily_cadence) and is never session-gated, so a
-            # mixed strategy (e.g. 1h + 1d) still serves its daily bar on a
-            # closed minute tick instead of dropping the whole tick.
-            due = [s for s in due if is_daily_cadence(s.cadence)]
-            if not due:
-                return
+        # Bar-advance convergence — a custom scheduling rule may return *more*
+        # due subscriptions than a closed bar actually advanced (e.g. a 30-min
+        # rule on hourly bars). Backtest ticks at subscription bar stamps while
+        # live ticks every minute, so a rule that fires between bars would
+        # diverge the two environments. Keep the decision grid bar-driven: a
+        # due subscription only fires the body when its closed bar-open at
+        # *now* advanced past the last delivered one (spec `decision-engine`
+        # Custom scheduling node body: a custom rule remains bar-driven).
+        due = [
+            s
+            for s in due
+            if self._last_delivered.get(s.key()) is None
+            or closed_bar_asof(now_ts, s.cadence) > self._last_delivered[s.key()]
+        ]
+        if not due:
+            return
 
-        # Serve the due subscriptions' closed bars into the per-subscription
-        # buffers; non-due subscriptions keep their last served frame.
-        due_keys: list[tuple] = []
-        for sub in due:
-            key = sub.key()
-            self._buffers[key] = self._serve_window(sub, now_ts, venue)
-            self._last_delivered[key] = closed_bar_asof(now_ts, sub.cadence)
-            due_keys.append(key)
+        # 3. GateBySession — PINNED. A closed session gates only intraday
+        # decision bars on this tick; a due daily-or-longer bar still runs
+        # (it represents its whole trading session) — see the node body.
+        due = self._nodes.gate_by_session.run(
+            GateInput(due=due, now=now_ts, venue=venue)
+        ).due
+        if not due:
+            return
+
+        # 4. ServeData — serve the due subscriptions' data windows (bars
+        # today; any datatype on the subscription port) into the
+        # per-subscription buffers; non-due subscriptions keep their last
+        # served frame.
+        served = self._nodes.serve_data.run(
+            ServeDataInput(
+                subscriptions=due,
+                now=now_ts,
+                venue=venue,
+                buffers=self._buffers,
+                last_delivered=self._last_delivered,
+                lookback_days=self._lookback_days,
+                data_handler=self.data_handler,
+                log=self._log,
+            )
+        )
+        self._buffers = served.buffers
+        self._last_delivered = served.last_delivered
         self._prune_buffers()
+        by_symbol = served.by_symbol
+        due_keys = served.due_keys
 
-        # Author body over typed events + the read-only portfolio.
-        by_symbol: dict[str, pd.DataFrame] = {}
-        for sub in due:
-            by_symbol[sub.instrument.symbol] = self._buffers[sub.key()]
-        events = Events(by_symbol)
-        portfolio_view = self._portfolio_for_decision()
-
-        decisions: list[Any] = []
-        with Span(
-            SpanName.DECIDE,
-            emit=self._monitor_emit,
-            event={"kind": "decide", "strategy": s_name},
-        ):
-            decisions = strategy.decide(events, portfolio_view) or []
-
-        # Record the deterministic transcript, then submit to the venue.
-        cadence = due[0].cadence if hasattr(due[0], "cadence") else "1h"
-        fills = self.submit_decisions(venue, decisions, now=now_ts, cadence=cadence)
-        self.transcript.append(
-            {
-                "now": _iso(now_ts),
-                "strategy": s_name,
-                "due_subscriptions": [tuple(k) for k in due_keys],
-                "decisions": [_item_record(d) for d in decisions],
-                "fills": [None if f is None else _fill_record(f) for f in fills],
-            }
+        # 5. ShapeEvents — typed events + the injected read-only portfolio;
+        # strategy-declared data adapters feed non-subscription frames in.
+        shaped = self._nodes.shape_events.run(
+            ShapeEventsInput(
+                by_symbol=by_symbol,
+                portfolio=self.portfolio,
+                starting_equity=self._starting_equity(),
+                adapters=self._adapters,
+            )
         )
 
-    def _portfolio_for_decision(self) -> _ReadOnlyPortfolio:
-        """The read-only portfolio the author body receives for this tick."""
-        portfolio = self.portfolio
-        if portfolio is None:
-            portfolio = _Portfolio(starting_equity=self._starting_equity())
-        return portfolio.read_only()
+        # 6. Decide — the author body over typed events + the portfolio.
+        decided = self._nodes.decide.run(
+            DecideInput(
+                strategy=strategy,
+                events=shaped.events,
+                portfolio_view=shaped.portfolio_view,
+                monitor_emit=self._monitor_emit,
+                strategy_name=s_name,
+            )
+        )
+        decisions: list[Order | ExitIntent] = decided.decisions
+
+        # 7. SubmitDecisions — submit to the venue, report fills.
+        cadence = due[0].cadence if hasattr(due[0], "cadence") else "1h"
+        fills = self.submit_decisions(venue, decisions, now=now_ts, cadence=cadence)
+
+        # 8. Transcript — deterministic record of this tick.
+        record = {
+            "now": _iso(now_ts),
+            "strategy": s_name,
+            "due_subscriptions": [tuple(k) for k in due_keys],
+            "decisions": [_item_record(d) for d in decisions],
+            "fills": [None if f is None else _fill_record(f) for f in fills],
+        }
+        self.transcript = self._nodes.transcript.run(
+            TranscriptInput(transcript=self.transcript, record=record)
+        ).transcript
 
     def _starting_equity(self) -> float:
         config = getattr(self.strategy, "config", None)
         return float(getattr(config, "INITIAL_CAPITAL", 100_000.0))
 
+    def _prune_buffers(self) -> None:
+        """Enforce ``_BUFFER_MAXLEN``: evict the oldest subscription buffer.
+
+        ``_buffers`` is insertion-ordered, so the first key inserted is the
+        oldest; dropping it keeps memory bounded when a run widens the
+        subscription set, making the max-len contract real rather than claimed.
+        """
+        while len(self._buffers) > self._BUFFER_MAXLEN:
+            oldest = next(iter(self._buffers))
+            del self._buffers[oldest]
+            self._last_delivered.pop(oldest, None)
+
     # ─────────────────────────────────────────────────────────────────
-    # Order submission to the venue
+    # Order submission to the venue (public seam — delegates to the node)
     # ─────────────────────────────────────────────────────────────────
 
     def submit_decisions(
@@ -430,86 +552,32 @@ class TradingEngine:
         each ``ExitIntent`` is translated into a closing typed ``Order`` for
         the position (opposite side, open quantity) built on the position's
         instrument, then submitted. Returns one reported fill per decision
-        item (``None`` for a rejected/gated order). Non-order decision items
-        (unknowns) are passed through unchanged as ``None`` fills.
+        item (``None`` for a rejected/gated order). Unknown decision items
+        are rejected loudly (logged) and never submitted.
         """
-        execution_client = getattr(venue, "execution_client", None) or venue
-        submit = getattr(execution_client, "submit", None)
-        if submit is None:
-            self._log.warning(
-                "[%s] venue %s has no execution_client.submit — skipping decisions",
-                getattr(self.strategy, "name", "?"),
-                getattr(venue, "id", str(venue)),
+        out = self._nodes.submit_decisions.run(
+            SubmitInput(
+                venue=venue,
+                decisions=decisions,
+                strategy=self.strategy,
+                now=pd.Timestamp(now) if now is not None else None,
+                cadence=cadence,
+                log=self._log,
+                monitor_emit=self._monitor_emit,
+                declared_instruments=self._declared_instruments,
             )
-            return [None] * len(decisions)
-
-        fills: list[Fill | None] = []
-        for item in decisions:
-            if isinstance(item, ExitIntent):
-                order = self._exit_to_order(item)
-                if order is None:
-                    fills.append(None)
-                    continue
-            elif isinstance(item, Order):
-                order = item
-            else:
-                fills.append(None)
-                continue
-            fills.append(submit(order, now=now, cadence=cadence))
-        return fills
+        )
+        return out.fills
 
     def _exit_to_order(self, intent: ExitIntent) -> Order | None:
-        """A closing typed ``Order`` for one manage-pass ``ExitIntent``."""
-        position = intent.position
-        if position is None:
-            return None
-        # Prefer the strategy-declared resolution: it carries the complete
-        # contract (multiplier, tick size, margin). A snapshot- or dict-
-        # recovered position only holds an identity; its reconstructed
-        # instrument may be a bare placeholder without those facts, so it is a
-        # fallback, never the first choice when the strategy declares the symbol.
-        instrument = self._instrument_for(position)
-        if instrument is None:
-            instrument = getattr(position, "instrument", None)
-        if instrument is None:
-            self._log.warning(
-                "[%s] exit intent %s has no instrument — skipping exit",
-                getattr(self.strategy, "name", "?"),
-                intent,
-            )
-            return None
-        from quant.portfolio import Side
+        """A closing typed ``Order`` for one manage-pass ``ExitIntent``.
 
-        direction = int(getattr(position, "direction", 1) or 1)
-        side = Side.SELL if direction > 0 else Side.BUY
-        qty = float(getattr(position, "qty", 0.0) or 0.0)
-        if qty <= 0:
-            return None
-        return make_order(instrument, side, qty, strategy=intent.strategy)
-
-    def _instrument_for(self, position: Position) -> Instrument | None:
-        """Resolve a position's typed instrument from the strategy declarations."""
-        symbol = position.symbol
-        if not symbol:
-            return None
-        for inst in self._declared_instruments():
-            if inst.symbol == symbol:
-                return inst
-        return None
-
-    def _declared_instruments(self) -> list[Instrument]:
-        infra: list[Instrument] = []
-        config = getattr(self.strategy, "config", None)
-        insts = list(getattr(config, "instruments", None) or [])
-        if not insts:
-            insts = list(getattr(self.strategy, "instruments", None) or [])
-        infra = [sub.instrument for sub in self._resolve_subscriptions(self.strategy)]
-        merged = [*insts, *infra]
-        out: list[Instrument] = []
-        seen: set[tuple] = set()
-        for i in merged:
-            key = i.key()
-            if key not in seen:
-                seen.add(key)
-                out.append(i)
-        return out
+        Pinned-node body shared with the pipeline (kept as a stable method so
+        callers/tests drive the same translation the pipeline uses).
+        """
+        return exit_to_order(
+            intent,
+            self.strategy,
+            self._log,
+            self._declared_instruments,
+        )

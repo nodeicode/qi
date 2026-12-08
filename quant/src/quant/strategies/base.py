@@ -4,22 +4,29 @@ A strategy is *declare + react*: it declares typed instruments, typed data
 subscriptions, and a venue, then implements a single author body
 ``decide(events, portfolio)`` that BOTH generates entries from the delivered
 bars and evaluates the portfolio's existing open positions for exits. That one
-body replaces the legacy two-half pipeline (``generate_signals`` + sizing for
-entries; ``manage_trade`` + the engine's manage-exit evaluation for exits).
+body replaces the legacy two-half pipeline (separate indicator/signal/manage
+methods plus engine-side exit evaluation) — that contracted surface no longer
+exists anywhere in the SDK.
 
 ``decide`` returns a list of decision items: typed ``Order``\ s the strategy
 builds through ``make_order(instrument, …)`` (``quant.order``), or exit intents for positions held
 in the injected (read-only) portfolio. The strategy sizes from instrument
 contract facts + the portfolio — no engine- or registry-owned sizing exists on
-this surface.
+this surface. The 3-method contracted surface (separate indicator / signal /
+manage methods) no longer exists anywhere in the SDK; every strategy uses this
+one author body.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
+from quant.portfolio.base import Position
 from quant.venue import registered_venues, venue_registered
+
+if TYPE_CHECKING:
+    from quant.order import Order
 
 
 @dataclass(frozen=True)
@@ -34,7 +41,7 @@ class ExitIntent:
     """
 
     strategy: str
-    position: Any
+    position: Position
     reason: str = ""
 
 
@@ -76,7 +83,7 @@ class Strategy:
                 f"{venue!r}; registered venues: {registered_venues()}"
             )
 
-    def decide(self, events, portfolio) -> list[Any]:
+    def decide(self, events, portfolio) -> list[Order | ExitIntent]:
         """Author body: generate entries and evaluate positions for exits.
 
         ``events`` are closed bars delivered for the strategy's subscriptions;

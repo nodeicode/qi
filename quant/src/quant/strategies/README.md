@@ -1,122 +1,91 @@
 # Strategy Module Standards
 
-How to write a strategy for the Qi SDK. A strategy is **declare + react**: it
-declares its typed instruments, data subscriptions, and venue, then implements
-one author body `decide(events, portfolio)` that BOTH generates entries and
-evaluates the portfolio's open positions for exits. It runs byte-for-byte
-identical in backtest and live because it only ever faces the shared engine
-(`quant.core.engine.TradingEngine`).
-
-> **Reference:** `example_equity` (`quant.strategies.example_equity`) is the
-> canonical, runnable example. The add-a-strategy recipe lives in
-> `docs/extensibility.md`; the extension model is `agents/strategy-sdk.md`.
+This document outlines the requirements for writing strategy modules in
+`quant/strategies/`. Every strategy is one class + one registry line, built on
+the declarative surface (spec `strategy-authoring`): it declares typed
+instruments, typed data subscriptions, and a venue, then implements a single
+author body `decide(events, portfolio)` that BOTH evaluates the portfolio's
+existing positions for exits and generates entries. The engine
+(`quant/core/engine.py`) drives that one body in backtest and live identically.
 
 > **Timestamp contract:** strategies never touch timezone logic. Indexes are
-> canonical tz-naive UTC (handlers enforce it via `data/_times.py`); a strategy
-> only *reads* bar stamps. Pure calendar/bar-clock helpers (`closed_bar_asof`,
-> `bar_close_utc`, session clocks) live in `quant.utils.time`.
+> canonical tz-naive UTC (handlers enforce it via `data/_times.py`); a
+> strategy only *reads* `df.index` stamps and may use the pure calendar
+> helpers in `quant/utils/time.py` (`closed_bar_asof`, `bar_close_utc`).
 
-> **Data contract:** decision frames are **adjusted** bars in both environments;
-> `Raw_Close` is backtest-only execution, never readable on the live decision
-> path. Data arrives on the engine's bar-driven schedule — a strategy never
-> fetches data inside `decide` and never reads an ad-hoc clock.
+> **Architecture note:** All trading decisions flow through `TradingEngine`
+> (backtest and live instantiate one engine per strategy). The engine runs the
+> typed node pipeline — ResolveSubscriptions → DetermineDue → GateBySession →
+> ServeData → ShapeEvents → your `decide` → SubmitDecisions → Transcript — so
+> your strategy never needs to know whether it is running live or in backtest.
+> See [`quant/core/README.md`](../core/README.md) for the full pipeline
+> diagram.
 
-## What a strategy must provide
+## 1. Directory Structure
 
-A strategy is one class with a `BaseStrategyConfig` subclass. It must declare:
-
-- `config` — a `BaseStrategyConfig` subclass (framework risk/execution fields +
-  your own). The engine rejects a non-`BaseStrategyConfig` config at
-  construction.
-- `instruments` — the typed instruments it trades (`quant.instruments`).
-- `subscriptions` — its data subscriptions `(instrument, datatype, cadence)`,
-  e.g. `Subscription(instrument, Datatype.BARS, cadence="1h")`
-  (`quant.data`).
-- `venue` — the registered venue id the strategy's orders route to.
-- `name` — a human-readable strategy key.
-
-For convenience, subclass `quant.strategies.base.Strategy`, which provides the
-`name` / `instruments` / `subscriptions` / `venue` attributes and validates the
-declared venue id at construction.
-
-## The author body — `decide(events, portfolio)`
-
-```python
-def decide(self, events, portfolio) -> list:
-    """Return typed Order items (entries) and ExitIntent items (exits)."""
-    ...
-```
-
-- `events` — the typed stream of closed, adjusted bars. `events.bars(symbol)`
-  returns the frame for a subscription that closed a bar this tick, or `None`
-  for one that did not (**due-only**). `events.bars()` returns the lone frame,
-  or a symbol-keyed dict.
-- `portfolio` — the injected **read-only** `Portfolio` holding this strategy's
-  open positions (`starting_equity`, `cash`, `positions`,
-  `open_positions([strategy_name])`, `open_exposure`, PnL reads).
-- Return — a list of typed items; empty list means do nothing:
-  - `Order` — an entry, built via `make_order(instrument, side, qty, ...)`
-    (`quant.order`);
-  - `ExitIntent` — a manage-pass exit (`quant.strategies.base.ExitIntent`),
-    naming the strategy and the open position.
-
-Sizing is **strategy-owned**: compute the target quantity from instrument
-contract facts (lot, multiplier, margin) and the portfolio (`quant.strategies`
-`size_equity_lot` / `size_futures_margin`), then build the typed order. There is
-no engine- or registry-owned sizing on this surface and no `CAPITAL_PER_TRADE`
-routing.
-
-## How the engine drives it
-
-`TradingEngine.process_strategy(strategy, now, venue)` runs one tick, shared by
-backtest and live:
-
-```
-due subscriptions (cadence advanced at `now`)
-   -> closed adjusted bars served into buffers
-   -> venue session gate (intraday bars only)
-   -> strategy.decide(events, read-only portfolio)   # your author body
-   -> typed Order / ExitIntent submitted to the venue's execution client
-```
-
-Everything environment-specific lives in the **venue** (simulated fills in
-backtest, broker-bound execution client live). Your strategy never knows which
-side it is on.
-
-## Directory structure
-
-A strategy is a self-contained package under `quant/strategies/` with an
-`__init__.py` that exports the strategy class:
+Each strategy is a self-contained package (directory) with an `__init__.py`
+and a main implementation file (e.g., `strategy.py`).
 
 ```text
 quant/strategies/
 └── my_strategy_name/
-    ├── __init__.py      # exports the Strategy class
-    ├── strategy.py      # the config subclass + author body
-    └── ...
+    ├── __init__.py      # Exports the Strategy class
+    ├── strategy.py      # Contains logic
+    └── config.json      # Optional: default configs
 ```
 
-## Registering a strategy
+## 2. Declarative Class Interface
 
-Built-in strategies resolve by name via `get_strategy(name)`. A plugin
-distribution registers under the `quant.strategies` entry-point group (in its
-own `pyproject.toml`) with **no SDK change**:
+A strategy subclasses `quant.strategies.base.Strategy` (or satisfies the
+structural `StrategyProtocol`) and declares:
 
-```toml
-[project.entry-points."quant.strategies"]
-my_strategy = "my_package.strategy:MyStrategyClass"
+- `name` — registry key / log prefix;
+- `config` — a `BaseStrategyConfig` subclass carrying framework risk/execution
+  fields plus the declarations (`instruments`, `subscriptions`, `venue`);
+- `instruments` — typed instruments the strategy trades;
+- `subscriptions` — `(instrument, datatype, cadence)` data subscriptions;
+- `venue` — a registered venue id (validated at construction).
+
+The author body is the entire decision logic:
+
+```python
+def decide(self, events, portfolio) -> list[Order | ExitIntent]:
 ```
 
-Registry lookup order is built-in first, then entry points; unknown names raise
-a `ValueError` listing the available names.
+- `events` — closed adjusted bars for the due subscriptions (`events.bars(symbol)`
+  is an empty frame, never `None`, when the symbol is not due this tick; adapter
+  feeds read via `events.data(feed)`);
+- `portfolio` — the injected read-only portfolio holding this strategy's open
+  positions (always a constructed view, never `None`);
+- returns typed `Order` items (built with `quant.order.make_order`) and/or
+  `ExitIntent` items (from `quant.strategies.base`) — no signal strings.
 
-## Style / type hints
+There is no 3-method contract (`calculate_indicators` / `generate_signals` /
+`manage_trade`), no signal-string routing, and no engine-side
+`evaluate_manage_exit` machinery anywhere in the SDK.
 
-- Use Python type hints on all public methods (`decide(...) -> list`, config
-  fields, helper signatures).
-- Fail fast in `decide`: validate inputs, raise actionable errors on bad state,
-  return an empty list rather than a partial decision for conditions you can
-  safely skip.
-- Keep the author body free of wall-clock and fetch side effects — decisions
-  must be a pure function of the delivered bars + the injected portfolio so
-  backtest and live stay byte-for-byte identical.
+## 3. How `TradingEngine` Calls Your Strategy
+
+`TradingEngine.process_strategy(strategy, now, venue)` runs one full tick per
+strategy, per cycle (live) or per bar (backtest), over the node pipeline:
+
+```
+1. ResolveSubscriptions   declared (instrument, datatype, cadence) list
+2. DetermineDue           cadence-advanced (or custom-rule) due subscriptions
+3. GateBySession          venue session calendar (pinned, non-replaceable)
+4. ServeData              closed adjusted bars via get_data(subscription, ...)
+5. ShapeEvents            typed Events + injected read-only portfolio
+6. Decide                 YOUR strategy.decide(events, portfolio)
+7. SubmitDecisions        typed Order/ExitIntent → venue execution client
+8. Transcript             deterministic decision record
+```
+
+Your strategy participates in step 6 only. It may also declare a custom
+scheduling rule (`config.node_bodies = {"DetermineDue": rule}`) and data
+adapters (`config.data_adapters = [...]`) — see `docs/extensibility.md`.
+
+## 4. Example
+
+`quant/strategies/example_equity/` is the canonical reference: a 1h SPY
+moving-average crossover implementing exactly the declarative surface above.
+Model new strategies on it.
