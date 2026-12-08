@@ -167,8 +167,7 @@ class TradingEngine:
         # config-declared node overrides (``config.node_bodies`` /
         # ``config.data_adapters``). ``resolve_default_nodes`` rejects any
         # override on a non-replaceable node (e.g. ``GateBySession``) at
-        # construction — the venue-session gate is pinned (spec
-        # `decision-engine` Session gate authority).
+        # construction — the venue-session gate is pinned.
         self._config_fingerprint = self._fingerprint_config(config)
         self._nodes: PipelineNodes = resolve_default_nodes(
             dict(getattr(config, "node_bodies", None) or {})
@@ -186,8 +185,8 @@ class TradingEngine:
         adapter bodies, and the declared instrument set. The live trader's
         config sync mutates a strategy's config in place; comparing a
         fingerprint of just these fields detects that change so the engine can
-        re-resolve its caches atomically (spec `decision-engine` Signal cache
-        and warm start: config change invalidates state).
+        re-resolve its caches atomically (a config change invalidates the
+        signal cache and warm start).
 
         ``node_bodies`` values and ``data_adapters`` entries are arbitrary
         bodies, compared by identity (a reload creates fresh bodies); declared
@@ -241,8 +240,8 @@ class TradingEngine:
 
         The author surface reads bars by symbol (``Events.bars(symbol)``), so
         two different cadences on one symbol would silently collapse into a
-        single frame and the author body could never see both (spec
-        `decision-engine` Typed decision seam / Bar-driven scheduling). A clear
+        single frame and the author body could never see both (typed decision
+        seam / bar-driven scheduling). A clear
         construction-time error beats silently dropping one cadence's data.
         """
         by_symbol: dict[str, str] = {}
@@ -270,7 +269,7 @@ class TradingEngine:
         the per-subscription delivery state to the newly declared subscriptions
         (dropping keys that are no longer declared). Delivery for a subscription
         that survives the reload is preserved so its bars are not re-presented
-        as new history (spec `decision-engine` Signal cache and warm start).
+        as new history (signal cache and warm start).
         """
         config = getattr(self.strategy, "config", None)
         self._lookback_days = int(getattr(config, "BARS_LOOKBACK_DAYS", 120))
@@ -353,8 +352,8 @@ class TradingEngine:
         # Live config adoption mutates the strategy's config in place; detect a
         # change to the declarative fields and re-resolve the cached node
         # bodies / adapters / instruments / delivery state atomically before any
-        # decision uses stale caches (spec `decision-engine` Signal cache and
-        # warm start: config change invalidates state).
+        # decision uses stale caches (signal cache and warm start: a config
+        # change invalidates state).
         config = getattr(strategy, "config", None)
         if self._fingerprint_config(config) != self._config_fingerprint:
             self._reload_declarations()
@@ -387,8 +386,8 @@ class TradingEngine:
         # live ticks every minute, so a rule that fires between bars would
         # diverge the two environments. Keep the decision grid bar-driven: a
         # due subscription only fires the body when its closed bar-open at
-        # *now* advanced past the last delivered one (spec `decision-engine`
-        # Custom scheduling node body: a custom rule remains bar-driven).
+        # *now* advanced past the last delivered one (a custom scheduling node
+        # body remains bar-driven).
         due = [
             s
             for s in due

@@ -1,7 +1,7 @@
 """Runtime-config primitives — the shared source contract and payload validation.
 
-Configuration is a passive, version-checked poll with pluggable backends
-(spec `runtime-config`). ``ConfigSource`` is the backend protocol: a single
+Configuration is a passive, version-checked poll with pluggable backends.
+``ConfigSource`` is the backend protocol: a single
 cheap backend call (file stat / SSM get / env check) that reports the current
 ``(version, raw payload)`` pair. ``BaseConfigSource`` supplies the generic poll
 machinery every backend shares:
@@ -37,7 +37,7 @@ class ConfigPayloadError(ValueError):
 
 @runtime_checkable
 class ConfigSource(Protocol):
-    """Pluggable runtime-config backend (spec `runtime-config`).
+    """Pluggable runtime-config backend.
 
     ``scan()`` is the single lightweight backend call. It returns
     ``(version, raw_payload)`` on success and ``None`` on any poll error — it

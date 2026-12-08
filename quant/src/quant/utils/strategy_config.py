@@ -1,4 +1,4 @@
-"""Declarative strategy configuration (spec `strategy-sdk` Config validation).
+"""Declarative strategy configuration.
 
 ``BaseStrategyConfig`` carries two groups of fields:
 
@@ -68,7 +68,7 @@ class BaseStrategyConfig:
     # window or the earliest ticks are served thin.
     BARS_LOOKBACK_DAYS: int = 120
 
-    # --- Declarative declarations (spec `strategy-sdk`) ---
+    # --- Declarative declarations ---
     #: Typed instruments the strategy trades (contract facts live on each).
     instruments: list = field(default_factory=list)
     #: ``(instrument, datatype, cadence)`` subscriptions the engine serves closed bars for.
@@ -76,7 +76,7 @@ class BaseStrategyConfig:
     #: Registered venue id the strategy's orders route to (e.g. ``"backtest"``).
     venue: str = ""
 
-    # --- Declarative node-body overrides (spec `decision-engine`) ---
+    # --- Declarative node-body overrides ---
     #: Replaceable pipeline node bodies keyed by node name (only
     #: ``DetermineDue`` today — custom scheduling rules). The engine rejects
     #: any override on a non-replaceable node (e.g. ``GateBySession``) at
@@ -84,7 +84,7 @@ class BaseStrategyConfig:
     #: strategy-selectable.
     node_bodies: dict = field(default_factory=dict)
     #: Strategy-declared data adapters contributed at the ServeData→ShapeEvents
-    #: seam (spec `decision-engine` Non-subscription data adapter seam). Each is
+    #: seam. Each is
     #: a ``quant.core.nodes.DataAdapter``-compatible body run identically in
     #: backtest and live.
     data_adapters: list = field(default_factory=list)

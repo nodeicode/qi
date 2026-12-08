@@ -1,4 +1,4 @@
-"""Environment config backend — the other zero-AWS default (spec `runtime-config`)."""
+"""Environment config backend — the other zero-AWS default."""
 
 from __future__ import annotations
 

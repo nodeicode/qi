@@ -1,4 +1,4 @@
-"""Typed data subscription surface (spec `data-access` Data source protocol).
+"""Typed data subscription surface.
 
 The port generalizes from ``get_historical_data(ticker, start, end, interval)``
 to a per-``(instrument, datatype, cadence)`` **subscription** that a strategy

@@ -1,4 +1,4 @@
-"""Venue primitive (spec `venue`) — the #2 counted primitive.
+"""Venue primitive — the #2 counted primitive.
 
 One swap-able unit that is simultaneously the "broker" and the "market session"
 a strategy trades through: identity + session/calendar state + market-data

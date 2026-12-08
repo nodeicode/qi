@@ -1,4 +1,4 @@
-"""BacktestVenue — a simulation-timeline venue (spec `venue`).
+"""BacktestVenue — a simulation-timeline venue.
 
 State is answered exclusively from the *injected* simulation ``now`` + the
 configured window — never the host wall clock — so the same simulated

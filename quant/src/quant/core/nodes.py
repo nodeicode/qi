@@ -1,4 +1,4 @@
-"""Typed, acyclic decision pipeline nodes (spec `decision-engine`).
+"""Typed, acyclic decision pipeline nodes.
 
 The engine's decision path is a fixed sequence of named nodes with typed
 ``run(inputs) -> outputs`` contracts, executed in a pinned order shared
@@ -68,8 +68,7 @@ NODE_ORDER: tuple[str, ...] = (
 
 #: Node names a strategy MAY replace via ``config.node_bodies``. Everything
 #: else in ``NODE_ORDER`` is pinned; an override attempt is rejected at
-#: construction (spec `decision-engine` Session gate authority / Node pipeline
-#: with pinned topology).
+#: construction (the venue-session gate is pinned / the topology is frozen).
 REPLACEABLE_NODES: frozenset[str] = frozenset({"DetermineDue"})
 
 #: Max per-subscription buffers kept (bounded map keyed by subscription).
@@ -104,7 +103,7 @@ class Node(Protocol):
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# Author-facing typed surface (spec `decision-engine` Typed decision seam)
+# Author-facing typed surface (Typed decision seam)
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -268,8 +267,7 @@ class TranscriptOutput:
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# Replaceable-seam protocols (spec `decision-engine` Custom scheduling /
-# Non-subscription data adapter)
+# Replaceable-seam protocols (custom scheduling / non-subscription data adapter)
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -344,7 +342,7 @@ class DetermineDueNode:
     A subscription is due when ``closed_bar_asof(now, cadence)`` is newer
     than the last bar-open already delivered, or it has never delivered — so
     manage-only ticks naturally skip subscriptions that have not closed a new
-    bar (no signal fetches, per spec `decision-engine`).
+    bar (no signal fetches).
     """
 
     name = "DetermineDue"
@@ -512,8 +510,8 @@ class SubmitDecisionsNode:
     an exit/reduce as an opposite-side order, so no translation happens here.
     Returns one reported fill per decision item (``None`` for a
     rejected/gated order). Unknown decision items are rejected loudly —
-    logged + surfaced through telemetry — and never submitted (spec
-    `decision-engine` Decisions are orders only).
+    logged + surfaced through telemetry — and never submitted (decisions are
+    orders only).
     """
 
     name = "SubmitDecisions"
@@ -585,7 +583,7 @@ class TranscriptNode:
 
 @dataclass(frozen=True)
 class PipelineNodes:
-    """The typed pipeline wiring for one engine (spec `decision-engine`).
+    """The typed pipeline wiring for one engine.
 
     Each field is the concrete default node body or a ``SchedulingRuleNode``
     adapter wrapping a strategy-declared custom rule. Concrete per-node types

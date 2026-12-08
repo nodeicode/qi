@@ -164,7 +164,7 @@ class MemBarsAggregator:
         frame = self.window(key, self._ts[key][0], self._ts[key][n - 1])
         return frame, cov
 
-    # ── subscription surface (spec `data-access` Live streaming to buffers) ──
+    # ── subscription surface (Live streaming to buffers) ──
 
     def _sub_store_key(self, subscription: Subscription) -> tuple[str, str, str]:
         """Map a bars subscription to the underlying (symbol, cadence, adj) store.

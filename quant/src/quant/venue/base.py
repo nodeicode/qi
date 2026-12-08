@@ -1,4 +1,4 @@
-"""Venue primitive (spec `venue`) — one swap-able unit that is simultaneously
+"""Venue primitive — one swap-able unit that is simultaneously
 the "broker" and the "market session" a strategy trades through.
 
 Identity + session/calendar state + a market-data source + an execution client
@@ -124,7 +124,7 @@ class SessionDay:
 
 
 class Venue(Protocol):
-    """The cohesive broker-and-session unit (spec `venue`).
+    """The cohesive broker-and-session unit.
 
     A strategy/engine addresses all broker-and-session concerns through this
     object: ``data_source`` for bars, ``execution_client`` for orders,

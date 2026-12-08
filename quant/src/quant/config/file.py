@@ -1,4 +1,4 @@
-"""Local-file config backend — the zero-AWS default (spec `runtime-config`)."""
+"""Local-file config backend — the zero-AWS default."""
 
 from __future__ import annotations
 

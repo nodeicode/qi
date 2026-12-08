@@ -6,7 +6,7 @@ any private alpha, and (b) act as the canonical example for ``docs/
 extensibility.md`` (add-a-strategy recipe). It is **not** tuned for
 profitability — it is a harness, not an edge.
 
-It is written against the declarative surface (spec `strategy-authoring`):
+It is written against the declarative surface:
 declare the typed instrument, a ``bars`` subscription, and a venue, then
 implement the single author body ``decide(events, portfolio)`` which BOTH
 evaluates the portfolio's open positions for exits and generates entries —

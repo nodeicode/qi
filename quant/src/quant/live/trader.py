@@ -235,7 +235,7 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
-        # Live portfolio (spec `portfolio`): aggregates fills from venue
+        # Live portfolio: aggregates fills from venue
         # execution through the same Position machinery as backtest. Snapshot
         # persisted + recovered alongside the trader state (see _save_state).
         # Created before the engines so every engine can be wired to the same
@@ -278,7 +278,7 @@ class UnifiedTrader:
 
         self._load_local_state()
 
-        # Live venue + execution client (spec `execution` Live orders through
+        # Live venue + execution client (Live orders through
         # venue-bound clients / Venue resolved from the strategy declaration):
         # the venue is the broker-and-session unit, resolved by id from the
         # strategies' declarations (default ``alpaca`` — the live venue) so an
@@ -505,7 +505,7 @@ class UnifiedTrader:
             self.STATE_FILE,
             {
                 "active_positions": self.active_positions,
-                # portfolio snapshot (spec `portfolio` recovery): open + settled
+                # portfolio snapshot (recovery): open + settled
                 # positions and account state, restored on restart.
                 "portfolio": self.portfolio.to_snapshot(),
             },
@@ -575,7 +575,7 @@ class UnifiedTrader:
             engine = self.engines[strategy.name]
             # Hand the resolved (wired) venue, not the bare execution client,
             # to ``process_strategy``; the engine drives the venue's execution
-            # client as the fill seam (spec `execution` Venue resolved from the
+            # client as the fill seam (Venue resolved from the
             # strategy declaration).
             engine.process_strategy(strategy, now, self.venue)
         except Exception as e:
@@ -595,7 +595,7 @@ class UnifiedTrader:
 
     def _process_strategy_timed(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime, submit_ns: int
-    ) -> list:
+    ) -> None:
         """Worker entrypoint that measures dispatch jitter.
 
         ``submit_ns`` is captured by the caller at ``pool.submit`` time; the
@@ -619,8 +619,9 @@ class UnifiedTrader:
         try:
             if use_gc_pause:
                 with suspend_gc():
-                    return self.process_strategy(strategy, now)
-            return self.process_strategy(strategy, now)
+                    self.process_strategy(strategy, now)
+            else:
+                self.process_strategy(strategy, now)
         finally:
             set_tick_dispatch_ns(prev)
 

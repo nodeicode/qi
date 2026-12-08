@@ -1,4 +1,4 @@
-"""Venue registration and discovery (spec `venue`)."""
+"""Venue registration and discovery."""
 
 from __future__ import annotations
 

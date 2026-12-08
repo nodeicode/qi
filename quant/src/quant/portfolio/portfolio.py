@@ -85,7 +85,7 @@ class Portfolio:
         return sum(abs(pos.cost_basis) for pos in self._positions.values())
 
     def read_only(self) -> _ReadOnlyPortfolio:
-        """A read-only view of this portfolio (spec `portfolio` injection).
+        """A read-only view of this portfolio.
 
         The engine hands the author body this view, never the live portfolio:
         it exposes every read surface (equity, margin, exposure, open
@@ -176,7 +176,7 @@ class Portfolio:
 
         Returns portfolio-level ``equity / realized / unrealized / total_pnl``
         and a ``per_strategy`` map of the realized/unrealized/total for each
-        strategy that contributed fills (spec `portfolio` scenario). Cash is a
+        strategy that contributed fills. Cash is a
         single shared ledger, so per-strategy metrics are PnL/count-derived
         rather than an equity allocation (not derivable without extra config).
         """
@@ -212,7 +212,7 @@ class Portfolio:
         combined["per_strategy"] = per_strategy
         return combined
 
-    # ── Persistence / recovery (spec `portfolio` live scenario) ───────────
+    # ── Persistence / recovery ───────────
     def to_snapshot(self) -> dict[str, Any]:
         """Serialize open + settled positions and account state for restart."""
         return {
@@ -240,7 +240,7 @@ class Portfolio:
 
 
 class _ReadOnlyPortfolio:
-    """Read-only view of a :class:`Portfolio` (spec `portfolio` injection).
+    """Read-only view of a :class:`Portfolio`.
 
     Shares the underlying portfolio's state (it is the same account, not a
     projection with different semantics) but exposes no mutator: ``apply_fill``
