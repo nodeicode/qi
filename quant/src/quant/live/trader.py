@@ -28,7 +28,6 @@ import logging
 import os
 import threading
 import time
-from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
@@ -148,17 +147,10 @@ def _config_backend_present(source: ConfigSource) -> bool:
     file or inline env var exists; an existing file, a set env var, or an
     explicitly selected SSM parameter means the backend is present — so a
     first poll that returns nothing is a real boot problem, not a quiet start.
+    Each backend reports its own presence via ``ConfigSource.present()``
+    instead of the runtime reaching into backend internals.
     """
-    name = getattr(source, "name", "")
-    if name == "file":
-        # ``FileConfigSource`` always sets ``_path``; the branch guarantees it.
-        return Path(cast("FileConfigSource", source)._path).exists()
-    if name == "env":
-        env_source = cast("EnvConfigSource", source)
-        # A set env var means the backend exists and should hold a payload.
-        return env_source._key in env_source._env
-    # SSM and any future explicitly-selected backend is present by selection.
-    return True
+    return source.present()
 
 
 # -----------------------------------------------------------------------------

@@ -48,6 +48,17 @@ class ConfigSource(Protocol):
 
     name: str
 
+    def present(self) -> bool:
+        """True when the backend is configured and should hold a payload.
+
+        A zero-config (no-AWS) start is legitimate only when no backend is
+        present: an absent file, an unset env var, or an unpicked cloud
+        parameter. An explicitly selected backend that yields nothing on the
+        first poll is a boot problem, not a quiet start — ``present()`` lets
+        the runtime distinguish the two without reaching into backend internals.
+        """
+        raise NotImplementedError
+
     @property
     def last_version(self) -> ConfigVersion | None:
         """The backend version last seen (``None`` before the first poll)."""
@@ -125,6 +136,15 @@ class BaseConfigSource:
     def last_version(self) -> ConfigVersion | None:
         """The backend version last seen (``None`` before the first poll)."""
         return self._last_version
+
+    def present(self) -> bool:
+        """An explicitly selected backend is present by default.
+
+        Backends that can be absent (a missing config file, an unset env var)
+        override this to check their underlying source; cloud backends are
+        present by selection.
+        """
+        return True
 
     def scan(self) -> tuple[ConfigVersion, str | None] | None:  # pragma: no cover
         raise NotImplementedError

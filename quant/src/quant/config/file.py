@@ -28,6 +28,9 @@ class FileConfigSource(BaseConfigSource):
         super().__init__(logger=logger)
         self._path = Path(path)
 
+    def present(self) -> bool:
+        return self._path.exists()
+
     def scan(self) -> tuple[ConfigVersion, str | None] | None:
         try:
             st = self._path.stat()
