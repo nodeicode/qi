@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 import os
-import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -130,14 +129,4 @@ def emit(event: dict[str, Any]) -> None:
             hist.record(float(value), attributes=attributes or None)
 
 
-def ns() -> int:
-    """Monotonic nanosecond counter for span timing."""
-    return time.perf_counter_ns()
-
-
-def wall_ns() -> int:
-    """Wall-clock nanoseconds for correlation / queue lag."""
-    return time.time_ns()
-
-
-__all__ = ["emit", "enabled", "ns", "reset", "wall_ns"]
+__all__ = ["emit", "enabled", "reset"]

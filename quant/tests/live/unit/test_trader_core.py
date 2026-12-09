@@ -1,8 +1,5 @@
 """
 Tests for python/trader.py — core UnifiedTrader methods.
-
-Covers:
-  - _cleanup_expired_positions: expired IC removed; future IC, equity, malformed expiry preserved
 """
 
 from __future__ import annotations
@@ -94,99 +91,6 @@ def _make_trader(strategy_name: str = "CoreStrategy_paper") -> UnifiedTrader:
 
 
 # ===========================================================================
-# _cleanup_expired_positions
-# ===========================================================================
-
-
-class TestCleanupExpiredPositions(unittest.TestCase):
-    def setUp(self) -> None:
-        self.trader = _make_trader()
-        self.s_name = self.trader.strategies[0].name
-
-    def _ic_pos(self, expiration: str) -> dict:
-        return {
-            "Ticker": "SPY",
-            "AssetType": "IC",
-            "Expiration": expiration,
-            "Collateral": 1000.0,
-            "FillCredit": 1.0,
-            "NContracts": 1,
-        }
-
-    def test_expired_ic_position_is_removed(self) -> None:
-        self.trader.active_positions[self.s_name] = [self._ic_pos("2020-01-01")]
-
-        with patch.object(self.trader, "_save_state") as mock_save:
-            self.trader._cleanup_expired_positions()
-
-        self.assertEqual(self.trader.active_positions[self.s_name], [])
-        mock_save.assert_called_once()
-
-    def test_future_ic_position_is_preserved(self) -> None:
-        future_pos = self._ic_pos("2099-01-01")
-        self.trader.active_positions[self.s_name] = [future_pos]
-
-        with patch.object(self.trader, "_save_state") as mock_save:
-            self.trader._cleanup_expired_positions()
-
-        self.assertEqual(len(self.trader.active_positions[self.s_name]), 1)
-        mock_save.assert_not_called()
-
-    def test_non_ic_position_is_never_removed(self) -> None:
-        equity_pos = {
-            "Ticker": "SPY",
-            "AssetType": "EQUITY",
-            "Expiration": "2020-01-01",
-        }
-        self.trader.active_positions[self.s_name] = [equity_pos]
-
-        with patch.object(self.trader, "_save_state") as mock_save:
-            self.trader._cleanup_expired_positions()
-
-        self.assertEqual(len(self.trader.active_positions[self.s_name]), 1)
-        mock_save.assert_not_called()
-
-    def test_malformed_expiry_string_does_not_crash(self) -> None:
-        self.trader.active_positions[self.s_name] = [
-            {"AssetType": "IC", "Expiration": "not-a-date", "Ticker": "SPY"}
-        ]
-        # Should not raise
-        self.trader._cleanup_expired_positions()
-
-    def test_empty_expiry_string_preserves_position(self) -> None:
-        self.trader.active_positions[self.s_name] = [
-            {"AssetType": "IC", "Expiration": "", "Ticker": "SPY"}
-        ]
-        self.trader._cleanup_expired_positions()
-        self.assertEqual(len(self.trader.active_positions[self.s_name]), 1)
-
-    def test_only_expired_positions_removed_from_mixed_list(self) -> None:
-        expired = self._ic_pos("2020-01-01")
-        future = self._ic_pos("2099-01-01")
-        equity = {"AssetType": "EQUITY", "Expiration": "2020-01-01", "Ticker": "SPY"}
-        self.trader.active_positions[self.s_name] = [expired, future, equity]
-
-        with patch.object(self.trader, "_save_state"):
-            self.trader._cleanup_expired_positions()
-
-        remaining = self.trader.active_positions[self.s_name]
-        self.assertEqual(len(remaining), 2)
-        self.assertIn(future, remaining)
-        self.assertIn(equity, remaining)
-
-    def test_save_state_called_only_when_something_removed(self) -> None:
-        # One expired, one future — only one save call expected
-        self.trader.active_positions[self.s_name] = [
-            self._ic_pos("2020-01-01"),
-            self._ic_pos("2099-01-01"),
-        ]
-        with patch.object(self.trader, "_save_state") as mock_save:
-            self.trader._cleanup_expired_positions()
-
-        mock_save.assert_called_once()
-
-
-# ===========================================================================
 # _load_local_state — removed strategy in saved state
 # ===========================================================================
 
@@ -245,7 +149,7 @@ class TestTraderRun(unittest.TestCase):
         self.trader = _make_trader()
 
     def test_run_market_closed_sleeps_60(self) -> None:
-        """Market closed → _cleanup_expired_positions + sleep(60) + continue.
+        """Market closed → sleep(60) + continue.
         Second iteration raises KeyboardInterrupt to exit the loop."""
         self.trader.market_schedule.is_market_open.side_effect = [
             False,

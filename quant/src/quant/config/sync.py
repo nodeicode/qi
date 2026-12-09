@@ -77,11 +77,6 @@ class ConfigSync:
             )
         return config
 
-    @staticmethod
-    def validate(config: object) -> bool:
-        """Schema guard, kept from the original SSM poller surface."""
-        return validate_config(config)
-
 
 __all__ = [
     "BackendOverrides",

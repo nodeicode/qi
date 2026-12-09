@@ -68,39 +68,3 @@ def size_equity_lot(
         lot = 1.0
     shares = int(capital / entry_price)
     return int(shares // lot * lot)
-
-
-def size_futures_margin(
-    portfolio: Any,
-    entry_price: float,
-    *,
-    instrument: Instrument,
-    margin_per_contract: float | None = None,
-    margin_fraction: float = 0.10,
-    capital_fraction: float = 1.0,
-) -> int:
-    """Futures contracts affordable against per-contract margin.
-
-    The per-contract margin resolves in priority order: an explicit
-    *margin_per_contract* (an exchange margin the author knows), then the
-    instrument's own ``margin`` contract fact, then a fraction of the
-    contract notional (``margin_fraction * entry_price * multiplier``).
-    Buying power is the portfolio's mark-to-market equity times
-    *capital_fraction*. Because futures bind margin rather than notional, the
-    quantity derives from margin plus the portfolio — never from a generic
-    capital fraction alone. A margin the buying power cannot cover sizes to
-    zero contracts — no order.
-    """
-    if entry_price <= 0:
-        return 0
-    if margin_per_contract is None:
-        margin_per_contract = instrument.margin
-    if margin_per_contract is None:
-        multiplier = float(instrument.multiplier or 1.0)
-        margin_per_contract = margin_fraction * entry_price * multiplier
-    margin = float(margin_per_contract)
-    if margin <= 0:
-        return 0
-    buying_power = _portfolio_equity(portfolio, instrument, entry_price)
-    buying_power *= float(capital_fraction)
-    return int(buying_power // margin)

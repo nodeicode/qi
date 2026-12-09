@@ -322,9 +322,6 @@ class UnifiedTrader:
         )
         self.venue.execution_client = self.execution_client
 
-        # Purge any IC positions that expired while the trader was offline.
-        self._cleanup_expired_positions()
-
         # Update Market Hours
         client = next(iter(self.clients.values()), None)
         self.market_schedule.update_market_hours(client)
@@ -456,45 +453,6 @@ class UnifiedTrader:
             )
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning(f"[ConfigSync] bar stream reconcile failed: {e}")
-
-    # -------------------------------------------------------------------------
-    # State Reconciliation
-    # -------------------------------------------------------------------------
-
-    def _cleanup_expired_positions(self) -> None:
-        """
-        Remove IC positions whose expiration date has already passed.
-
-        Called at startup and every market-closed minute so that positions
-        auto-settled by Alpaca are always purged from local state, even when
-        the trader was offline at expiry or the exit order never filled.
-        """
-        today = datetime.datetime.now(datetime.UTC).date()
-        changed = False
-        with self.lock:
-            for positions in self.active_positions.values():
-                expired = []
-                for pos in positions:
-                    if str(pos.get("AssetType", "")).upper() != "IC":
-                        continue
-                    exp_str = pos.get("Expiration", "")
-                    if not exp_str:
-                        continue
-                    try:
-                        if datetime.date.fromisoformat(exp_str) < today:
-                            expired.append(pos)
-                    except ValueError:
-                        # A malformed expiry just skips this option position.
-                        pass
-                for pos in expired:
-                    self.logger.info(
-                        f"[Reconcile] Expired IC removed from state: "
-                        f"{pos.get('Ticker')} exp={pos.get('Expiration')}"
-                    )
-                    positions.remove(pos)
-                    changed = True
-        if changed:
-            self._save_state()
 
     # -------------------------------------------------------------------------
     # State Persistence
@@ -728,7 +686,6 @@ class UnifiedTrader:
 
                 client = next(iter(self.clients.values()), None)
                 if not self.market_schedule.is_market_open(client, now):
-                    self._cleanup_expired_positions()
                     self.logger.info("Market closed. Waiting...")
                     time.sleep(60)
                     continue
