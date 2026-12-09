@@ -562,24 +562,12 @@ class UnifiedTrader:
         up without any engine↔trader coupling.
         """
         from quant.core._utils import set_tick_dispatch_ns, tick_dispatch_ns
-        from quant.live.utils import suspend_gc
-
-        # Optional GC hot-path pause around the decision compute. Measured
-        # neutral-to-slightly-worse on example_equity at live frame size (see
-        # scripts/bench_gc.py), so OFF by default. Flip GC_PAUSE_HOTPATH=1 to
-        # A/B it against strategy_calc_total_ns / generate_signals_ns on future
-        # workloads.
-        use_gc_pause = os.environ.get("GC_PAUSE_HOTPATH", "0") == "1"
 
         dispatch_ns = time.perf_counter_ns() - submit_ns
         prev = tick_dispatch_ns()
         set_tick_dispatch_ns(dispatch_ns)
         try:
-            if use_gc_pause:
-                with suspend_gc():
-                    self.process_strategy(strategy, now)
-            else:
-                self.process_strategy(strategy, now)
+            self.process_strategy(strategy, now)
         finally:
             set_tick_dispatch_ns(prev)
 

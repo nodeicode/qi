@@ -263,8 +263,6 @@ ignore = [
 # backtest + utils: terminal/leaf consumers; annotation breadth (ANN) deferred.
 "quant/src/quant/backtest/**" = ["ANN"]
 "quant/src/quant/utils/**" = ["ANN"]
-# standalone gc benchmark: stdout IS the result
-"scripts/bench_gc.py" = ["ANN", "T201"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["quant"]
