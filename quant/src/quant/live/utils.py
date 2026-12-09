@@ -1,39 +1,11 @@
 # Unified Trader Utils
 # Helper functions for the Unified Trader
-import contextlib
 import json
 import logging
 import os
 import threading
 from pathlib import Path
 from typing import Any
-
-
-@contextlib.contextmanager
-def suspend_gc():
-    """Pause the Python generational GC for the duration of the block.
-
-    Deferred, not disabled-forever: re-enables (letting the next allocation
-    trigger a normal collection) on exit, so memory stays bounded. Safe,
-    reversible, and semantically a no-op for the compute itself — it only
-    removes GC pauses from the wrapped span.
-
-    Wired into the live per-tick decision path (``quant.live.trader``
-    ``_process_strategy_timed``) behind the ``GC_PAUSE_HOTPATH`` env toggle, so
-    it can be A/B measured against the hot-path ``decide`` span without a
-    redeploy changing the rest of the pipeline. Compute-structural tuning only.
-    """
-    import gc
-
-    was_enabled = gc.isenabled()
-    if was_enabled:
-        gc.disable()
-    try:
-        yield
-    finally:
-        if was_enabled and not gc.isenabled():
-            gc.enable()
-
 
 # -----------------------------------------------------------------------------
 # Configuration & State Management Helpers
