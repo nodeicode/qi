@@ -117,10 +117,3 @@ def resolve(inst: SymbolOrInstrument, venue: str) -> Instrument:
 def equity_from_tickers(venue: str, tickers: Iterable[str]) -> list[EquityInstrument]:
     """Build equity instruments for a set of tickers at a venue (config support)."""
     return [EquityInstrument(symbol=t, venue=venue) for t in tickers]
-
-
-def equity_instruments_from_config(
-    venue: str, tickers: Iterable[str]
-) -> list[EquityInstrument]:
-    """Convenience synonym for wiring a ``BaseStrategyConfig.TICKERS`` list."""
-    return equity_from_tickers(venue, tickers)

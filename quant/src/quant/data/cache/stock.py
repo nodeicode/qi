@@ -7,7 +7,6 @@ from typing import TypedDict
 
 import pandas as pd
 
-from .._times import from_ns
 from .core import ArrowIpcCache
 from .frame_codec import frame_to_table, table_to_frame
 from .models import CacheKey, SimpleDatasetSpec
@@ -19,7 +18,6 @@ class StockCacheStats(TypedDict):
     total_stocks: int
     total_rows: int
     total_size_mb: float
-    by_ticker: dict[str, dict[str, int]]
 
 
 class StockDataCache:
@@ -45,18 +43,7 @@ class StockDataCache:
     def get_coverage(
         self, ticker: str, interval: str
     ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
-        key = self._key(ticker, interval)
-        with self._engine._connect() as conn:
-            key_id = self._engine._key_id(conn, key, create=False)
-            if key_id is None:
-                return None, None
-            row = conn.execute(
-                "SELECT MIN(start_ns) AS start_ns, MAX(end_ns) AS end_ns FROM coverage_segments WHERE key_id=?",
-                (key_id,),
-            ).fetchone()
-        if row["start_ns"] is None:
-            return None, None
-        return from_ns(int(row["start_ns"])), from_ns(int(row["end_ns"]))
+        return self._engine.coverage_envelope(self._key(ticker, interval))
 
     def update_coverage(
         self, ticker: str, interval: str, start: datetime, end: datetime
@@ -129,7 +116,6 @@ class StockDataCache:
             "total_stocks": int(stats["entries"]),
             "total_rows": int(stats["rows"]),
             "total_size_mb": float(stats["size_mb"]),
-            "by_ticker": {},
         }
 
     def cleanup_old_entries(self, days_old: int = 30) -> None:

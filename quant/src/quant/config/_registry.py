@@ -1,4 +1,4 @@
-"""Config-backend registration and config-driven selection (spec `runtime-config`)."""
+"""Config-backend registration and config-driven selection."""
 
 from __future__ import annotations
 

@@ -67,7 +67,7 @@ class Backtester(BaseBacktester):
             config, strategy, start_date, end_date, ticker, verbose, data_handler
         )
 
-        # The account the author body sizes/exits against (spec `portfolio`):
+        # The account the author body sizes/exits against:
         # simulated fills stream into this Portfolio through the venue client,
         # and the engine injects its read-only view into ``decide``. Defaults to
         # a private portfolio so non-portfolio runs still close positions.
@@ -77,8 +77,8 @@ class Backtester(BaseBacktester):
 
             self.portfolio = Portfolio(starting_equity=float(self.initial_capital))
 
-        # Resolve the declared venue id at construction (spec `execution` Venue
-        # resolved from the strategy declaration): a registered id builds a run
+        # Resolve the declared venue id at construction (Venue resolved from the
+        # strategy declaration): a registered id builds a run
         # and an unknown id fails loudly with the registered ids.
         _declared = getattr(strategy, "venue", "") or getattr(
             getattr(strategy, "config", None), "venue", ""
@@ -152,15 +152,6 @@ class Backtester(BaseBacktester):
         self.log_reason_statistics()
         return pd.DataFrame(self.trade_log)
 
-    def compute_equity_curve(self):
-        super().compute_equity_curve()
-
-    def calculate_performance_metrics(
-        self,
-        benchmark_ticker: str | None = None,
-    ) -> dict:
-        return super().calculate_performance_metrics(benchmark_ticker)
-
     # ==================================================================
     # Declared surface resolution
     # ==================================================================
@@ -219,7 +210,6 @@ class Backtester(BaseBacktester):
             config=getattr(self.strategy, "config", self.config),
             ticker=self.ticker,
             logger=self.logger,
-            df_signals=self._df_manage,
             df_manage=self._df_manage,
             active_positions=[],
             trade_log=self.trade_log,

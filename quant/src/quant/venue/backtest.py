@@ -1,4 +1,4 @@
-"""BacktestVenue — a simulation-timeline venue (spec `venue`).
+"""BacktestVenue — a simulation-timeline venue.
 
 State is answered exclusively from the *injected* simulation ``now`` + the
 configured window — never the host wall clock — so the same simulated
@@ -8,7 +8,7 @@ closed (e.g. holidays); with no calendar the venue is open during its hours.
 
 ``BacktestExecutionClient`` is this venue's execution client and the only
 backtest fill simulator. It owns the run ledger (active positions, trade log,
-running equity, collateral) and speaks two surfaces:
+running equity) and speaks two surfaces:
 
 * the typed-order seam — ``submit(order)`` simulates a fill from the closed
   bar's tradable price (limit-crossing rules), and
@@ -35,6 +35,8 @@ from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue.base import (
+    DEFAULT_CLOSE,
+    DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
     DataSourceProtocol,
@@ -74,14 +76,11 @@ class BacktestExecutionClient:
         config: BaseStrategyConfig | None = None,
         ticker: str | None = None,
         logger: logging.Logger | None = None,
-        df_signals: pd.DataFrame | None = None,
         df_manage: pd.DataFrame | None = None,
-        df_manage_1m: pd.DataFrame | None = None,
         active_positions: list | None = None,
         trade_log: list | None = None,
         starting_equity: float = 0.0,
         running_equity: float = 0.0,
-        collateral_in_use: float = 0.0,
         portfolio: Portfolio | None = None,
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
@@ -91,15 +90,9 @@ class BacktestExecutionClient:
         self.ticker = ticker
         self._log = logger or logging.getLogger(__name__)
 
-        # Bar data (signal + manage resolution) the shared loop consumes.
-        self.df_signals: pd.DataFrame = (
-            df_signals if df_signals is not None else pd.DataFrame()
-        )
+        # Bar data (manage resolution) the shared loop consumes.
         self.df_manage: pd.DataFrame = (
             df_manage if df_manage is not None else pd.DataFrame()
-        )
-        self.df_manage_1m: pd.DataFrame = (
-            df_manage_1m if df_manage_1m is not None else pd.DataFrame()
         )
 
         # Shared mutable run ledger (injected by reference from the Backtester).
@@ -109,10 +102,9 @@ class BacktestExecutionClient:
         self.trade_log: list = trade_log if trade_log is not None else []
         self.starting_equity: float = float(starting_equity)
         self._running_equity: float = float(running_equity)
-        self._collateral_in_use: float = float(collateral_in_use)
 
-        # Portfolio-collecting mode (spec `portfolio`): simulated fills stream
-        # into this Portfolio (same primitives as live).
+        # Portfolio-collecting mode: simulated fills stream into this Portfolio
+        # (the same primitives as live).
         self.portfolio = portfolio
         self.venue = venue
         self._update_reason_stats: Callable[[dict], None] = (
@@ -130,10 +122,6 @@ class BacktestExecutionClient:
     @property
     def running_equity(self) -> float:
         return self._running_equity
-
-    @property
-    def collateral_in_use(self) -> float:
-        return self._collateral_in_use
 
     @property
     def _fill_config(self) -> BaseStrategyConfig | None:
@@ -483,8 +471,8 @@ class BacktestVenue(BaseVenue):
         calendar: CalendarProtocol | None = None,
         execution_client: ExecutionClientProtocol | None = None,
         logger: logging.Logger | None = None,
-        open_time: time = time(13, 30),
-        close_time: time = time(20, 0),
+        open_time: time = DEFAULT_OPEN,
+        close_time: time = DEFAULT_CLOSE,
         force_close_before_minutes: int = 15,
     ) -> None:
         super().__init__(

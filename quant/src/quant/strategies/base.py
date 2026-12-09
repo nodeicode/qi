@@ -1,4 +1,4 @@
-r"""Declarative strategy surface (spec `strategy-authoring`).
+r"""Declarative strategy surface.
 
 A strategy is *declare + react*: it declares typed instruments, typed data
 subscriptions, and a venue, then implements a single author body

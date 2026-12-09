@@ -25,7 +25,7 @@ __all__ = [
 
 @runtime_checkable
 class StrategyProtocol(Protocol):
-    """Declarative strategy surface (spec `strategy-authoring`).
+    """Declarative strategy surface.
 
     A strategy declares its typed instruments, data subscriptions, and venue,
     then implements a single author body ``decide(events, portfolio)`` that
@@ -43,8 +43,7 @@ class StrategyProtocol(Protocol):
 
     # ``events`` and ``portfolio`` are the engine-injected author surfaces; a
     # strategy types them locally, so the protocol keeps them structural. The
-    # return is concrete: typed ``Order`` items only (spec `decision-engine`
-    # Typed decision seam) — never ``Any`` items.
+    # return is concrete: typed ``Order`` items only — never ``Any`` items.
     def decide(self, events: object, portfolio: object) -> list[Order]:
         raise NotImplementedError
 

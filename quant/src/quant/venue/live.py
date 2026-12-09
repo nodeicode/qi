@@ -143,7 +143,7 @@ class LiveExecutionClient:
         # order_id -> FillReport: reconciled (incl. partial) fill outcomes.
         self._reports: dict[str, FillReport] = {}
 
-    # ── Typed-order seam (spec `execution` Live orders … venue-bound clients)
+    # ── Typed-order seam (Live orders … venue-bound clients)
     def submit(
         self,
         order: Order,

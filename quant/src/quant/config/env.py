@@ -1,4 +1,4 @@
-"""Environment config backend — the other zero-AWS default (spec `runtime-config`)."""
+"""Environment config backend — the other zero-AWS default."""
 
 from __future__ import annotations
 
@@ -31,6 +31,9 @@ class EnvConfigSource(BaseConfigSource):
         super().__init__(logger=logger)
         self._env = os.environ if env is None else env
         self._key = key
+
+    def present(self) -> bool:
+        return self._key in self._env
 
     def scan(self) -> tuple[ConfigVersion, str | None] | None:
         value = self._env.get(self._key)

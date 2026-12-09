@@ -1,7 +1,7 @@
 """Runtime-config primitives — the shared source contract and payload validation.
 
-Configuration is a passive, version-checked poll with pluggable backends
-(spec `runtime-config`). ``ConfigSource`` is the backend protocol: a single
+Configuration is a passive, version-checked poll with pluggable backends.
+``ConfigSource`` is the backend protocol: a single
 cheap backend call (file stat / SSM get / env check) that reports the current
 ``(version, raw payload)`` pair. ``BaseConfigSource`` supplies the generic poll
 machinery every backend shares:
@@ -37,7 +37,7 @@ class ConfigPayloadError(ValueError):
 
 @runtime_checkable
 class ConfigSource(Protocol):
-    """Pluggable runtime-config backend (spec `runtime-config`).
+    """Pluggable runtime-config backend.
 
     ``scan()`` is the single lightweight backend call. It returns
     ``(version, raw_payload)`` on success and ``None`` on any poll error — it
@@ -47,6 +47,17 @@ class ConfigSource(Protocol):
     """
 
     name: str
+
+    def present(self) -> bool:
+        """True when the backend is configured and should hold a payload.
+
+        A zero-config (no-AWS) start is legitimate only when no backend is
+        present: an absent file, an unset env var, or an unpicked cloud
+        parameter. An explicitly selected backend that yields nothing on the
+        first poll is a boot problem, not a quiet start — ``present()`` lets
+        the runtime distinguish the two without reaching into backend internals.
+        """
+        raise NotImplementedError
 
     @property
     def last_version(self) -> ConfigVersion | None:
@@ -125,6 +136,15 @@ class BaseConfigSource:
     def last_version(self) -> ConfigVersion | None:
         """The backend version last seen (``None`` before the first poll)."""
         return self._last_version
+
+    def present(self) -> bool:
+        """An explicitly selected backend is present by default.
+
+        Backends that can be absent (a missing config file, an unset env var)
+        override this to check their underlying source; cloud backends are
+        present by selection.
+        """
+        return True
 
     def scan(self) -> tuple[ConfigVersion, str | None] | None:  # pragma: no cover
         raise NotImplementedError

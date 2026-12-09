@@ -8,7 +8,3 @@ it exports. Import from submodules to avoid shadowing
 
     from quant.live.monitor.emit import emit
 """
-
-from quant.live.monitor.emit import emit as emit_event
-
-__all__ = ["emit_event"]

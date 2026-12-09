@@ -28,7 +28,6 @@ import logging
 import os
 import threading
 import time
-from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
@@ -61,7 +60,7 @@ from quant.venue.live import LiveExecutionClient
 # -----------------------------------------------------------------------------
 # Logging Setup
 # -----------------------------------------------------------------------------
-logger = setup_logging()
+logger = logging.getLogger(__name__)
 
 
 def _live_position_dict(position) -> dict:
@@ -90,9 +89,6 @@ def _live_position_dict(position) -> dict:
 def cleanup():
     logger.info("Shutting down trader...")
     logging.shutdown()
-
-
-atexit.register(cleanup)
 
 
 # -----------------------------------------------------------------------------
@@ -151,25 +147,18 @@ def _config_backend_present(source: ConfigSource) -> bool:
     file or inline env var exists; an existing file, a set env var, or an
     explicitly selected SSM parameter means the backend is present — so a
     first poll that returns nothing is a real boot problem, not a quiet start.
+    Each backend reports its own presence via ``ConfigSource.present()``
+    instead of the runtime reaching into backend internals.
     """
-    name = getattr(source, "name", "")
-    if name == "file":
-        # ``FileConfigSource`` always sets ``_path``; the branch guarantees it.
-        return Path(cast("FileConfigSource", source)._path).exists()
-    if name == "env":
-        env_source = cast("EnvConfigSource", source)
-        # A set env var means the backend exists and should hold a payload.
-        return env_source._key in env_source._env
-    # SSM and any future explicitly-selected backend is present by selection.
-    return True
+    return source.present()
 
 
 # -----------------------------------------------------------------------------
 # Unified Trader Class
 # -----------------------------------------------------------------------------
 class UnifiedTrader:
-    def __init__(self):
-        self.logger = logger
+    def __init__(self, *, logger: logging.Logger | None = None) -> None:
+        self.logger = logger or logging.getLogger(__name__)
 
         # Build the runtime-config backend selected by configuration and wrap
         # it in the generic ConfigSync shell. ConfigSync is a passive poller:
@@ -246,7 +235,7 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
-        # Live portfolio (spec `portfolio`): aggregates fills from venue
+        # Live portfolio: aggregates fills from venue
         # execution through the same Position machinery as backtest. Snapshot
         # persisted + recovered alongside the trader state (see _save_state).
         # Created before the engines so every engine can be wired to the same
@@ -289,7 +278,7 @@ class UnifiedTrader:
 
         self._load_local_state()
 
-        # Live venue + execution client (spec `execution` Live orders through
+        # Live venue + execution client (Live orders through
         # venue-bound clients / Venue resolved from the strategy declaration):
         # the venue is the broker-and-session unit, resolved by id from the
         # strategies' declarations (default ``alpaca`` — the live venue) so an
@@ -332,9 +321,6 @@ class UnifiedTrader:
             lock=self.lock,
         )
         self.venue.execution_client = self.execution_client
-
-        # Purge any IC positions that expired while the trader was offline.
-        self._cleanup_expired_positions()
 
         # Update Market Hours
         client = next(iter(self.clients.values()), None)
@@ -469,45 +455,6 @@ class UnifiedTrader:
             self.logger.warning(f"[ConfigSync] bar stream reconcile failed: {e}")
 
     # -------------------------------------------------------------------------
-    # State Reconciliation
-    # -------------------------------------------------------------------------
-
-    def _cleanup_expired_positions(self) -> None:
-        """
-        Remove IC positions whose expiration date has already passed.
-
-        Called at startup and every market-closed minute so that positions
-        auto-settled by Alpaca are always purged from local state, even when
-        the trader was offline at expiry or the exit order never filled.
-        """
-        today = datetime.datetime.now(datetime.UTC).date()
-        changed = False
-        with self.lock:
-            for positions in self.active_positions.values():
-                expired = []
-                for pos in positions:
-                    if str(pos.get("AssetType", "")).upper() != "IC":
-                        continue
-                    exp_str = pos.get("Expiration", "")
-                    if not exp_str:
-                        continue
-                    try:
-                        if datetime.date.fromisoformat(exp_str) < today:
-                            expired.append(pos)
-                    except ValueError:
-                        # A malformed expiry just skips this option position.
-                        pass
-                for pos in expired:
-                    self.logger.info(
-                        f"[Reconcile] Expired IC removed from state: "
-                        f"{pos.get('Ticker')} exp={pos.get('Expiration')}"
-                    )
-                    positions.remove(pos)
-                    changed = True
-        if changed:
-            self._save_state()
-
-    # -------------------------------------------------------------------------
     # State Persistence
     # -------------------------------------------------------------------------
     def _save_state(self) -> None:
@@ -516,7 +463,7 @@ class UnifiedTrader:
             self.STATE_FILE,
             {
                 "active_positions": self.active_positions,
-                # portfolio snapshot (spec `portfolio` recovery): open + settled
+                # portfolio snapshot (recovery): open + settled
                 # positions and account state, restored on restart.
                 "portfolio": self.portfolio.to_snapshot(),
             },
@@ -568,7 +515,7 @@ class UnifiedTrader:
     # -------------------------------------------------------------------------
     def process_strategy(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime
-    ) -> list:
+    ) -> None:
         """Delegate to ``engine.process_strategy`` via the live venue.
 
         Scheduling, data serving, the author body, and order execution all
@@ -586,7 +533,7 @@ class UnifiedTrader:
             engine = self.engines[strategy.name]
             # Hand the resolved (wired) venue, not the bare execution client,
             # to ``process_strategy``; the engine drives the venue's execution
-            # client as the fill seam (spec `execution` Venue resolved from the
+            # client as the fill seam (Venue resolved from the
             # strategy declaration).
             engine.process_strategy(strategy, now, self.venue)
         except Exception as e:
@@ -603,11 +550,10 @@ class UnifiedTrader:
                     for p in self.portfolio.open_positions(strategy.name)
                 ],
             )
-        return []
 
     def _process_strategy_timed(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime, submit_ns: int
-    ) -> list:
+    ) -> None:
         """Worker entrypoint that measures dispatch jitter.
 
         ``submit_ns`` is captured by the caller at ``pool.submit`` time; the
@@ -631,8 +577,9 @@ class UnifiedTrader:
         try:
             if use_gc_pause:
                 with suspend_gc():
-                    return self.process_strategy(strategy, now)
-            return self.process_strategy(strategy, now)
+                    self.process_strategy(strategy, now)
+            else:
+                self.process_strategy(strategy, now)
         finally:
             set_tick_dispatch_ns(prev)
 
@@ -739,7 +686,6 @@ class UnifiedTrader:
 
                 client = next(iter(self.clients.values()), None)
                 if not self.market_schedule.is_market_open(client, now):
-                    self._cleanup_expired_positions()
                     self.logger.info("Market closed. Waiting...")
                     time.sleep(60)
                     continue
@@ -802,6 +748,18 @@ class UnifiedTrader:
                 time.sleep(60)
 
 
+def main() -> None:
+    """Bootstrap the live trader: configure logging, then run the loop.
+
+    Logging setup and the atexit shutdown hook are owned by this entry point —
+    importing ``quant.live.trader`` must not reconfigure logging or write
+    ``trader.log`` into the current directory, so only the script entry runs
+    them.
+    """
+    configured = setup_logging()
+    atexit.register(cleanup)
+    UnifiedTrader(logger=configured).run()
+
+
 if __name__ == "__main__":  # pragma: no cover
-    trader = UnifiedTrader()
-    trader.run()
+    main()

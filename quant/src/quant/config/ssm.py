@@ -1,4 +1,4 @@
-"""SSM Parameter Store backend (spec `runtime-config`; ``quant[ssm]`` extra).
+"""SSM Parameter Store backend (``quant[ssm]`` extra).
 
 boto3 is imported **lazily** on first fetch and this module has no boto3 import
 at the top level, so a base install without the ``ssm`` extra can import it —

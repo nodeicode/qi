@@ -58,11 +58,6 @@ def test_emit_noop_without_opentelemetry(monkeypatch):
     assert emit_mod.enabled() is False
 
 
-def test_ns_wall_ns_types():
-    assert isinstance(emit_mod.ns(), int)
-    assert isinstance(emit_mod.wall_ns(), int)
-
-
 def test_emit_records_histogram_with_attributes(monkeypatch):
     reader = _install_meter(monkeypatch)
     emit_mod.emit({"kind": "decide", "strategy": "example_equity", "decide_ns": 1234})

@@ -18,7 +18,6 @@ execution semantics are deferred to concept docs.
 
 from quant.instruments._registry import (
     equity_from_tickers,
-    equity_instruments_from_config,
     instrument_class_for,
     register_instrument_class,
     resolve,
@@ -38,7 +37,6 @@ __all__ = [
     "OptionInstrument",
     "OptionKind",
     "equity_from_tickers",
-    "equity_instruments_from_config",
     "instrument_class_for",
     "register_instrument_class",
     "resolve",

@@ -1,22 +1,22 @@
 import datetime
 import logging
-import time
 
 import pandas as pd
 from alpaca.trading.client import TradingClient
 from alpaca.trading.models import Calendar
 from alpaca.trading.requests import GetCalendarRequest
 
-from quant.venue.base import to_utc_naive
+from quant.venue.base import DEFAULT_CLOSE, DEFAULT_OPEN, to_utc_naive
 
 
 class MarketSchedule:
     def __init__(self, logger: logging.Logger | None = None) -> None:
         self.logger = logger or logging.getLogger(__name__)
 
-        # Dynamic Market Hours (Default to generous US hours if fetch fails, but updated dynamically)
-        self.market_open_time = datetime.time(13, 30)
-        self.market_close_time = datetime.time(20, 00)
+        # Dynamic Market Hours (default to a generous US-session UTC envelope
+        # if the Alpaca calendar fetch fails; updated dynamically each day).
+        self.market_open_time = DEFAULT_OPEN
+        self.market_close_time = DEFAULT_CLOSE
 
         self.current_trading_date = None
         self.is_market_open_today = False
@@ -87,11 +87,3 @@ class MarketSchedule:
 
         now_time = to_utc_naive(now).time()
         return self.market_open_time <= now_time <= self.market_close_time
-
-    def wait_for_market_open(self, client: TradingClient | None) -> None:
-        """
-        Blocks until market is open.
-        """
-        while not self.is_market_open(client):
-            self.logger.info("Market is closed. Waiting...")
-            time.sleep(60)

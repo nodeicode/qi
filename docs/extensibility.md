@@ -2,7 +2,7 @@
 
 Qi is extended through protocol seams, not forks. Everything below runs against
 the installed SDK. The convention for each recipe: **author (B)** replaces a
-port (strategy / data source / venue / executor) or builds on a primitive
+port (strategy / data source / venue / execution client) or builds on a primitive
 (observability); the engine and the accounting spine stay untouched.
 
 The listed `uv run python - <<'PY'` blocks are standalone and keyless (synthetic
@@ -69,8 +69,8 @@ PY
 ```
 
 To ship a strategy as a plugin **without SDK changes**, register it under the
-`quant.strategies` entry-point group in your own distribution (see `agents/
-strategy-sdk.md` and task 6.3) — it then resolves through `get_strategy(name)`
+`quant.strategies` entry-point group in your own distribution (see
+`agents/strategy-sdk.md`) — it then resolves through `get_strategy(name)`
 with no fork.
 
 ## 2. Add a data source
@@ -191,7 +191,7 @@ from quant.order import Order
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue
 
-cfg = ExampleEquityConfig(INTERVAL="1d", MANAGE_INTERVAL="1d")
+cfg = ExampleEquityConfig()
 
 class CustomClient(BacktestExecutionClient):
     """Custom fill logic over the typed-order seam."""
@@ -201,9 +201,10 @@ class CustomClient(BacktestExecutionClient):
               fill.price if fill else None)
         return fill
 
-client = CustomClient(config=cfg, ticker="SPY",
-                      logger=logging.getLogger("x"),
-                      df_signals=pd.DataFrame(), df_manage=pd.DataFrame())
+client = CustomClient(
+    config=cfg, ticker="SPY",
+    logger=logging.getLogger("x"), df_manage=pd.DataFrame(),
+)
 venue = BacktestVenue(execution_client=client)
 print("venue id:", venue.id)                             # backtest
 print("execution client:", type(venue.execution_client).__name__)  # CustomClient

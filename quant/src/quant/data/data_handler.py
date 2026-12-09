@@ -43,6 +43,34 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 # wrong data (falls through to REST after the edge deadline).
 _SESSION = EquitySessionClock()
 
+# Canonical lower->Title column rename for raw/vendor OHLCV bars (the live,
+# backtest, and cache shapes all pivot low/high/low/close/volume into the
+# canonical Title-case BARS_COLUMNS at the handler boundary). Defined once here
+# so every fetch/cache/repair path shares a single map instead of re-declaring.
+_BARS_RENAME: dict[str, str] = {
+    "open": "Open",
+    "high": "High",
+    "low": "Low",
+    "close": "Close",
+    "volume": "Volume",
+}
+
+# Broker trading-account definitions: (client key, candidate key env vars,
+# candidate secret env vars, paper flag). Each paper bucket is an independent
+# strategy-testing account; ``paper`` also falls back to the generic ALPACA_*
+# vars. The first present candidate wins; a key+secret pair builds the client.
+_BROKER_CLIENT_DEFS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], bool], ...] = (
+    (
+        "paper",
+        ("ALPACA_PAPER_API_KEY", "ALPACA_API_KEY"),
+        ("ALPACA_PAPER_API_SECRET", "ALPACA_API_SECRET"),
+        True,
+    ),
+    ("paper1", ("ALPACA_PAPER1_API_KEY",), ("ALPACA_PAPER1_API_SECRET",), True),
+    ("paper2", ("ALPACA_PAPER2_API_KEY",), ("ALPACA_PAPER2_API_SECRET",), True),
+    ("prod", ("ALPACA_LIVE_API_KEY",), ("ALPACA_LIVE_API_SECRET",), False),
+)
+
 
 class HistoricalDataCoverageError(RuntimeError):
     """Raised when requested market-data coverage cannot be completed exactly."""
@@ -107,52 +135,16 @@ class AlpacaDataHandler:
 
         # Initialize Trading Clients (Paper & Live)
         self.clients: dict[str, TradingClient] = {}
-
-        # Paper Client
-        paper_key = os.getenv("ALPACA_PAPER_API_KEY") or os.getenv("ALPACA_API_KEY")
-        paper_secret = os.getenv("ALPACA_PAPER_API_SECRET") or os.getenv(
-            "ALPACA_API_SECRET"
-        )
-        if paper_key and paper_secret:
-            try:
-                self.clients["paper"] = TradingClient(
-                    api_key=paper_key, secret_key=paper_secret, paper=True
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Paper Client: %s", e)
-
-        # Paper Client 1 (account 1 — strategy testing)
-        paper1_key = os.getenv("ALPACA_PAPER1_API_KEY")
-        paper1_secret = os.getenv("ALPACA_PAPER1_API_SECRET")
-        if paper1_key and paper1_secret:
-            try:
-                self.clients["paper1"] = TradingClient(
-                    api_key=paper1_key, secret_key=paper1_secret, paper=True
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Paper1 Client: %s", e)
-
-        # Paper Client 2 (account 2 — strategy testing)
-        paper2_key = os.getenv("ALPACA_PAPER2_API_KEY")
-        paper2_secret = os.getenv("ALPACA_PAPER2_API_SECRET")
-        if paper2_key and paper2_secret:
-            try:
-                self.clients["paper2"] = TradingClient(
-                    api_key=paper2_key, secret_key=paper2_secret, paper=True
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Paper2 Client: %s", e)
-
-        # Live Client
-        live_key = os.getenv("ALPACA_LIVE_API_KEY")
-        live_secret = os.getenv("ALPACA_LIVE_API_SECRET")
-        if live_key and live_secret:
-            try:
-                self.clients["prod"] = TradingClient(
-                    api_key=live_key, secret_key=live_secret, paper=False
-                )
-            except Exception as e:
-                self.logger.warning("Failed to init Live Client: %s", e)
+        for name, key_envs, secret_envs, paper in _BROKER_CLIENT_DEFS:
+            key = next((os.getenv(k) for k in key_envs if os.getenv(k)), None)
+            secret = next((os.getenv(s) for s in secret_envs if os.getenv(s)), None)
+            if key and secret:
+                try:
+                    self.clients[name] = TradingClient(
+                        api_key=key, secret_key=secret, paper=paper
+                    )
+                except Exception as e:
+                    self.logger.warning("Failed to init %s Client: %s", name, e)
 
         self.stock_client = StockHistoricalDataClient(
             api_key=os.getenv("ALPACA_API_KEY", ""),
@@ -303,15 +295,7 @@ class AlpacaDataHandler:
         disk_had_head = not disk_head.empty
         if disk_had_head:
             disk_head = self._finalize_equity_index(
-                disk_head.rename(
-                    columns={
-                        "open": "Open",
-                        "high": "High",
-                        "low": "Low",
-                        "close": "Close",
-                        "volume": "Volume",
-                    }
-                ),
+                disk_head.rename(columns=_BARS_RENAME),
                 interval,
             )
             disk_had_head = not disk_head.empty
@@ -642,15 +626,7 @@ class AlpacaDataHandler:
         final_df = final_df[~final_df.index.duplicated(keep="last")]
         final_df = final_df.sort_index()
 
-        final_df = final_df.rename(
-            columns={
-                "open": "Open",
-                "high": "High",
-                "low": "Low",
-                "close": "Close",
-                "volume": "Volume",
-            }
-        )
+        final_df = final_df.rename(columns=_BARS_RENAME)
 
         return final_df
 
@@ -897,15 +873,7 @@ class AlpacaDataHandler:
                     )
                 if repaired.empty:
                     return self._finalize_equity_index(repaired, interval)
-                repaired = repaired.rename(
-                    columns={
-                        "open": "Open",
-                        "high": "High",
-                        "low": "Low",
-                        "close": "Close",
-                        "volume": "Volume",
-                    }
-                )
+                repaired = repaired.rename(columns=_BARS_RENAME)
                 repaired["symbol"] = ticker
                 return self._finalize_equity_index(repaired, interval)
 
@@ -943,15 +911,7 @@ class AlpacaDataHandler:
                     if df is None:
                         df = pd.DataFrame()
                     if not df.empty:
-                        df = df.rename(
-                            columns={
-                                "open": "Open",
-                                "high": "High",
-                                "low": "Low",
-                                "close": "Close",
-                                "volume": "Volume",
-                            }
-                        )
+                        df = df.rename(columns=_BARS_RENAME)
                         df["symbol"] = ticker
                         self.logger.info(
                             "Cache hit for %s: %s to %s at %s interval, %d rows",
@@ -1011,15 +971,7 @@ class AlpacaDataHandler:
                 # 2. Mid (Cache)
                 if df_mid is not None and not df_mid.empty:
                     # Normalize columns to match API output (Title Case)
-                    df_mid = df_mid.rename(
-                        columns={
-                            "open": "Open",
-                            "high": "High",
-                            "low": "Low",
-                            "close": "Close",
-                            "volume": "Volume",
-                        }
-                    )
+                    df_mid = df_mid.rename(columns=_BARS_RENAME)
                     df_mid["symbol"] = ticker
                     parts.append(df_mid)
 
@@ -1148,14 +1100,7 @@ class AlpacaDataHandler:
                 return pd.DataFrame()
 
             # Rename columns to match Alpaca format
-            column_mapping = {
-                "ts_event": "timestamp",
-                "open": "Open",
-                "high": "High",
-                "low": "Low",
-                "close": "Close",
-                "volume": "Volume",
-            }
+            column_mapping = {"ts_event": "timestamp", **_BARS_RENAME}
             df = df.rename(columns=column_mapping)
 
             if "timestamp" in df.columns:

@@ -1,4 +1,4 @@
-"""Local-file config backend — the zero-AWS default (spec `runtime-config`)."""
+"""Local-file config backend — the zero-AWS default."""
 
 from __future__ import annotations
 
@@ -27,6 +27,9 @@ class FileConfigSource(BaseConfigSource):
     ) -> None:
         super().__init__(logger=logger)
         self._path = Path(path)
+
+    def present(self) -> bool:
+        return self._path.exists()
 
     def scan(self) -> tuple[ConfigVersion, str | None] | None:
         try:

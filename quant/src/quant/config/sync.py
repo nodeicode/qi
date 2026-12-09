@@ -38,7 +38,7 @@ BackendOverrides = dict[str, Any]
 class ConfigSync:
     """Passive poller over any :class:`quant.config.base.ConfigSource`.
 
-    ``poll()`` is the spec `runtime-config` contract: a validated config dict
+    ``poll()`` is the contract: a validated config dict
     only when the backend's content version changed, ``None`` otherwise, never
     raising.
     """
@@ -65,7 +65,7 @@ class ConfigSync:
         logger: logging.Logger | None = None,
         **overrides: object,
     ) -> ConfigSync:
-        """Select the config backend by name (spec `runtime-config` scenario)."""
+        """Select the config backend by name."""
         return cls(source=config_source_by_name(backend, **overrides), logger=logger)
 
     def poll(self) -> dict[str, Any] | None:
@@ -76,11 +76,6 @@ class ConfigSync:
                 "[ConfigSync] config update adopted (%s backend).", self.source.name
             )
         return config
-
-    @staticmethod
-    def validate(config: object) -> bool:
-        """Schema guard, kept from the original SSM poller surface."""
-        return validate_config(config)
 
 
 __all__ = [

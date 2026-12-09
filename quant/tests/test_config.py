@@ -242,10 +242,6 @@ class TestConfigSyncShell:
         sync = ConfigSync.from_backend("env", env={"QI_CONFIG_JSON": _JSON_B})
         assert sync.poll() == _CONFIG_B
 
-    def test_validate_static(self) -> None:
-        assert ConfigSync.validate(_CONFIG_A) is True
-        assert ConfigSync.validate({}) is False
-
 
 class TestBackendSelection:
     def test_backend_switch_by_config(self, tmp_path: Path) -> None:
