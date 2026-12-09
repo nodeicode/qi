@@ -117,4 +117,3 @@ def resolve(inst: SymbolOrInstrument, venue: str) -> Instrument:
 def equity_from_tickers(venue: str, tickers: Iterable[str]) -> list[EquityInstrument]:
     """Build equity instruments for a set of tickers at a venue (config support)."""
     return [EquityInstrument(symbol=t, venue=venue) for t in tickers]
-

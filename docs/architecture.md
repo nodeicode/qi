@@ -10,33 +10,39 @@ For the deeper invariants and verification detail, see
 ## 1. The one pipeline
 
 ```
-strategy ──▶ TradingEngine.process_strategy / process_ticker
-                │  indicators → signals → gate → sizing → canonical position request
+strategy ──▶ TradingEngine.process_strategy(strategy, now, venue)
+                │  node pipeline: resolve subscriptions → determine due →
+                │  gate by session → serve closed bars → shape typed events →
+                │  decide(events, portfolio) → submit typed orders
                 ▼
-             ExecutorProtocol   ◀── the ONLY environment difference
+                 Venue  ◀── the ONLY environment difference
+          (id + session calendar + data source + execution client)
                 │
-        ┌───────┴────────┐
-   BacktestExecutor   LiveExecutor
-   (SimulatedFills)   (venue fills) ──▶ Portfolio (fills-only state machine)
+        ┌───────┴─────────┐
+   BacktestVenue       AlpacaVenue
+   (simulated fills)   (broker fills) ──▶ Portfolio (fills-only state machine)
 ```
 
 - **Engine** (`quant.core.engine.TradingEngine`) owns the deterministic
-  decision path: resolve subscriptions → serve closed bars → drive the author
-  body `decide(events, portfolio)` → submit typed orders — identical in
-  both environments.
-- **Executor** (`ExecutorProtocol`) is the single environment seam. In backtest
-  the executor simulates fills; live it streams real venue fills. Because the
-  seam is *only* there, drift is attributable to an executor, not the engine.
+  decision path: resolve subscriptions → gate by session → serve closed bars →
+  drive the author body `decide(events, portfolio)` → submit typed orders to
+  the venue — identical in both environments.
+- **Venue** is the single environment seam: a broker-and-session unit that
+  answers `session_for`, holds a `data_source`, and exposes an
+  `execution_client`. In backtest (BacktestVenue) the client simulates fills;
+  live (AlpacaVenue) it reconciles broker fills into the same Portfolio. Because
+  the seam is *only* there, drift is attributable to the venue client, not the
+  engine.
 - **Determinism** is enforced architecturally and by test: two-process golden
   replay (`test_determinism_two_process.py`) plus golden regression
   (`test_golden_example_equity.py` / `test_golden_regression.py`) prove the
-  decision sequence is a pure function of (strategy, config, bars, executor
-  events).
+  decision sequence is a pure function of (strategy, config, bars, venue
+  effects).
 
 ## 2. The invariants that hold it together
 
-1. **One pipeline** — backtest and live both run `process_strategy` /
-   `process_ticker`; only the executor differs.
+1. **One pipeline** — backtest and live both run `engine.process_strategy`;
+   only the venue's execution client differs.
 2. **Adjusted bars** — signals run on adjusted bars only; `Raw_Close` is
    backtest-only execution.
 3. **Bar-driven scheduling** — per-subscription cadence on closed bars plus the
@@ -64,7 +70,7 @@ test, not taste:
 | 7 | data | `quant.data` / `DataSourceProtocol` | no (universal) |
 | 8 | engine | `quant.core.engine` | yes |
 
-**Replaceable** (guarded by conformance): venue, data source, executor,
+**Replaceable** (guarded by conformance): venue, data source, execution client,
 instrument. **Pinned**: engine decisions and portfolio/position accounting —
 this is where parity lives, so it is the least replaceable. Anything narrow,
 non-universal, or alpha-specific (caches, clocks, the strategy itself) is
@@ -99,9 +105,9 @@ deliberately **not** a primitive.
 ## 6. Extending without forking
 
 Extensibility is protocol seams + registry lines — see `docs/extensibility.md`
-for runnable recipes (add strategy / data source / venue / executor / build on
-observability) and the `agents/*.md` index in `AGENTS.md` for each subsystem's
-invariants and extension points.
+for runnable recipes (add strategy / data source / venue / execution client /
+build on observability) and the `agents/*.md` index in `AGENTS.md` for each
+subsystem's invariants and extension points.
 
 ## Verification surface
 

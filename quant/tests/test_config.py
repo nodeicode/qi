@@ -243,7 +243,6 @@ class TestConfigSyncShell:
         assert sync.poll() == _CONFIG_B
 
 
-
 class TestBackendSelection:
     def test_backend_switch_by_config(self, tmp_path: Path) -> None:
         from quant.config.ssm import SSMConfigSource
