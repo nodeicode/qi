@@ -18,15 +18,8 @@ class PositionDict(TypedDict, total=False):
     Strategy-specific extras ride the record as flat ``**extra`` keys — parity
     requires the data travel, not that this type know about it.  The shared
     typed IC envelope and its boundary validators were removed with the
-    equity-only trim; cross-cutting code reads live positions only through the
-    boundary check in ``quant.live.protocols`` (never ``cast``, never
-    ``dict.get(..., 0)``).
-
-    The only sanctioned ``*PositionDict`` subclass is the live layer's
-    ``LivePositionDict`` (``quant.live.protocols``): it extends the shared
-    contract with live-only execution/broker fields and is guarded at entry by
-    ``is_live_position``. Do not add further subclasses; strategy fields
-    belong in a strategy-local store, not on this dict.
+    equity-only trim. Do not add further ``*PositionDict`` subclasses;
+    strategy fields belong in a strategy-local store, not on this dict.
     """
 
     # ── Universal fields (every position) ──

@@ -83,7 +83,7 @@ def validate_instrument(inst: Instrument) -> list[str]:
     # consumes; an instrument whose `make_order` fails is rejected at the
     # boundary rather than surfacing mid-run.
     try:
-        from quant.order import Order, make_order
+        from quant.order import Order, make_order  # noqa: PLC0415
 
         order = make_order(inst, "BUY", 1)
     except Exception as exc:  # production code should not raise on a valid order

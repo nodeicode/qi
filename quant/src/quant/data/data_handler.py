@@ -16,7 +16,6 @@ from alpaca.data.requests import (
     StockBarsRequest,
 )
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
@@ -54,22 +53,6 @@ _BARS_RENAME: dict[str, str] = {
     "close": "Close",
     "volume": "Volume",
 }
-
-# Broker trading-account definitions: (client key, candidate key env vars,
-# candidate secret env vars, paper flag). Each paper bucket is an independent
-# strategy-testing account; ``paper`` also falls back to the generic ALPACA_*
-# vars. The first present candidate wins; a key+secret pair builds the client.
-_BROKER_CLIENT_DEFS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], bool], ...] = (
-    (
-        "paper",
-        ("ALPACA_PAPER_API_KEY", "ALPACA_API_KEY"),
-        ("ALPACA_PAPER_API_SECRET", "ALPACA_API_SECRET"),
-        True,
-    ),
-    ("paper1", ("ALPACA_PAPER1_API_KEY",), ("ALPACA_PAPER1_API_SECRET",), True),
-    ("paper2", ("ALPACA_PAPER2_API_KEY",), ("ALPACA_PAPER2_API_SECRET",), True),
-    ("prod", ("ALPACA_LIVE_API_KEY",), ("ALPACA_LIVE_API_SECRET",), False),
-)
 
 
 class HistoricalDataCoverageError(RuntimeError):
@@ -113,8 +96,15 @@ class AlpacaDataHandler:
         cache_dir: str | None = None,
         provider: str = "alpaca",
         rate_limit_per_min: int = 200,
+        clients: dict | None = None,
+        logger: logging.Logger | None = None,
     ):
-        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
+        # Data handler is data-only: broker auth lives on the venue's ``clients``
+        # ledger, injected here only for option-data reads (e.g. expirations).
+        self.clients: dict = clients if clients is not None else {}
+        self.logger = logger or logging.getLogger(
+            f"{__name__}.{self.__class__.__name__}"
+        )
         if cache_dir is None:
             # Default to the machine-level cache root shared by all checkouts:
             # QI_CACHE_DIR env override, else ~/.qi/cache — never inside the
@@ -132,19 +122,6 @@ class AlpacaDataHandler:
                 self.provider = "alpaca"
             else:
                 self.databento_client = db.Historical(key=api_key)
-
-        # Initialize Trading Clients (Paper & Live)
-        self.clients: dict[str, TradingClient] = {}
-        for name, key_envs, secret_envs, paper in _BROKER_CLIENT_DEFS:
-            key = next((os.getenv(k) for k in key_envs if os.getenv(k)), None)
-            secret = next((os.getenv(s) for s in secret_envs if os.getenv(s)), None)
-            if key and secret:
-                try:
-                    self.clients[name] = TradingClient(
-                        api_key=key, secret_key=secret, paper=paper
-                    )
-                except Exception as e:
-                    self.logger.warning("Failed to init %s Client: %s", name, e)
 
         self.stock_client = StockHistoricalDataClient(
             api_key=os.getenv("ALPACA_API_KEY", ""),
@@ -383,6 +360,10 @@ class AlpacaDataHandler:
         """
         Registers a new TradingClient with the given credentials.
         """
+        from alpaca.trading.client import (  # noqa: PLC0415
+            TradingClient,  # heavy import — lazy
+        )
+
         try:
             self.clients[name] = TradingClient(
                 api_key=key, secret_key=secret, paper=paper
@@ -1178,7 +1159,7 @@ class AlpacaDataHandler:
                     limit=limit,
                 )
             )
-            contracts = resp.option_contracts  # ty:ignore[unresolved-attribute]
+            contracts = resp.option_contracts
             if contracts:
                 return sorted(
                     {

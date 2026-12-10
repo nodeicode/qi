@@ -21,21 +21,48 @@ from __future__ import annotations
 import datetime
 import json
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
-import pytest
 
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
-from quant.portfolio import Side
+from quant.portfolio import Fill, Side
 from quant.strategies.base import Strategy
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
-from tests.live.conftest import always_open_venue
+from quant.venue import AlpacaVenue
+from quant.venue.alpaca import AlpacaAccount
+
+
+class _SeamExecutionClient:
+    """A typed-``Order`` execution seam for the broker harness.
+
+    Routes the engine's real typed ``Order`` straight to the tracking broker
+    double (bypassing the MagicMock-stubbed alpaca request objects, whose
+    fields are unintelligible), so the broker records real symbols/qtys and the
+    venue's account access reflects them.
+    """
+
+    def __init__(self, broker) -> None:
+        self.broker = broker
+
+    def submit(self, order, *, now=None, cadence=None, reference_price=None):
+        oid = self.broker.submit_order(order)
+        return Fill(
+            venue=getattr(order.instrument, "venue", None) or "alpaca",
+            symbol=order.instrument.symbol,
+            side=order.side,
+            qty=order.quantity,
+            price=100.0,
+            strategy=order.strategy,
+            order_id=str(getattr(oid, "id", oid or "")),
+        )
+
 
 _SPY = EquityInstrument(symbol="SPY", venue="alpaca")
 
@@ -99,21 +126,31 @@ class _Strat(Strategy, LiveStrategyProtocol):
 
 
 class _Broker:
-    """An in-memory Alpaca ``TradingClient`` double with deterministic fills."""
+    """An in-memory Alpaca ``TradingClient`` double with deterministic fills.
 
-    def __init__(self, equity: str = "100000.0") -> None:
+    Tracks the opened position (per symbol) and cash so the venue's account
+    access (``AlpacaAccount.read``) reflects fills — the broker account is the
+    source of truth for live state, and this double simulates that surface.
+    """
+
+    def __init__(self, equity: float = 100000.0) -> None:
         self._n = 0
-        self._equity = equity
+        self.cash = float(equity)
+        self.positions: dict[str, float] = {}
         self.submitted: list[str] = []
 
-    def get_account(self):
-        acct = MagicMock()
-        acct.equity = self._equity
-        return acct
+    def _signed(self, order) -> float:
+        amount = float(order.quantity)
+        return amount if order.side is Side.BUY else -amount
 
     def submit_order(self, order) -> MagicMock:
         self._n += 1
         self.submitted.append("submit")
+        # Deterministic full fill at $100 — the broker prints the position/cash.
+        signed = self._signed(order)
+        sym = order.instrument.symbol
+        self.positions[sym] = self.positions.get(sym, 0.0) + signed
+        self.cash -= signed * 100.0
         return MagicMock(id=f"order_{self._n}")
 
     def get_order_by_id(self, order_id):
@@ -122,6 +159,23 @@ class _Broker:
             "filled_qty": "100",
             "filled_avg_price": "100.0",
         }
+
+    def get_all_positions(self):
+        return [
+            SimpleNamespace(
+                symbol=sym,
+                qty=qty,
+                avg_entry_price=100.0,
+                current_price=100.0,
+            )
+            for sym, qty in self.positions.items()
+            if qty
+        ]
+
+    def get_account(self):
+        acct = MagicMock()
+        acct.cash = str(self.cash)
+        return acct
 
     @property
     def submit_count(self) -> int:
@@ -146,30 +200,38 @@ def _bars(now: datetime.datetime) -> pd.DataFrame:
 def _build_broker_trader():
     """Build a broker-backed ``UnifiedTrader`` against a fresh mocked broker.
 
-    ``AlpacaDataHandler``, ``MarketSchedule``, state load, strategy loading,
-    and the venue resolution are all stubbed (the same seams prod uses, but
-    with deterministic doubles) so the trader constructs exactly as in
-    production yet touches no network or credentials.
+    Strategy loading + the data handler are stubbed so the trader constructs
+    as in production (no network/credentials); the ``alpaca`` venue is then
+    re-wired to the mocked broker account (venue-owned auth + account access)
+    + the deterministic bar handler.
     """
     broker = _Broker()
     mock_dh = MagicMock()
-    mock_dh.clients = {"paper": broker, "prod": broker}
-    mock_dh.get_account.return_value.equity = broker._equity
-
     strategy = _Strat()
 
     with (
-        patch("quant.live.trader.load_state", return_value={}),
-        patch(
-            "quant.live.trader.venue_by_name",
-            side_effect=lambda *a, **k: always_open_venue(),
-        ),
-        patch("quant.live.trader.MarketSchedule"),
         patch("quant.live.trader.load_strategies", return_value=[strategy]),
         patch("quant.live.trader.AlpacaDataHandler", return_value=mock_dh),
     ):
         trader = UnifiedTrader()
-    trader.clients = {"paper": broker}
+
+    # Rewire the alpaca venue: broker-backed clients + account access (broker
+    # positions/cash) + the deterministic data source serving the strategy.
+    venue = AlpacaVenue(
+        clients={"paper": broker},
+        data_source=mock_dh,
+        strategies=[strategy],
+        account=AlpacaAccount({"paper": broker}),
+    )
+    venue.execution_client = _SeamExecutionClient(broker)
+    # The mocked-broker test drives the decision pipeline at a fixed 09:30
+    # clock, outside the venue's default US-session window; force it open so
+    # orders are not gated (the default-hours gate is exercised elsewhere).
+    venue.allows_entry_at = lambda now: True  # type: ignore[method-assign]
+    venue.is_open_at = lambda now: True  # type: ignore[method-assign]
+    trader.venues = {"alpaca": venue}
+    trader.venue_for = {strategy.name: venue}
+    trader._strategies_by_venue = {"alpaca": [strategy]}
 
     def service_data(now):
         df = _bars(now)
@@ -186,7 +248,8 @@ _FIXED_NOW = datetime.datetime(2024, 1, 2, 9, 30)
 
 def _run_once() -> tuple[list[dict], int, dict]:
     """Drive the broker-backed trader across two due ticks; return a stable
-    serialization of its decision transcript + broker orders + portfolio."""
+    serialization of its decision transcript + broker orders + portfolio state.
+    The account is the venue-derived portfolio torn from broker state."""
     trader, strategy, broker, service_data = _build_broker_trader()
     now = _FIXED_NOW
     service_data(now)
@@ -206,12 +269,12 @@ def _run_once() -> tuple[list[dict], int, dict]:
         }
         for t in trader.engines[strategy.name].transcript
     ]
-    pf = trader.portfolio
+    pf = trader.venues["alpaca"].portfolio
     state = {
         "transcript": transcript,
         "broker_submits": broker.submit_count,
-        "open_positions": {k: len(v) for k, v in trader.active_positions.items()},
-        "portfolio_closed": pf.metrics({}).get("closed_positions", 0),
+        "open_positions": (len(pf.open_positions()) if pf else 0),
+        "portfolio_closed": (pf.metrics({}).get("closed_positions", 0) if pf else 0),
     }
     return state, broker.submit_count, transcript
 

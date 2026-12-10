@@ -25,7 +25,9 @@ def register_source(name: str, factory: type[ConfigSource]) -> None:
 def config_source_by_name(name: str, **overrides: object) -> ConfigSource:
     """Resolve a config backend by name (built-ins ``file``/``env``; ``ssm`` lazily)."""
     if name == "ssm" and "ssm" not in _REGISTRY:
-        from quant.config.ssm import SSMConfigSource  # lazy: quant[ssm] extra
+        from quant.config.ssm import (  # noqa: PLC0415
+            SSMConfigSource,  # lazy: quant[ssm] extra
+        )
 
         _REGISTRY["ssm"] = SSMConfigSource
     factory = _REGISTRY.get(name)

@@ -77,19 +77,23 @@ def _make_api_response(
 @pytest.fixture()
 def handler(tmp_path: Path):
     with (
-        patch("quant.data.data_handler.TradingClient") as mock_tc,
         patch("quant.data.data_handler.StockHistoricalDataClient") as mock_shc,
         patch("quant.data.data_handler.OptionHistoricalDataClient") as mock_ohc,
         patch("quant.data.data_handler.db.Historical") as mock_db,
     ):
-        mock_tc.return_value = MagicMock()
         mock_shc.return_value = MagicMock()
         mock_ohc.return_value = MagicMock()
         mock_db.return_value = MagicMock()
 
         from quant.data.data_handler import AlpacaDataHandler
 
-        h = AlpacaDataHandler(cache_dir=str(tmp_path), provider="alpaca")
+        # Data handler is data-only: broker auth lives on the venue's client
+        # ledger, injected here (option-data reads) as a fake paper client.
+        h = AlpacaDataHandler(
+            cache_dir=str(tmp_path),
+            provider="alpaca",
+            clients={"paper": MagicMock()},
+        )
         yield h
 
 
@@ -535,7 +539,7 @@ class TestAdjustmentCacheKeys:
 
 class TestRegisterClient:
     def test_register_adds_to_clients_dict(self, handler: Any) -> None:
-        with patch("quant.data.data_handler.TradingClient") as mock_tc:
+        with patch("alpaca.trading.client.TradingClient") as mock_tc:
             mock_tc.return_value = MagicMock()
             handler.register_client("my_account", "key123", "secret456", paper=True)
 
@@ -543,7 +547,7 @@ class TestRegisterClient:
 
     def test_register_failed_client_does_not_raise(self, handler: Any) -> None:
         with patch(
-            "quant.data.data_handler.TradingClient",
+            "alpaca.trading.client.TradingClient",
             side_effect=RuntimeError("bad creds"),
         ):
             # Should log the error and not propagate

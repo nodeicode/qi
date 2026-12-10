@@ -67,9 +67,7 @@ def _make_trader(initial_strategies):
     self.strategies, self.engines, and the state dicts (mirroring __init__).
     """
     with (
-        patch("quant.live.trader.load_state", return_value={}),
         patch("quant.live.trader.AlpacaDataHandler") as mock_dh_cls,
-        patch("quant.live.trader.MarketSchedule"),
         patch("quant.live.trader.load_strategies", return_value=initial_strategies),
         patch("quant.live.trader.resolve_env", return_value="staging"),
     ):
@@ -100,18 +98,18 @@ class TestRemoved:
         assert trader.strategies == []
         assert "foo_paper" not in trader.engines
 
-    def test_active_positions_preserved_on_removal(self) -> None:
+    def test_removed_strategy_leaves_no_venue_bookkeeping(self) -> None:
         s = _make_strategy("foo_paper")
         trader = _make_trader([s])
-        trader.active_positions["foo_paper"] = [{"Ticker": "SPY", "OrderId": "x"}]
 
         with patch("quant.live.trader.load_strategies", return_value=[]):
             trader._apply_config_update({"strategies": []})
 
-        # Position state intentionally preserved so it isn't orphaned mid-session.
-        assert trader.active_positions["foo_paper"] == [
-            {"Ticker": "SPY", "OrderId": "x"}
-        ]
+        # Positions live on the broker; the trader keeps no removed-strategy
+        # bookkeeping (no mirror dict / venue binding remains).
+        assert trader.strategies == []
+        assert "foo_paper" not in trader.engines
+        assert "foo_paper" not in trader.venue_for
 
 
 class TestAdded:
@@ -133,7 +131,7 @@ class TestAdded:
 
         assert "bar_paper" in {s.name for s in trader.strategies}
         assert "bar_paper" in trader.engines
-        assert "bar_paper" in trader.active_positions
+        assert "bar_paper" in trader.venue_for  # bound to a venue for dispatch
 
     def test_re_added_strategy_gets_fresh_engine(self) -> None:
         """A strategy that is removed then re-added must receive a fresh engine,
@@ -357,7 +355,6 @@ class TestRobustness:
         must remove the old one and wire in the new one atomically."""
         old_s = _make_strategy("old_paper")
         trader = _make_trader([old_s])
-        trader.active_positions["old_paper"] = [{"Ticker": "SPY", "OrderId": "z"}]
 
         new_s = _make_strategy("new_paper")
         new_config = {"strategies": [{"name": "new", "config": {}}]}
@@ -369,10 +366,8 @@ class TestRobustness:
         assert "new_paper" in names
         assert "old_paper" not in trader.engines
         assert "new_paper" in trader.engines
-        # Positions of removed strategy preserved.
-        assert trader.active_positions["old_paper"] == [
-            {"Ticker": "SPY", "OrderId": "z"}
-        ]
+        assert "new_paper" in trader.venue_for
+        assert "old_paper" not in trader.venue_for
 
     def test_client_change_removes_old_instance_and_adds_new(self) -> None:
         """When the client for a strategy changes (e.g. paper2 → paper), the
@@ -381,9 +376,6 @@ class TestRobustness:
         instance was left running alongside the new one."""
         old_s = _make_strategy("quant_range_1d_paper2", client="paper2")
         trader = _make_trader([old_s])
-        trader.active_positions["quant_range_1d_paper2"] = [
-            {"Ticker": "SPY", "OrderId": "abc"}
-        ]
 
         new_s = _make_strategy("quant_range_1d_paper", client="paper")
         new_config = {"strategies": [{"name": "quant_range_1d", "config": {}}]}

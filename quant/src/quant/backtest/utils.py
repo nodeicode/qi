@@ -24,7 +24,7 @@ def calculate_metrics(
     regression over the same daily returns (quantstats has no alpha/beta
     helper). Inputs are treated as *daily* returns.
     """
-    import quantstats as qs
+    import quantstats as qs  # noqa: PLC0415
 
     returns = pd.to_numeric(strategy_returns, errors="coerce").dropna().astype(float)
     bench = pd.to_numeric(benchmark_returns, errors="coerce").dropna().astype(float)

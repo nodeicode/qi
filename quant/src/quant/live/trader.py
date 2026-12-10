@@ -1,19 +1,24 @@
 #!/usr/bin/env python
 """
-Unified Trader
-Unified workflow engine for running multiple strategies.
-Deploys self-contained modular strategies in a multi-threaded runner.
-Manages market open/close, order management, data preloading, and persistence.
+Unified Trader — thin venue orchestrator over the shared decision engine.
+
+Deploys self-contained modular strategies in a multi-threaded runner. Each
+strategy declares a venue (``config.venue``); the trader resolves **one venue
+per declared id** (the venue itself owns broker auth, data sourcing,
+account/portfolio access, ordering, and its session) and runs the shared
+``TradingEngine`` through it. The trader holds no broker objects, data
+handlers, wallets, or session trackers: the broker account via the venue's
+account access is the source of truth for live state, and no local
+``trader_state.json`` snapshot is read or written.
 
 Supported live strategy shape (parity with backtest):
     declares typed instruments, data subscriptions (instrument, datatype,
     cadence), and a venue, with a config carrying DATA_DELAY (backtest
     fill-clock delay in minutes, for parity with a delayed live feed) — then
-    overrides the single author body
-    decide(events, portfolio) that generates entries and evaluates the
-    portfolio's open positions for exits.
-    No internal data fetches inside the author body; data arrives on the
-    engine's bar-driven schedule.
+    overrides the single author body decide(events, portfolio) that generates
+    entries and evaluates the portfolio's open positions for exits. No internal
+    data fetches inside the author body; data arrives on the engine's
+    bar-driven schedule.
 
 Reference strategy: example_equity (1h bar subscription).
 
@@ -28,34 +33,22 @@ import logging
 import os
 import threading
 import time
-from typing import Any, cast
-
-import pandas as pd
+from typing import Any
 
 from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
+from quant.core._utils import set_tick_dispatch_ns, tick_dispatch_ns
 from quant.core.engine import TradingEngine
 from quant.data.data_handler import AlpacaDataHandler
 
 # -----------------------------------------------------------------------------
 # Imports
 # -----------------------------------------------------------------------------
-from quant.live.market_schedule import MarketSchedule
-from quant.live.protocols import (
-    LivePositionDict,
-    LiveStrategyProtocol,
-    is_live_position,
-)
+from quant.live.protocols import LiveStrategyProtocol
 from quant.live.strategy_loader import declared_subscriptions, load_strategies
-from quant.live.utils import (
-    load_state,
-    resolve_env,
-    save_state,
-    setup_logging,
-)
+from quant.live.utils import resolve_env, setup_logging
 from quant.observability import Span, SpanName
-from quant.portfolio import Portfolio
-from quant.venue import AlpacaCalendar, venue_by_name
-from quant.venue.live import LiveExecutionClient
+from quant.venue import AlpacaVenue, venue_by_name
+from quant.venue.base import to_utc_naive
 
 # -----------------------------------------------------------------------------
 # Logging Setup
@@ -63,45 +56,49 @@ from quant.venue.live import LiveExecutionClient
 logger = logging.getLogger(__name__)
 
 
-def _live_position_dict(position) -> dict:
-    """One live position schema record for an open Portfolio position.
-
-    The trader persists open positions in the legacy live dict shape
-    (``Strategy``/``Ticker``/``Qty``/``Env``/``OrderId``) so recovery keeps
-    validating through ``is_live_position``; ``Env`` defaults to the paper
-    bucket for positions whose venue did not record one. Fills remain the
-    source of truth in the Portfolio — this dict is a mirror, not a store.
-    """
-    return {
-        "Strategy": position.strategy,
-        "Ticker": position.symbol,
-        "Qty": float(position.qty),
-        "Env": getattr(position, "env", "paper"),
-        "OrderId": (position.order_ids[0] if position.order_ids else ""),
-        "EntryPrice": float(position.avg_price),
-        "Direction": int(position.direction),
-        "EntryTime": pd.Timestamp(position.entry_time).isoformat()
-        if position.entry_time is not None
-        else "",
-    }
-
-
 def cleanup():
     logger.info("Shutting down trader...")
     logging.shutdown()
 
 
-# -----------------------------------------------------------------------------
-# Two independent delays are easy to conflate:
-#   * Live feed: the broker's delayed-SIP stream (Alpaca free-tier ~15 min)
-#     sets how late the bar stream arrives. The stream subscribes to the first
-#     declared cadence the aggregator can bucket (1m/5m/15m/30m/1h); other
-#     cadences and reconnect windows fall back to REST/cache.
-#   * Backtest fill clock: strategy config DATA_DELAY (minutes) adds the
-#     T+I+DATA_DELAY fill delay (fills.calculate_fill_time) so backtest fills
-#     match the delayed live feed's wall clock. It does not change stream
-#     timing.
-# -----------------------------------------------------------------------------
+def _strategy_venue_id(strategy) -> str:
+    """The venue id a strategy trades through: declared ``config.venue`` /
+    class attr, falling back to the live default ``alpaca``. Only a real
+    non-empty *string* is a venue id; a mock/absent attribute (e.g. a test
+    double) resolves to the shared live venue."""
+    raw = getattr(strategy, "venue", "") or getattr(
+        getattr(strategy, "config", None), "venue", ""
+    )
+    if isinstance(raw, str) and raw:
+        return raw
+    return "alpaca"
+
+
+def _build_one_venue(vid, group, *, clients=None, logger=None) -> Any:
+    """Construct one live ``Venue`` for a single venue id and its strategies.
+
+    ``alpaca`` builds the self-contained ``AlpacaVenue`` (owns auth, data,
+    account, ordering, session); any other registered live venue is constructed
+    with the same kwargs so an unknown/unsupported id fails loudly. Only called
+    for a venue id with no existing instance (boot, or a config update that
+    introduces a brand-new venue).
+    """
+    log = logger or logging.getLogger(__name__)
+    try:
+        if vid == "alpaca":
+            # The live data source is built here (per venue) and handed to the
+            # venue so it owns data sourcing; construction needs live
+            # credentials, which this boot path expects.
+            return AlpacaVenue(
+                strategies=group,
+                clients=clients,
+                data_source=AlpacaDataHandler(clients=clients),
+                logger=log,
+            )
+        return venue_by_name(vid, strategies=group, clients=clients, logger=log)
+    except Exception as e:
+        log.error("Failed to build live venue %r: %s", vid, e)
+        raise
 
 
 # -----------------------------------------------------------------------------
@@ -161,14 +158,14 @@ class UnifiedTrader:
         self.logger = logger or logging.getLogger(__name__)
 
         # Build the runtime-config backend selected by configuration and wrap
-        # it in the generic ConfigSync shell. ConfigSync is a passive poller:
-        # no threads, no callbacks; the main loop calls poll() each tick and
-        # applies any change synchronously.
+        # it in the generic ConfigSync shell (a passive poller: no threads, no
+        # callbacks; the main loop calls poll() each tick and applies any
+        # change synchronously).
         backend = _resolve_config_backend()
         if backend == "ssm":
             _env = resolve_env(self.logger)
             _ssm_param = f"/trading/{_env}/strategies_config"
-            from quant.config.ssm import (
+            from quant.config.ssm import (  # noqa: PLC0415  # defers boto3
                 SSMConfigSource,
             )
 
@@ -185,12 +182,10 @@ class UnifiedTrader:
             )
         self.config_sync = ConfigSync(source=_source, logger=self.logger)
 
-        # Initial config load — poll() returns the backend payload or None on
-        # any error / validation failure. A silent no-config start is the
-        # documented zero-AWS state only when no backend is present (absent
-        # file / unset env var); a configured backend that yields nothing on
-        # the first poll is a boot problem the operator must see — announce it
-        # prominently instead of quietly running with zero strategies.
+        # Initial config load. A silent no-config start is the documented
+        # zero-AWS state only when no backend is present; a configured backend
+        # that yields nothing on the first poll is a boot problem the operator
+        # must see — announce it prominently.
         first_config = self.config_sync.poll()
         if first_config is None and _config_backend_present(_source):
             self.logger.error(
@@ -202,29 +197,36 @@ class UnifiedTrader:
             )
         self.config = first_config or {"strategies": []}
 
-        # Initialize Alpaca Clients
-        self.data_handler = AlpacaDataHandler()
-
-        # Initialize Market Schedule
-        self.market_schedule = MarketSchedule(self.logger)
-
-        # Initialize Strategies — with ``raise_on_empty`` a config that declared
-        # strategies but loaded none (e.g. an unregistered client key) fails
-        # loudly at boot instead of silently running an empty book.
-        self.strategies = load_strategies(
-            self.config, self.data_handler, self.logger, raise_on_empty=True
+        # Broker auth ledger is built once (venue-owned) and used both to
+        # validate strategy client keys at load and to wire each venue's
+        # execution client.
+        from quant.venue.alpaca import (  # noqa: PLC0415  # heavy alpaca import kept lazy
+            build_alpaca_clients,
         )
 
+        self.clients = build_alpaca_clients(self.logger)
+
+        # Load strategies (validating client keys against the ledger) and
+        # resolve one venue per declared venue id. ``raise_on_empty`` makes a
+        # config that declared strategies but loaded none fail loudly at boot.
+        self.strategies = load_strategies(
+            self.config, self.clients, self.logger, raise_on_empty=True
+        )
+        self.venues, self.venue_for, self._strategies_by_venue = self._build_venues()
+
         # Optional monitor emit hook (signal drift + latency telemetry). On by
-        # default; MONITOR=0 to opt out. The consumer is the built-in
-        # OpenTelemetry backend in quant.live.monitor.emit (extra ``quant[otel]``);
-        # quant never imports quant.live.monitor above this wiring point. When
-        # the otel extra is absent, emit is a no-op and we log how to enable it.
+        # default; MONITOR=0 to opt out. quant never imports quant.live.monitor
+        # above this wiring point; when the otel extra is absent emit is a
+        # no-op and we log how to enable it.
         self._monitor_emit = None
         self._monitor_enabled = os.environ.get("MONITOR", "1") == "1"
         if self._monitor_enabled:
-            from quant.live.monitor.emit import emit as monitor_emit
-            from quant.live.monitor.emit import enabled as monitor_enabled
+            from quant.live.monitor.emit import (  # noqa: PLC0415  # defers the quant[otel] extra
+                emit as monitor_emit,
+            )
+            from quant.live.monitor.emit import (  # noqa: PLC0415  # defers the quant[otel] extra
+                enabled as monitor_enabled,
+            )
 
             self._monitor_emit = monitor_emit
             if not monitor_enabled():
@@ -235,122 +237,113 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
-        # Live portfolio: aggregates fills from venue
-        # execution through the same Position machinery as backtest. Snapshot
-        # persisted + recovered alongside the trader state (see _save_state).
-        # Created before the engines so every engine can be wired to the same
-        # account immediately.
-        self.portfolio = Portfolio(name="live")
-
-        # Centralized TradingEngine per strategy (shared logic with backtester).
-        # Each engine is wired to the same live Portfolio so the author body's
-        # injected read-only view reflects this account's real fills.
+        # One centralized TradingEngine per strategy (shared logic with
+        # backtester). The engine sources account + data from the venue it is
+        # given each tick — no portfolio / data handler is injected here.
         self.engines: dict[str, TradingEngine] = {
-            s.name: TradingEngine(
-                s,
-                self.data_handler,
-                monitor_emit=self._monitor_emit,
-            )
+            s.name: TradingEngine(s, monitor_emit=self._monitor_emit)
             for s in self.strategies
-        }
-        for _e in self.engines.values():
-            _e.portfolio = self.portfolio
-
-        # Sync Trading Clients (Paper and Live)
-        self.clients = self.data_handler.clients
-        self.logger.info(
-            f"Trading Clients loaded from DataHandler: {list(self.clients.keys())}"
-        )
-
-        # State Management
-        self.STATE_FILE = "trader_state.json"
-        # Live position bookkeeping (persisted): entries are the legacy live
-        # position schema (``Strategy``/``Ticker``/``Qty``/``Env``/``OrderId``),
-        # synced from the Portfolio's open positions after every tick. The
-        # Portfolio snapshot is the authoritative account state; this dict is
-        # the broker-facing view kept for recovery + the offline-expiry purge.
-        self.active_positions: dict[str, list[LivePositionDict]] = {
-            s.name: [] for s in self.strategies
         }
 
         # RLock guards shared state accessed from process_strategy worker threads.
         self.lock = threading.RLock()
 
-        self._load_local_state()
+        self.logger.info("Trading Clients loaded: %s", list(self.clients.keys()))
 
-        # Live venue + execution client (Live orders through
-        # venue-bound clients / Venue resolved from the strategy declaration):
-        # the venue is the broker-and-session unit, resolved by id from the
-        # strategies' declarations (default ``alpaca`` — the live venue) so an
-        # unknown/conflicting declared id fails loudly at construction. The
-        # calendar wraps the first trading client and the venue fails closed
-        # when the calendar can't answer. The execution client is the single
-        # gated/submission-and-reconcile seam the shared engine loop dispatches
-        # to, wired onto the venue once built.
-        # Only a concrete non-empty *string* declaration is a real venue id; a
-        # mock/absent attribute falls back to the shared live venue so tests
-        # with stub strategies still resolve ``alpaca``.
-        _declared_venues = {
-            v
-            for s in self.strategies
-            for v in [
-                getattr(s, "venue", "")
-                or getattr(getattr(s, "config", None), "venue", "")
-            ]
-            if isinstance(v, str) and v
-        }
-        if len(_declared_venues) > 1:
-            raise ValueError(
-                "live strategies declare conflicting venues: "
-                f"{sorted(_declared_venues)}"
+    # -------------------------------------------------------------------------
+    # Venue construction helpers
+    # -------------------------------------------------------------------------
+    def _build_venues(self):
+        """(re)resolve venues/venue_for/groupings from the current strategy set.
+
+        Called at boot (all venues new) and again after a config update. An
+        already-built venue id is **reused** (same data source + execution
+        client, so a config update never reopens credentials or rebuilds handler
+        state); only genuinely new venue ids are constructed. Each reused venue's
+        execution-client strategy basket is resynced to the now-current group.
+        Engines are keyed by strategy name and stay put; only venue bindings are
+        reassigned. Venue-owned portfolios are re-derived on the next account
+        refresh.
+        """
+        # Existing venues are retained (even when a group is briefly empty) so
+        # a later config update that re-introduces the id reuses the venue's
+        # data source + execution client instead of re-opening credentials.
+        existing: dict[str, Any] = getattr(self, "venues", None) or {}
+        grouped: dict[str, list] = {}
+        for s in self.strategies:
+            grouped.setdefault(_strategy_venue_id(s), []).append(s)
+        venues: dict[str, Any] = dict(existing)
+        for vid, group in grouped.items():
+            venue = existing.get(vid)
+            if venue is None:
+                venue = _build_one_venue(
+                    vid, group, clients=self.clients, logger=self.logger
+                )
+            venues[vid] = venue
+            basket = getattr(
+                getattr(venue, "execution_client", None), "_strategies", None
             )
-        self.venue = venue_by_name(
-            next(iter(_declared_venues), "alpaca"),
-            data_source=self.data_handler,
-            calendar=AlpacaCalendar(next(iter(self.clients.values()), None)),
-        )
-        # The execution client owns broker fill reconciliation (its default
-        # resolver reads the broker's async order surface) — the loop only
-        # routes the client's reported fill back into the portfolio.
-        self.execution_client = LiveExecutionClient(
-            venue=self.venue,
-            clients=self.clients,
-            strategies=self.strategies,
-            portfolio=self.portfolio,
-            logger=self.logger,
-            lock=self.lock,
-        )
-        self.venue.execution_client = self.execution_client
+            if basket is not None:
+                basket[:] = list(group)
+        venue_for: dict[str, Any] = {
+            s.name: venues[_strategy_venue_id(s)] for s in self.strategies
+        }
+        return venues, venue_for, grouped
 
-        # Update Market Hours
-        client = next(iter(self.clients.values()), None)
-        self.market_schedule.update_market_hours(client)
+    def _venue_subscriptions(self, venue) -> list:
+        """Union of subscriptions for the strategies served by *venue*."""
+        return [
+            sub
+            for s in self.strategies
+            if _strategy_venue_id(s) == getattr(venue, "id", venue)
+            for sub in declared_subscriptions(s)
+        ]
+
+    def _reconcile_streams(self) -> None:
+        """Reconcile bar streams once per distinct venue data source."""
+        for venue in self.venues.values():
+            source = getattr(venue, "data_source", None)
+            reconcile = getattr(source, "reconcile_streams", None)
+            if not callable(reconcile):
+                continue
+            try:
+                reconcile(subscriptions=self._venue_subscriptions(venue))
+            except Exception as e:  # pragma: no cover - defensive
+                self.logger.warning(
+                    "bar stream reconcile failed for %s: %s", venue.id, e
+                )
+
+    def _stop_streams(self) -> None:
+        """Stop live streams on every venue data source."""
+        for venue in self.venues.values():
+            stop = getattr(getattr(venue, "data_source", None), "stop_streams", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception as e:  # pragma: no cover - defensive
+                    self.logger.warning("stream stop failed for %s: %s", venue.id, e)
 
     # -------------------------------------------------------------------------
     # Live Config Updates
     # -------------------------------------------------------------------------
-
     def _apply_config_update(self, new_config: dict[str, Any]) -> None:
         """Reconcile running strategies against an SSM config update.
 
         Called from the main loop only, between strategy fan-outs — no lock
-        needed as no worker threads are active at this point.
+        needed as no worker threads are active at this point. **Added** — new
+        base name: fresh instance + engine + venue binding. **Removed** — base
+        name gone from config: instance dropped (positions stay on the broker,
+        the source of truth). **Changed** — overrides applied in-place.
 
-        * **Added** — new base name: fresh instances wired into all state dicts.
-        * **Removed** — base name gone from config: instance dropped; positions
-          preserved so open positions are not orphaned.
-        * **Changed** — base name present in both: overrides applied in-place.
-
-        Removal is decided from raw config names, not from ``load_strategies``
-        success, so a transient import failure cannot silently disable a strategy.
+        Removal is decided from raw config names, not ``load_strategies``
+        success, so a transient import failure cannot silently disable a
+        strategy.
         """
         new_entries: dict[str, dict[str, Any]] = {
             sc["name"]: sc
             for sc in new_config.get("strategies", [])
             if isinstance(sc, dict) and isinstance(sc.get("name"), str)
         }
-
-        # Guard: if every entry was malformed, bail out rather than removing all.
         if not new_entries and new_config.get("strategies"):
             self.logger.error(
                 "[ConfigSync] update contained no valid strategy entries "
@@ -358,48 +351,29 @@ class UnifiedTrader:
             )
             return
 
-        # Instance names are "<base>_<client>" by convention (strategy_loader).
         def _base_of(full_name: str) -> str:
             return full_name.rsplit("_", 1)[0]
 
         new_instances: dict[str, LiveStrategyProtocol] = {
-            s.name: s
-            for s in load_strategies(new_config, self.data_handler, self.logger)
+            s.name: s for s in load_strategies(new_config, self.clients, self.logger)
         }
-
         current: dict[str, LiveStrategyProtocol] = {s.name: s for s in self.strategies}
         added = [name for name in new_instances if name not in current]
 
-        # Removal uses a two-tier check so that both of these work correctly:
-        #
-        # 1. Base name gone from config → always remove the instance.
-        # 2. Base name still in config but a *different* instance name was
-        #    produced by load_strategies → client changed; remove old, add new.
-        # 3. Base name still in config and load_strategies returned nothing
-        #    (transient import failure) → preserve the running instance; do NOT
-        #    remove it just because load_strategies couldn't recreate it.
-        #
-        # Case 3 is distinguished from case 2 by checking whether *any*
-        # new instance shares the same base name.  An empty new_instances set
-        # caused by a load failure contains no such entry, so the running
-        # instance is kept.
-        new_instance_bases = {_base_of(name) for name in new_instances}
+        # Two-tier removal (see historic behavior): dropped base name always
+        # removes; a re-pointed client (base present, different instance name)
+        # removes old + adds new; a transient import failure (base present, no
+        # new instance) preserves the running one.
+        new_instance_bases = {_base_of(n) for n in new_instances}
         removed = [
             name
             for name in current
-            if _base_of(name) not in new_entries  # case 1: dropped from config
-            or (
-                name not in new_instances  # not recreated verbatim
-                and _base_of(name)
-                in new_instance_bases  # but base exists → client changed (case 2)
-            )
+            if _base_of(name) not in new_entries
+            or (name not in new_instances and _base_of(name) in new_instance_bases)
         ]
         kept = [name for name in current if name not in removed]
 
         for name in removed:
-            # Filter in place: the execution client holds this list by
-            # reference, so rebinding here would fork it away from the client
-            # and make a later re-added (replacement) strategy unresolvable.
             self.strategies[:] = [s for s in self.strategies if s.name != name]
             self.engines.pop(name, None)
             self.logger.info(f"[ConfigSync] {name}: removed.")
@@ -407,15 +381,9 @@ class UnifiedTrader:
         for name in added:
             instance = new_instances[name]
             self.strategies.append(instance)
-            engine = TradingEngine(
-                instance,
-                self.data_handler,
-                monitor_emit=self._monitor_emit,
+            self.engines[name] = TradingEngine(
+                instance, monitor_emit=self._monitor_emit
             )
-            engine.portfolio = self.portfolio
-            self.engines[name] = engine
-            # preserve any orphaned active positions
-            self.active_positions.setdefault(name, [])
             self.logger.info(f"[ConfigSync] {name}: added.")
 
         for name in kept:
@@ -445,70 +413,13 @@ class UnifiedTrader:
                     f"[ConfigSync] {strategy.name}: applied {len(applied)} override(s): {applied}"
                 )
 
-        # Strategy basket may have changed (tickers/interval) - keep the live
-        # bar stream subscription aligned (the data handler owns the diff).
+        # Strategy basket may have changed — re-resolve venue bindings and keep
+        # the live bar-stream subscription aligned per venue data source.
+        self.venues, self.venue_for, self._strategies_by_venue = self._build_venues()
         try:
-            self.data_handler.reconcile_streams(
-                subscriptions=self._stream_subscriptions()
-            )
+            self._reconcile_streams()
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning(f"[ConfigSync] bar stream reconcile failed: {e}")
-
-    # -------------------------------------------------------------------------
-    # State Persistence
-    # -------------------------------------------------------------------------
-    def _save_state(self) -> None:
-        # Uses helper function with self.lock
-        save_state(
-            self.STATE_FILE,
-            {
-                "active_positions": self.active_positions,
-                # portfolio snapshot (recovery): open + settled
-                # positions and account state, restored on restart.
-                "portfolio": self.portfolio.to_snapshot(),
-            },
-            self.lock,
-            self.logger,
-        )
-
-    def _load_local_state(self) -> None:
-        state = load_state(self.STATE_FILE, self.logger)
-        if not state:
-            return
-
-        # Restore the live portfolio snapshot (open + settled positions and
-        # account state) taken before the restart — re-derives position state
-        # from the persisted snapshot without manual intervention.
-        portfolio_snap = state.get("portfolio")
-        if isinstance(portfolio_snap, dict):
-            try:
-                self.portfolio = Portfolio.from_snapshot(portfolio_snap)
-            except Exception as e:  # fail closed on a malformed snapshot
-                self.logger.warning(
-                    "[TRADER] dropping malformed portfolio snapshot: %s", e
-                )
-
-        # Restore positions
-        saved_positions = state.get("active_positions", {})
-        for s_name, positions in saved_positions.items():
-            if s_name not in self.active_positions:
-                # Strategy removed since state was written — do not restore into
-                # an unknown slot.
-                continue
-            restored: list[LivePositionDict] = []
-            for p in positions:
-                # Boundary validation at recovery: a partial/malformed record is
-                # dropped + logged loudly (fail closed on that record) instead
-                # of being cast in and later traded with required keys missing.
-                if isinstance(p, dict) and is_live_position(p):
-                    restored.append(p)
-                else:
-                    self.logger.warning(
-                        "[TRADER] dropping malformed recovered position for %s: %s",
-                        s_name,
-                        p,
-                    )
-            self.active_positions[s_name] = restored
 
     # -------------------------------------------------------------------------
     # Data & Strategy Execution
@@ -516,39 +427,23 @@ class UnifiedTrader:
     def process_strategy(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime
     ) -> None:
-        """Delegate to ``engine.process_strategy`` via the live venue.
+        """Delegate to ``engine.process_strategy`` via the strategy's venue.
 
-        Scheduling, data serving, the author body, and order execution all
-        happen inside this call through the shared engine → venue path (gated
-        submission + fill reconciliation into the Portfolio). ``now`` is
-        canonicalised to tz-naive UTC (the engine's contract) before
-        delegation; aware callers (and production ``run()``) are normalized
-        here. Exceptions are caught here so that one broken strategy cannot
-        prevent others from running in the same tick; the per-future try/except
-        in ``run()`` acts as a secondary safety net.
+        Scheduling, data serving, the author body, account access, and order
+        execution all happen inside this call through the shared engine →
+        venue path (gated submission + broker fill reconciliation). ``now`` is
+        canonicalised to tz-naive UTC (the engine's contract). Exceptions are
+        caught here so one broken strategy cannot prevent others in a tick; the
+        per-future try/except in ``run`` is a secondary safety net.
         """
-        if getattr(now, "tzinfo", None) is not None:
-            now = now.astimezone(datetime.UTC).replace(tzinfo=None)
+        now = to_utc_naive(now)
         try:
-            engine = self.engines[strategy.name]
-            # Hand the resolved (wired) venue, not the bare execution client,
-            # to ``process_strategy``; the engine drives the venue's execution
-            # client as the fill seam (Venue resolved from the
-            # strategy declaration).
-            engine.process_strategy(strategy, now, self.venue)
+            self.engines[strategy.name].process_strategy(
+                strategy, now, self.venue_for[strategy.name]
+            )
         except Exception as e:
             self.logger.exception(
                 f"[{getattr(strategy, 'name', '?')}] Unhandled error in strategy runner: {e}"
-            )
-        finally:
-            # Live position bookkeeping: mirror the Portfolio's open positions
-            # for this strategy into the persisted broker-facing schema.
-            self.active_positions[strategy.name] = cast(
-                "list[LivePositionDict]",
-                [
-                    _live_position_dict(p)
-                    for p in self.portfolio.open_positions(strategy.name)
-                ],
             )
 
     def _process_strategy_timed(
@@ -561,8 +456,6 @@ class UnifiedTrader:
         ``tick_dispatch_ns`` contextvar, which the engine's monitor events pick
         up without any engine↔trader coupling.
         """
-        from quant.core._utils import set_tick_dispatch_ns, tick_dispatch_ns
-
         dispatch_ns = time.perf_counter_ns() - submit_ns
         prev = tick_dispatch_ns()
         set_tick_dispatch_ns(dispatch_ns)
@@ -574,86 +467,82 @@ class UnifiedTrader:
     # -------------------------------------------------------------------------
     # Main Loop
     # -------------------------------------------------------------------------
-    def _stream_subscriptions(self) -> list:
-        """The union of every strategy's declared subscriptions (config-first).
+    def _dispatch_strategies(
+        self,
+        strategies: list,
+        now: datetime.datetime,
+        pool: concurrent.futures.ThreadPoolExecutor,
+    ) -> None:
+        """Submit *strategies* to the pool and await each future.
 
-        The data handler owns stream alignment from this union; the loop only
-        derives it and triggers reconcile/stop.
+        One pool for the process lifetime (created in ``run``); runtime-added
+        strategies queue. The submit timestamp lets each worker measure
+        dispatch jitter (loop → pool → worker start).
         """
-        return [sub for s in self.strategies for sub in declared_subscriptions(s)]
+        if not strategies:
+            return
+        futures = {
+            pool.submit(self._process_strategy_timed, s, now, time.perf_counter_ns()): s
+            for s in strategies
+        }
+        for future in concurrent.futures.as_completed(futures):
+            strategy = futures[future]
+            try:
+                future.result()
+            except Exception as e:
+                self.logger.exception(
+                    f"[{strategy.name}] Unhandled error in strategy runner: {e}"
+                )
 
     def _warm_up_all(self, now: datetime.datetime) -> bool:
-        """Best-effort strategy-agnostic cache warm-up for every engine.
+        """Best-effort, strategy-agnostic cache warm-up for every engine.
 
-        Runs ``engine.warmup`` per engine — the same lookback fetch
-        ``process_strategy`` would serve — so each declared subscription's
-        buffer is warmed before the first bar of a session is processed.
-        Strategy-agnostic by construction: only base-config attributes are read
-        and the generic ``StrategyProtocol`` interface is used (declared
-        subscriptions / strategy name / tickers).
-
-        This is an *startup/pre-open* operation and is intentionally **excluded
-        from the latency SLOs**: the trader now supports starting a minute or two
-        before market open so warm-up happens off the first-bar decision path.
-        Returns True if anything was warmed.
+        Runs ``engine.warmup`` per engine against its venue's data source so
+        each declared subscription's buffer is warmed before the first bar of a
+        session is processed. Off the decision-path SLOs; the monitor tracks it
+        as its own non-SLO series (``kind: warmup``).
         """
-        # Warmup is off the decision-path SLOs by design, but it is still
-        # observable: the monitor tracks it as its own non-SLO series
-        # (``kind: warmup`` / ``warmup_rollup``), never inside the hot-path
-        # span rollup.
-
         per_strategy_ns: dict[str, int] = {}
-        event: dict[str, Any] = {
-            "kind": "warmup",
-            "warmed": False,
-            "per_strategy_ns": per_strategy_ns,
-        }
+        event: dict[str, Any] = {"kind": "warmup", "warmed": False}
         warmed = False
         with Span(SpanName.WARMUP_TOTAL, emit=self._monitor_emit, event=event):
             for s_name, engine in self.engines.items():
                 try:
                     _ts = time.perf_counter_ns()
-                    if engine.warmup(now):
+                    if engine.warmup(now, self.venue_for[s_name]):
                         warmed = True
                     per_strategy_ns[str(s_name)] = time.perf_counter_ns() - _ts
                 except Exception:
-                    # Warm-up is best-effort — a failure just means the first tick
-                    # runs cold (the normal pre-warm behavior). Never crash startup.
+                    # Warm-up is best-effort — a failure just means the first
+                    # tick runs cold (the normal pre-warm behavior).
                     self.logger.exception(f"[{s_name}] warm-up failed, will run cold")
-            event["warmed"] = warmed
+        event["warmed"] = warmed
         return warmed
 
     def run(self) -> None:
         self.logger.info("Starting Unified Trader...")
 
-        # Start the live delayed-SIP minute-bar fill FIRST so bars bank in the
-        # in-memory store while warm-up runs; the store then serves intraday
-        # fetches without HTTP or stock_cache.
+        # Start the live delayed-SIP minute-bar fills FIRST so bars bank in the
+        # in-memory store while warm-up runs; then warm-up before the loop.
         try:
-            self.data_handler.reconcile_streams(
-                subscriptions=self._stream_subscriptions()
-            )
+            self._reconcile_streams()
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning("bar stream failed to start: %s", e)
-
-        # Startup warm-up — run BEFORE the loop so every engine is pre-heated
-        # for the first bar of the session. Works whether we start during market
-        # hours or just ahead of open. Warm-up is off the SLO path by design.
         try:
             self._warm_up_all(datetime.datetime.now(datetime.UTC))
         except Exception as e:  # pragma: no cover - defensive
             self.logger.exception(f"startup warm-up failed: {e}")
 
-        # One strategy pool for the process lifetime (thread spawn per minute was
-        # pure churn); sized generously so runtime-added strategies queue rather
-        # than spawn new threads.  Shut down on exit.
+        # One strategy pool for the process lifetime (thread spawn per minute
+        # was pure churn); sized generously so runtime-added strategies queue
+        # rather than spawn new threads. Shut down on exit.
         pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max(4, len(self.strategies) * 2)
         )
         try:
             self._main_loop(pool)
         finally:
-            self.data_handler.stop_streams()
+            self._stop_streams()
             pool.shutdown(wait=True)
 
     def _main_loop(self, pool: concurrent.futures.ThreadPoolExecutor) -> None:
@@ -661,9 +550,8 @@ class UnifiedTrader:
         while True:
             try:
                 now = datetime.datetime.now(datetime.UTC)
-                # Main-loop cycle drift vs the nominal 60 s cadence
-                # (sleep drift + config-poll contention), published on the
-                # heartbeat so it is never charged to any single strategy.
+                # Main-loop cycle drift vs the nominal 60 s cadence (sleep
+                # drift + config-poll contention), published on the heartbeat.
                 main_loop_lag_ns = 0
                 if last_loop_start is not None:
                     main_loop_lag_ns = (
@@ -672,45 +560,45 @@ class UnifiedTrader:
                     )
                 last_loop_start = now
 
-                client = next(iter(self.clients.values()), None)
-                if not self.market_schedule.is_market_open(client, now):
+                # Gate per venue on its own session, refresh its account access
+                # (off the author-body path), and dispatch its strategies.
+                any_open = False
+                for vid, group in self._strategies_by_venue.items():
+                    venue = self.venues.get(vid)
+                    if venue is None:
+                        continue
+                    open_now = callable(
+                        getattr(venue, "is_open_at", None)
+                    ) and venue.is_open_at(now)
+                    if not open_now:
+                        continue
+                    any_open = True
+                    reconstruct = getattr(venue, "reconstruct_portfolio", None)
+                    if callable(reconstruct):
+                        try:
+                            reconstruct(now=now)
+                        except Exception as e:
+                            self.logger.warning(
+                                "account refresh failed for %s: %s", vid, e
+                            )
+                    self._dispatch_strategies(group, now, pool)
+
+                if not any_open:
                     self.logger.info("Market closed. Waiting...")
                     time.sleep(60)
                     continue
 
                 # Poll the config backend once per tick (lightweight — only
-                # parses the payload when the backend version actually changes).
+                # parses the payload when the backend version changes).
                 new_cfg = self.config_sync.poll()
                 if new_cfg is not None:
                     self._apply_config_update(new_cfg)
 
-                # Run strategies in parallel. Signals are Generated and Executed
-                # within engine.process_strategy.  One pool for the process
-                # lifetime (created in run()); runtime-added strategies queue.
-                # The submit timestamp lets each worker measure dispatch
-                # jitter (loop → pool → worker start) for the monitor plane.
-                if self.strategies:
-                    futures = {
-                        pool.submit(
-                            self._process_strategy_timed, s, now, time.perf_counter_ns()
-                        ): s
-                        for s in self.strategies
-                    }
-                    for future in concurrent.futures.as_completed(futures):
-                        strategy = futures[future]
-                        try:
-                            future.result()
-                        except Exception as e:
-                            self.logger.exception(
-                                f"[{strategy.name}] Unhandled error in strategy runner: {e}"
-                            )
-
-                # Save State
-                self._save_state()
-
                 if self._monitor_enabled:
                     try:
-                        from quant.live.monitor.emit import emit as monitor_emit
+                        from quant.live.monitor.emit import (  # noqa: PLC0415
+                            emit as monitor_emit,  # defers the quant[otel] extra
+                        )
 
                         monitor_emit(
                             {"kind": "heartbeat", "main_loop_lag_ns": main_loop_lag_ns}
@@ -719,7 +607,7 @@ class UnifiedTrader:
                         # A monitor failure must never halt the tick loop.
                         pass
 
-                # Sleep until next minute starts to prevent drift
+                # Sleep until next minute starts to prevent drift.
                 now_local = datetime.datetime.now()
                 next_minute = (now_local + datetime.timedelta(minutes=1)).replace(
                     second=0, microsecond=0
@@ -729,7 +617,7 @@ class UnifiedTrader:
 
             except KeyboardInterrupt:
                 self.logger.info("Stopping...")
-                self.data_handler.stop_streams()
+                self._stop_streams()
                 break
             except Exception as e:
                 self.logger.error(f"Main loop error: {e}")

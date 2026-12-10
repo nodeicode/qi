@@ -1,7 +1,6 @@
 import logging
 from typing import Any, cast
 
-from quant.data.data_handler import AlpacaDataHandler
 from quant.live.protocols import LiveStrategyProtocol
 from quant.strategies import get_strategy  # layering-ok  (single dynamic-load line)
 
@@ -45,7 +44,7 @@ def _is_legacy_three_method(strategy) -> bool:
 
 def load_strategies(
     config: dict[str, Any],
-    data_handler: AlpacaDataHandler,
+    clients: dict,
     logger: logging.Logger,
     *,
     raise_on_empty: bool = False,
@@ -95,10 +94,10 @@ def load_strategies(
             continue
 
         for client_name in client_names:
-            if client_name not in data_handler.clients:
+            if client_name not in clients:
                 logger.warning(
                     f"Skipping '{base_name}' for client '{client_name}': client not initialized. "
-                    f"Available clients: {list(data_handler.clients.keys())}"
+                    f"Available clients: {list(clients.keys())}"
                 )
                 continue
 
@@ -163,8 +162,8 @@ def load_strategies(
                     f"Failed to initialize '{base_name}' for client '{client_name}': {e}"
                 )
 
-    if raise_on_empty and not strategies and declared and data_handler.clients:
-        registered = ", ".join(str(c) for c in data_handler.clients)
+    if raise_on_empty and not strategies and declared and clients:
+        registered = ", ".join(str(c) for c in clients)
         raise RuntimeError(
             f"strategy loader produced an empty book: {len(declared)} declared "
             f"config entrie(s) loaded nothing while client(s) are registered "

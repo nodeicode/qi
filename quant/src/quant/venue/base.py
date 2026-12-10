@@ -19,6 +19,7 @@ import pandas as pd
 if TYPE_CHECKING:
     from quant.data.subscription import Subscription
     from quant.order import Order
+    from quant.portfolio import Portfolio
     from quant.portfolio.base import Fill
 
 # US-equity fallback hours (generous UTC envelope, logged when the calendar is
@@ -177,12 +178,30 @@ class BaseVenue:
         self._logger = logger or logging.getLogger(
             f"{__name__}.{self.__class__.__name__}"
         )
+        # Account/portfolio access (default ``None``, like the other seams). A
+        # live venue derives a Qi ``Portfolio`` from its account state; the
+        # backtest venue surfaces its simulation ledger; a session-only stub
+        # leaves it unset. ``reconstruct_portfolio`` re-materialises it from the
+        # underlying account.
+        self.portfolio: Portfolio | None = None
         self._default_open = default_open
         self._default_close = default_close
         self._force_close_before_minutes = force_close_before_minutes
         self._treat_no_calendar_as_closed = treat_no_calendar_as_closed
         self._cached_date: date | None = None
         self._cached_session: SessionDay | None = None
+
+    # ── account access ──────────────────────────────────────────────────
+    def reconstruct_portfolio(self, now: object | None = None) -> Portfolio | None:
+        """Materialise the venue's current account as a Qi ``Portfolio``.
+
+        The base returns whatever ``portfolio`` is attached (``None`` when
+        unset). A live venue overrides this to read real broker account state
+        (``now`` keys any per-tick cache); a backtest venue surfaces its
+        simulation ledger. The engine reads the portfolio from the venue rather
+        than holding one, so the venue stays the single account boundary.
+        """
+        return self.portfolio
 
     # ── session resolution ──────────────────────────────────────────────
     def session_for(self, now: datetime | pd.Timestamp) -> SessionDay:

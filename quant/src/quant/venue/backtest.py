@@ -416,7 +416,7 @@ class BacktestExecutionClient:
         if not symbol:
             return None
         try:
-            from quant.instruments import EquityInstrument
+            from quant.instruments import EquityInstrument  # noqa: PLC0415
 
             return EquityInstrument(symbol=symbol, venue=self.venue)
         except Exception:
@@ -485,3 +485,15 @@ class BacktestVenue(BaseVenue):
             force_close_before_minutes=force_close_before_minutes,
             treat_no_calendar_as_closed=False,
         )
+
+    def reconstruct_portfolio(self, now: object | None = None) -> Portfolio | None:
+        """Surfaces the simulation ledger as the venue's account access.
+
+        The backtest execution client holds the fill-driven simulation
+        ``Portfolio``; the engine reads it through the venue (no engine-held
+        portfolio) so live and backtest traverse the same account seam. Always
+        returns the current ledger reference (fills mutate the same object).
+        """
+        ledger = getattr(self.execution_client, "portfolio", None)
+        self.portfolio = ledger
+        return ledger

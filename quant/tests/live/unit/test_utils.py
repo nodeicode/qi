@@ -1,11 +1,8 @@
 """
 Tests for python/utils.py
 
-No network calls — TradingClient is fully mocked.
-
 Covers:
-  - load_state: missing file, valid JSON, malformed JSON
-  - save_state: atomic write (no .tmp remains), round-trip, overwrites
+  - setup_logging: log routing for UnifiedTrader / quant.core / quant.strategies
 """
 
 from __future__ import annotations
@@ -17,98 +14,12 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 # Imports under test
 # ---------------------------------------------------------------------------
-import datetime
-import json
 import logging
-import os
-import sys
-import threading
-import time
 from pathlib import Path
-from typing import cast
-from unittest.mock import MagicMock
 
 import pytest
 
-from quant.live.utils import (
-    load_state,
-    save_state,
-    setup_logging,
-)
-
-_logger = logging.getLogger("test_utils")
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _make_client(equity: str = "100000.0") -> MagicMock:
-    """Return a mock TradingClient whose get_account() yields a fake account."""
-    account = MagicMock()
-    account.equity = equity
-    client = MagicMock()
-    client.get_account.return_value = account
-    return client
-
-
-class TestStatePersistence:
-    def test_load_state_missing_file_returns_empty_dict(self) -> None:
-        result = load_state("/no/such/file.json", _logger)
-
-        assert result == {}
-
-    def test_save_then_load_roundtrip(self, tmp_path: Path) -> None:
-        state_file = str(tmp_path / "state.json")
-        lock = threading.RLock()
-        state: dict = {"positions": [{"Ticker": "SPY", "Qty": 10}]}
-
-        save_state(state_file, state, lock, _logger)
-        loaded = load_state(state_file, _logger)
-
-        assert loaded["positions"][0]["Ticker"] == "SPY"
-        assert loaded["positions"][0]["Qty"] == 10
-
-    def test_save_state_no_tmp_file_remains(self, tmp_path: Path) -> None:
-        state_file = str(tmp_path / "state.json")
-        lock = threading.RLock()
-
-        save_state(state_file, {"key": "value"}, lock, _logger)
-
-        assert os.path.exists(state_file)
-        assert not os.path.exists(f"{state_file}.tmp")
-
-    def test_load_state_malformed_json_returns_empty_dict(self, tmp_path: Path) -> None:
-        f = tmp_path / "state.json"
-        f.write_text("{bad json}")
-        result = load_state(str(f), _logger)
-
-        assert result == {}
-
-    def test_save_state_overwrites_existing(self, tmp_path: Path) -> None:
-        state_file = str(tmp_path / "state.json")
-        lock = threading.RLock()
-
-        save_state(state_file, {"v": 1}, lock, _logger)
-        save_state(state_file, {"v": 2}, lock, _logger)
-        loaded = load_state(state_file, _logger)
-
-        assert loaded["v"] == 2
-
-    def test_save_state_nested_structures(self, tmp_path: Path) -> None:
-        state_file = str(tmp_path / "state.json")
-        lock = threading.RLock()
-        state: dict = {
-            "positions": {"SPY": {"Qty": 5, "EntryPrice": 450.0}},
-            "day_trade_count": 3,
-        }
-
-        save_state(state_file, state, lock, _logger)
-        loaded = load_state(state_file, _logger)
-
-        assert loaded["positions"]["SPY"]["EntryPrice"] == 450.0
-        assert loaded["day_trade_count"] == 3
+from quant.live.utils import setup_logging
 
 
 class TestSetupLogging:

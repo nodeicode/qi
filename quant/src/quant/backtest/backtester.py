@@ -73,7 +73,7 @@ class Backtester(BaseBacktester):
         # a private portfolio so non-portfolio runs still close positions.
         self.portfolio = portfolio
         if self.portfolio is None:
-            from quant.portfolio import Portfolio
+            from quant.portfolio import Portfolio  # noqa: PLC0415
 
             self.portfolio = Portfolio(starting_equity=float(self.initial_capital))
 
@@ -128,7 +128,6 @@ class Backtester(BaseBacktester):
         # Per-run data handler: seeded once with the subscription replay
         # buffers, then serves window slices with no re-parse per bar.
         self.engine = TradingEngine(self.strategy, self.data_handler)
-        self.engine.portfolio = self.portfolio
 
         # Raw 1h manage frame the execution client prices fills from (tradable).
         self._df_manage: pd.DataFrame = pd.DataFrame()

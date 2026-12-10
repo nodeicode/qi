@@ -42,15 +42,15 @@ _histories: dict[str, Any] = {}  # cached Histogram per metric name
 
 def _build_meter() -> tuple[Any, Any]:
     """Construct a MeterProvider + Meter for the configured exporter."""
-    from opentelemetry import metrics as otel_metrics
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import (
+    from opentelemetry import metrics as otel_metrics  # noqa: PLC0415
+    from opentelemetry.sdk.metrics import MeterProvider  # noqa: PLC0415
+    from opentelemetry.sdk.metrics.export import (  # noqa: PLC0415
         ConsoleMetricExporter,
         PeriodicExportingMetricReader,
     )
 
     if os.environ.get("QI_MONITOR_EXPORTER", "console") == "otlp":
-        from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import (  # noqa: PLC0415
             OTLPMetricExporter,
         )
 

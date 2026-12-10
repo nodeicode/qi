@@ -186,6 +186,7 @@ select = [
     "G",    # flake8-logging-format — use % args in logging calls
     "LOG",  # flake8-logging — logging anti-patterns (root logger, etc.)
     "PLE",  # pylint errors — genuine logic errors
+    "PLC",  # pylint conventions — includes PLC0415 (imports at top of module)
     "PLW",  # pylint warnings — code-smell patterns
     "RUF",  # ruff-specific rules
 ]
@@ -232,6 +233,8 @@ ignore = [
     "PTH110",
     "PTH118",
     "PTH120",
+    # tests legitimately lazy-import heavy/optional deps inside fixtures/tests
+    "PLC0415",
 ]
 # Numba-heavy indicator library: many args/locals/branches are unavoidable
 "quant/src/quant/utils/indicators.py" = ["N802"]
