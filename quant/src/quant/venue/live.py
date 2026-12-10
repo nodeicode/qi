@@ -294,7 +294,7 @@ class LiveExecutionClient:
 
     def _submit_to_broker(self, order: Order, client: TradingClient) -> str:
         """Place the (market or limit) order; return the broker order id."""
-        from alpaca.trading.requests import (  # heavy import — keep lazy
+        from alpaca.trading.requests import (  # heavy import — keep lazy  # noqa: PLC0415
             LimitOrderRequest,
             MarketOrderRequest,
             OrderSide,

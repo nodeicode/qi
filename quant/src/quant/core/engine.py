@@ -46,7 +46,6 @@ from quant.core.nodes import (
 from quant.core.protocols import StrategyProtocol
 from quant.observability import MonitorEmit
 from quant.order import Order
-from quant.portfolio import Portfolio as _Portfolio
 from quant.portfolio.base import Fill
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
@@ -124,7 +123,6 @@ class TradingEngine:
         data_handler: DataSourceProtocol | None = None,
         *,
         monitor_emit: MonitorEmit | None = None,
-        portfolio: _Portfolio | None = None,
     ) -> None:
         config = getattr(strategy, "config", None)
         if not isinstance(config, BaseStrategyConfig):
@@ -148,9 +146,6 @@ class TradingEngine:
         self._log = logging.getLogger(
             f"{__name__}.{getattr(strategy, 'name', 'engine')}"
         )
-        # The account the author body sizes/exits against (read-only view is
-        # injected into ``decide``). Wired by the host (Backtester / trader).
-        self.portfolio: _Portfolio | None = portfolio
 
         # Per-subscription closed-bar cache keyed by ``Subscription.key()``
         # (bounded): feeds the author body's reads (backtest replay / live
@@ -293,18 +288,24 @@ class TradingEngine:
     # Warm start (off the decision path)
     # ─────────────────────────────────────────────────────────────────
 
-    def warmup(self, now: datetime.datetime) -> bool:
+    def warmup(self, now: datetime.datetime, venue: Venue | None = None) -> bool:
         """Best-effort, off-path pre-warm of the per-subscription buffers.
 
         Seeds each declared subscription's window (the same lookback ``decide``
         would read) so the first live bar after market open is served from the
-        warmed buffer. Runs off the decision path and emits no monitor events;
-        a failure just means the first tick runs cold. Returns True if any
-        subscription warmed.
+        warmed buffer. Data is read from the venue's ``data_source`` when the
+        engine has no handler of its own (venue-owned data). Runs off the
+        decision path and emits no monitor events; a failure just means the
+        first tick runs cold. Returns True if any subscription warmed.
         """
-        if self.data_handler is None:
+        data_source = (
+            getattr(venue, "data_source", None) or self.data_handler
+            if venue is not None
+            else self.data_handler
+        )
+        if data_source is None:
             return False
-        get_data = getattr(self.data_handler, "get_data", None)
+        get_data = getattr(data_source, "get_data", None)
         if get_data is None:
             return False
         end = pd.Timestamp(now)
@@ -418,7 +419,9 @@ class TradingEngine:
                 buffers=self._buffers,
                 last_delivered=self._last_delivered,
                 lookback_days=self._lookback_days,
-                data_handler=self.data_handler,
+                # Data is served from the venue's own source; ``self.data_handler``
+                # is retained only as a fallback for venues without one.
+                data_handler=getattr(venue, "data_source", None) or self.data_handler,
                 log=self._log,
             )
         )
@@ -428,12 +431,32 @@ class TradingEngine:
         by_symbol = served.by_symbol
         due_keys = served.due_keys
 
-        # 5. ShapeEvents — typed events + the injected read-only portfolio;
-        # strategy-declared data adapters feed non-subscription frames in.
+        # 5. ShapeEvents — typed events + the author-body account, sourced from
+        # the venue (no engine-held portfolio). The venue owns account access
+        # and derives a Qi ``Portfolio``; we call ``reconstruct_portfolio`` each
+        # tick so a reused venue always reflects the current account (caching is
+        # the venue's own concern, e.g. memoized per tick). A venue without
+        # account access falls back through the node's synthetic portfolio.
+        # Fails soft if the account read errors so one broken venue cannot halt
+        # the tick loop.
+        reconstruct = getattr(venue, "reconstruct_portfolio", None)
+        if callable(reconstruct):
+            try:
+                account = reconstruct(now=now_ts)
+            except Exception as e:
+                self._log.warning(
+                    "[%s] account reconstruction failed; running with a "
+                    "synthetic portfolio: %s",
+                    s_name,
+                    e,
+                )
+                account = None
+        else:
+            account = getattr(venue, "portfolio", None)
         shaped = self._nodes.shape_events.run(
             ShapeEventsInput(
                 by_symbol=by_symbol,
-                portfolio=self.portfolio,
+                portfolio=account,
                 starting_equity=self._starting_equity(),
                 adapters=self._adapters,
             )

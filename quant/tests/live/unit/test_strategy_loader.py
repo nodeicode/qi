@@ -56,11 +56,11 @@ class _FakeStrategy:
         self.config = _FakeConfig()
 
 
-def _make_data_handler(client_names: list[str] | None = None) -> MagicMock:
-    dh = MagicMock()
+def _make_clients(client_names: list[str] | None = None) -> dict:
+    """A venue-owned broker client ledger (load_strategies takes this, not a
+    data handler — the trader resolves the ledger from the venue's auth)."""
     names = client_names or ["paper"]
-    dh.clients = {n: MagicMock() for n in names}
-    return dh
+    return {n: MagicMock() for n in names}
 
 
 # ===========================================================================
@@ -72,12 +72,12 @@ class TestLoadStrategies:
     _PATCH = "quant.live.strategy_loader.get_strategy"
 
     def test_empty_strategies_returns_empty_list(self) -> None:
-        result = load_strategies({"strategies": []}, _make_data_handler(), _logger)
+        result = load_strategies({"strategies": []}, _make_clients(), _logger)
 
         assert result == []
 
     def test_no_strategies_key_returns_empty_list(self) -> None:
-        result = load_strategies({}, _make_data_handler(), _logger)
+        result = load_strategies({}, _make_clients(), _logger)
 
         assert result == []
 
@@ -86,7 +86,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(), _logger)
+            result = load_strategies(config, _make_clients(), _logger)
 
         assert result == []
 
@@ -96,7 +96,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(), _logger)
+            result = load_strategies(config, _make_clients(), _logger)
 
         assert result == []
 
@@ -105,7 +105,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.side_effect = KeyError("NoSuchStrategy")
-            result = load_strategies(config, _make_data_handler(), _logger)
+            result = load_strategies(config, _make_clients(), _logger)
 
         assert result == []
 
@@ -114,7 +114,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert result == []
 
@@ -123,7 +123,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert len(result) == 1
         s = result[0]
@@ -136,7 +136,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["prod"]), _logger)
+            result = load_strategies(config, _make_clients(["prod"]), _logger)
 
         assert len(result) == 1
         assert result[0].env == "prod"
@@ -147,7 +147,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["paper2"]), _logger)
+            result = load_strategies(config, _make_clients(["paper2"]), _logger)
 
         assert result[0].env == "paper"
 
@@ -164,7 +164,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert result[0].config.SOME_PARAM == 99
         assert result[0].config.OTHER_PARAM == "overridden"
@@ -183,9 +183,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(
-                config, _make_data_handler(["paper", "prod"]), _logger
-            )
+            result = load_strategies(config, _make_clients(["paper", "prod"]), _logger)
 
         assert len(result) == 2
         assert all(s.config.SOME_PARAM == 77 for s in result)
@@ -197,9 +195,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(
-                config, _make_data_handler(["paper", "prod"]), _logger
-            )
+            result = load_strategies(config, _make_clients(["paper", "prod"]), _logger)
 
         assert len(result) == 2
         names = {s.name for s in result}
@@ -215,9 +211,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(
-                config, _make_data_handler(["paper", "prod"]), _logger
-            )
+            result = load_strategies(config, _make_clients(["paper", "prod"]), _logger)
 
         assert len(result) == 2
 
@@ -244,7 +238,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = LegacyThreeMethod
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert result == []  # rejected, no strategy produced
 
@@ -266,7 +260,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = Declarative
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert len(result) == 1
         assert result[0].venue == "backtest"
@@ -280,7 +274,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = ExplodingStrategy
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert result == []
 
@@ -305,9 +299,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = SometimesExploding
-            result = load_strategies(
-                config, _make_data_handler(["paper", "prod"]), _logger
-            )
+            result = load_strategies(config, _make_clients(["paper", "prod"]), _logger)
 
         # Second instance should succeed
         assert len(result) == 1
@@ -318,7 +310,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert len(result) == 1
         assert result[0].client_name == "paper"
@@ -328,7 +320,7 @@ class TestLoadStrategies:
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
-            result = load_strategies(config, _make_data_handler(["paper"]), _logger)
+            result = load_strategies(config, _make_clients(["paper"]), _logger)
 
         assert result[0].config.SOME_PARAM == 42  # unchanged default
 
@@ -362,7 +354,7 @@ class TestEmptyBookFailsLoudly:
         """The unregistered 'paper' client leaves an empty book; with clients
         registered, the loader must raise instead of silently running nothing."""
         config = {"strategies": [{"name": "FakeStrategy", "clients": ["paper"]}]}
-        dh = _make_data_handler(["prod"])  # 'paper' is NOT registered
+        dh = _make_clients(["prod"])  # 'paper' is NOT registered
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
@@ -373,20 +365,17 @@ class TestEmptyBookFailsLoudly:
         """A legitimately empty strategies list (pause-all) never raises."""
         assert (
             load_strategies(
-                {"strategies": []}, _make_data_handler(), _logger, raise_on_empty=True
+                {"strategies": []}, _make_clients(), _logger, raise_on_empty=True
             )
             == []
         )
-        assert (
-            load_strategies({}, _make_data_handler(), _logger, raise_on_empty=True)
-            == []
-        )
+        assert load_strategies({}, _make_clients(), _logger, raise_on_empty=True) == []
 
     def test_default_keeps_silent_empty_for_update_path(self) -> None:
         """Update-path call sites pass no flag: a transient load failure returns
         an empty list without raising (a running strategy is never wiped)."""
         config = {"strategies": [{"name": "FakeStrategy", "clients": ["paper"]}]}
-        dh = _make_data_handler(["prod"])
+        dh = _make_clients(["prod"])
 
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FakeStrategy
@@ -402,7 +391,7 @@ class TestEmptyBookFailsLoudly:
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _NoConfigStrategy
             with caplog.at_level(logging.ERROR, logger="test_strategy_loader"):
-                result = load_strategies(config, _make_data_handler(), _logger)
+                result = load_strategies(config, _make_clients(), _logger)
 
         assert result == []
         assert "no config object" in " | ".join(r.message for r in caplog.records)
@@ -426,7 +415,7 @@ class TestEmptyBookFailsLoudly:
         with patch(self._PATCH) as mock_get:
             mock_get.return_value = _FrozenStrategy
             with caplog.at_level(logging.ERROR, logger="test_strategy_loader"):
-                result = load_strategies(config, _make_data_handler(), _logger)
+                result = load_strategies(config, _make_clients(), _logger)
 
         assert result == []
         assert "read-only" in " | ".join(r.message for r in caplog.records)

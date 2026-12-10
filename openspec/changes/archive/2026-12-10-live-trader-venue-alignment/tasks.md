@@ -1,0 +1,57 @@
+# Tasks
+
+Implement against the `live-trading`, `venue`, and `decision-engine` specs (openspec/changes/live-trader-venue-alignment/specs/) and design.md D1–D8. Each group lands its own tests; code snippets are the intended shape, not line-exact.
+
+## 1. Venue owns auth, data, account, and ordering
+
+- [x] 1.1 In `quant/venue/base.py`, add an optional `portfolio` attribute (default `None`) to `BaseVenue` alongside `data_source` / `execution_client` / `calendar`, and an account-access seam (`reconstruct_portfolio()` returning `Portfolio`). Leave the `Venue` Protocol members otherwise unchanged. Verify: `uv run ruff check quant/venue/base.py` passes; `quant/tests/test_venue.py` still passes.
+- [x] 1.2 Add `quant/venue/alpaca.py::build_alpaca_clients() -> dict[str, TradingClient]` by moving the `_BROKER_CLIENT_DEFS` env-driven construction currently in `AlpacaDataHandler.__init__` into this helper (same env-var precedence, same `paper/paper1/paper2/prod` keys, same key+secret presence checks). Verify: a unit test asserts the ledger builds the expected keys from a stubbed env and skips entries whose key/secret are absent.
+- [x] 1.3 Add `quant/venue/alpaca.py::reconstruct_portfolio_from_account(positions, cash, *...) -> Portfolio`, mapping broker positions/cash into `Fill`s through the same `Portfolio.apply_fill` machinery. Verify: `quant/tests/live/unit/test_account_reconstruction.py` derives a Qi `Portfolio` from a stubbed positions/cash snapshot and asserts open positions + cash + PnL match.
+- [x] 1.4 Extend `AlpacaVenue` to own `clients` and the account reader, add `reconstruct_portfolio()` (memoized per tick), and wire `execution_client = LiveExecutionClient(venue=self, clients=self.clients, strategies=strategies, logger=...)` in `__init__` (no separate factory; defaults constructed in `__init__` when not injected; no portfolio coupling — fills reconcile broker-side). Verify: `quant/tests/live/unit/test_alpaca_venue_build.py` asserts `venue.clients`, `venue.data_source`, `venue.execution_client` are populated from a direct `AlpacaVenue(strategies=...)` construction, `execution_client._clients is venue.clients`, and that `reconstruct_portfolio()` returns a Qi `Portfolio` from the injected account reader.
+
+## 2. Data handler becomes data-only
+
+- [x] 2.1 Remove the trading-client ledger construction (the `_BROKER_CLIENT_DEFS` loop) and the `self.clients: dict[str, TradingClient]` attribute from `AlpacaDataHandler.__init__`; keep its data-side clients (`stock_client`, `option_historical_client`), cache, streams, and `get_data`. Verify: `quant/tests/data/**` and `quant/tests/live/**` that referenced `handler.clients` are updated to the venue ledger, and the suite passes.
+- [x] 2.2 Sweep every `data_handler.clients` read in `quant/src` (strategy_loader, trader) and confirm none remain; any consumer switches to the venue-owned ledger. Verify: `rg "data_handler\.clients|\.clients"` in `quant/src` shows only the venue and LiveExecutionClient usage; `grep -rn "^from quant.data.data_handler import AlpacaDataHandler" quant/src/quant/live/` no longer appears in `trader.py` for auth.
+
+## 3. Engine sources portfolio and data from the venue
+
+- [x] 3.1 Delete `TradingEngine.portfolio` (engine.py:153 `self.portfolio = portfolio`) and the `portfolio=` constructor parameter; in `TradingEngine.process_strategy`, obtain the author-body account from the venue (`account = venue.portfolio` if memoized else `venue.reconstruct_portfolio()` when the venue has account access) feeding `ShapeEventsInput.portfolio` (engine.py:436), and serve data via `handler = getattr(venue, "data_source", None) or self.data_handler` (retain `self.data_handler` only as a ServeData fallback). Remove both `engine.portfolio = ...` wiring sites: trader.py:257 (`_e.portfolio = self.portfolio`) and backtester.py:131 (`self.engine.portfolio = self.portfolio`). Verify: `rg "engine\.portfolio|self\.portfolio = portfolio" quant/src/quant/core quant/src/quant/live quant/src/quant/backtest` returns nothing, and existing `quant/tests/backtest/**` still pass via the venue account access.
+- [x] 3.2 Add `BacktestVenue.portfolio` account access that surfaces its execution client's simulation ledger; the backtest engine path therefore reads account state through the venue with no portfolio input. Verify: `quant/tests/backtest/**` and `quant/tests/test_order_venue_flow.py` pass unchanged or with only wiring updates (the `self.engine.portfolio = self.portfolio` line removed), and a new assertion confirms the engine reads the backtest venue's ledger.
+- [x] 3.3 Update `TradingEngine.warmup(now, venue=None)` to seed buffers from `getattr(venue, "data_source", None) or self.data_handler` so warm-up still works under venue-owned data. Verify: existing warm-start tests pass and a new assertion confirms `warmup` seeds from `venue.data_source` when the engine has no handler.
+- [x] 3.4 Add `quant/tests/live/unit/test_engine_no_portfolio_input.py` asserting: (a) the engine receives no portfolio parameter and the author body's view is the venue-derived portfolio; (b) with the venue owning a data source, bars are served from it; (c) with neither, the fallback path is used. Verify: test green.
+
+## 4. Trader as a thin venue orchestrator
+
+- [x] 4.1 Rewrite `UnifiedTrader.__init__` to drop `self.data_handler`, `self.clients`, `self.market_schedule`, `self.active_positions`, and the separately-wired `self.portfolio` (trader.py:243 `Portfolio(name="live")` and the `_e.portfolio = self.portfolio` loop at 257 are deleted); add a resolver `self.venues: dict[str, Venue]` built per declared `config.venue` id (default `"alpaca"`) by constructing `AlpacaVenue(strategies=<this venue's strategies>)`, plus `self.venue_for: dict[str, Venue]` mapping strategy name → venue. Unknown ids fail loudly via `venue_by_name`/registry; the "conflicting venues raise" guard is removed. Verify: `quant/tests/live/unit/test_trader_resolver.py` asserts same-venue sharing, distinct-venue concurrency, and unknown-venue raise.
+- [x] 4.2 Update `quant/live/strategy_loader.py::load_strategies(config, clients, logger)` to take the venue-owned `clients` ledger (not `AlpacaDataHandler`); update the trader's boot + `_apply_config_update` call sites to pass the ledger. Verify: `quant/tests/live/unit/test_strategy_loader.py` is updated to pass a ledger instead of a handler and stays green.
+- [x] 4.3 Update `UnifiedTrader._warm_up_all` and the stream driver (`run`) to drive `reconcile_streams(...)` / `stop_streams()` **once per distinct venue data source** over the union of that venue's strategies' subscriptions, always through `venue.data_source`. Verify: `quant/tests/live/unit/test_multi_venue_streams.py` confirms each distinct source is reconciled/stopped for its own strategies only.
+- [x] 4.4 Change `process_strategy` to canonicalise via `to_utc_naive(now)` and dispatch `self.engines[strategy.name].process_strategy(strategy, now, self.venue_for[strategy.name])`; update `_warm_up_all` to call `engine.warmup(now, self.venue_for[name])`. Verify: `quant/tests/live/test_trader_e2e_flow.py` / `test_broker_trader_parity.py` pass against the venue-dispatched path.
+
+## 5. Session via the venue; delete the session tracker
+
+- [x] 5.1 Replace the main-loop gate `self.market_schedule.is_market_open(...)` with `venue.is_open_at(now)` per venue, before dispatching that venue's strategies (downgrade to `continue`/sleep when every venue is closed). Verify: `quant/tests/live/unit/test_trader_gate.py` asserts a closed venue's strategies are not dispatched and an open venue's are, on the same tick.
+- [x] 5.2 Delete `quant/live/market_schedule.py` and `quant/tests/live/unit/test_market_schedule.py`; fold any still-needed session coverage into the venue-session tests. Verify: `rg "MarketSchedule|market_schedule"` in `quant/src` returns nothing and the suite passes.
+
+## 6. Snapshot-only recovery; delete the live-position mirror
+
+- [x] 6.1 Delete `_live_position_dict`, `self.active_positions`, and the legacy live-position recovery in `trader.py`; delete the trader's local-state persistence entirely: `STATE_FILE` (trader.py:266), `_save_state`, `_load_local_state`, the `self._load_local_state()` call in `__init__` (279), and the per-tick `self._save_state()` in `_main_loop` (709). Boot recovery is per-venue `venue.reconstruct_portfolio()` (broker account is the sole source of truth; no `trader_state.json` read/write). Verify: `quant/tests/live/unit/test_account_recovery.py` reconstructs a venue's positions from a stubbed broker account at boot and asserts no per-tick mirror or snapshot is persisted;
+- [x] 6.2 Remove `LivePositionDict` and `is_live_position` from `quant/live/protocols.py`; update the docstring references in `quant/utils/positions.py`; rewrite `quant/tests/live/unit/test_portfolio_live.py` (drop the `LivePositionDict`/`is_live_position` schema test); leave `BacktestExecutionClient`'s distinct `active_positions=[]` arg (run ledger) untouched. Verify: `rg "LivePositionDict|is_live_position"` in `quant/src quant/tests/live` returns nothing; `uv run ty check` and the suite pass.
+- [x] 6.3 Rewrite the e2e/broker-parity assertions off `trader.active_positions[...]` onto `venue.portfolio.open_positions(strategy.name)` (e.g. `test_trader_e2e_flow.py:189/248`) and drop the `patch("quant.live.trader.load_state")` / `_save_state` test scaffolding. Verify: `uv run pytest quant/tests/live` green.
+- [x] 6.4 Delete the now-unused `save_state`/`load_state` from `quant/live/utils.py` and their tests in `quant/tests/live/unit/test_utils.py`; remove the `save_state`/`load_state` import from `trader.py`. Verify: `rg "save_state|load_state|trader_state|STATE_FILE" quant/src/quant/live quant/tests/live` returns nothing, and `Portfolio.from_snapshot`/`to_snapshot` remain covered solely by `quant/tests/test_portfolio.py`.
+
+## 7. Import hygiene + linter
+
+- [x] 7.1 Hoist `from quant.core._utils import set_tick_dispatch_ns, tick_dispatch_ns` to the top of `trader.py`. Verify: `_process_strategy_timed` no longer imports inside; `ruf check` clean.
+- [x] 7.2 Keep `from quant.config.ssm import SSMConfigSource` (boto3) and the `quant.live.monitor.emit` imports (otel extra) inline, each with a comment naming the deferred dependency and an inline `# noqa: PLC0415`. Verify: `quant/tests/live/unit/test_import_placement.py` asserts module-level imports dominate and accidental inline ones would be flagged (rule check via `ruff check --select PLC0415`).
+- [x] 7.3 Enable `PLC0415` in `pyproject.toml [tool.ruff.lint.select]`; run `uv run ruff check .`, `uv run ruff format --check .`, `uv run ty check`. Verify: all three clean.
+
+## 8. Docs + integration
+
+- [x] 8.1 Add `agents/live-trading.md` (invariants + extension points: a new live venue implements `Venue` and owns its auth/data/account/ordering; a per-venue data source is the venue's `data_source`; portfolio ownership is venue-scoped) and add it to the AGENTS.md index; update `docs/deployment.md` / `docs/quickstart.md` where the trader boot shape changed. Verify: doc links resolve and the documented `UnifiedTrader().run()` snippet matches the new constructor.
+- [x] 8.2 Run the full suite (`uv run test`) and the conformance/extensions suites. Verify: green as the integration check.
+
+## Workflow follow-up
+
+- Archive the change after review requirements are satisfied.
+- Verify the archived result.

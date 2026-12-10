@@ -51,7 +51,7 @@ class AlpacaDelayedSipStream:
             feed: Which feed to stream. Defaults to the free 15-minute-delayed
                 SIP; pass ``DataFeed.SIP`` (or ``DataFeed.IEX``) for real-time.
         """
-        from alpaca.data.live.stock import StockDataStream
+        from alpaca.data.live.stock import StockDataStream  # noqa: PLC0415
 
         self._worker = worker
         self._interval = interval

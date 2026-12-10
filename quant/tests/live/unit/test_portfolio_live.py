@@ -1,11 +1,11 @@
-"""Live portfolio wiring + snapshot restart recovery (spec `portfolio`, type 4.4).
+"""Live portfolio wiring + venue account access (spec `portfolio` / `venue`).
 
 Covers:
-  - the live venue's execution client streams venue fill events through the
-    same Portfolio / Position machinery as backtest (entry opens, close
-    settles);
-  - the live trader persists a portfolio snapshot in trader_state.json and
-    restores positions + balances on restart (spec persistence scenario).
+  - the live execution client streams venue fill events through the same
+    Portfolio / Position machinery as backtest (entry opens, close settles);
+  - the venue's account access derives a Qi `Portfolio` from real broker
+    positions + cash (the broker account is the source of truth; no snapshot
+    file is maintained).
 """
 
 from __future__ import annotations
@@ -13,16 +13,18 @@ from __future__ import annotations
 import datetime
 import logging
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from quant.instruments import EquityInstrument
-from quant.live.protocols import LivePositionDict, is_live_position
-from quant.live.trader import UnifiedTrader, _live_position_dict
 from quant.order import make_order
-from quant.portfolio import Fill, Portfolio, Side
+from quant.portfolio import Portfolio, Side
+from quant.venue import AlpacaVenue
+from quant.venue.alpaca import (
+    AlpacaAccount,
+    reconstruct_portfolio_from_account,
+)
 from quant.venue.live import FillReport, LiveExecutionClient
 
 _logger = logging.getLogger("test_portfolio_live")
@@ -115,111 +117,67 @@ class TestLiveExecutorParity:
 
 
 # ---------------------------------------------------------------------------
-# Trader snapshot restart recovery
+# Venue account access — the broker account is the source of truth
 # ---------------------------------------------------------------------------
 
 
-def _make_trader() -> UnifiedTrader:
-    mock_client = MagicMock()
-    mock_dh = MagicMock()
-    mock_dh.clients = {"paper": mock_client}
-    with (
-        patch("quant.live.trader.load_state", return_value={}),
-        patch("quant.live.trader.AlpacaDataHandler", return_value=mock_dh),
-        patch("quant.live.trader.MarketSchedule"),
-        patch("quant.live.trader.load_strategies", return_value=[]),
-    ):
-        return UnifiedTrader()
-
-
-class TestTraderRestartRecovery:
-    def test_save_snapshot_has_portfolio(self) -> None:
-        trader = _make_trader()
-        with patch("quant.live.trader.save_state") as mock_save:
-            trader._save_state()
-        captured = mock_save.call_args[0][1]
-        assert "portfolio" in captured
-        assert captured["portfolio"]["starting_equity"] == pytest.approx(
-            trader.portfolio.starting_equity
-        )
-
-    def test_restart_restores_positions_and_balances(self) -> None:
-        trader = _make_trader()
-        trader.portfolio.apply_fill(
-            Fill(
-                venue="paper",
-                symbol="SPY",
-                side=Side.BUY,
-                qty=10,
-                price=100.0,
-                strategy="TestStrat_paper",
-            )
-        )
-        captured: dict[str, Any] = {}
-        with patch(
-            "quant.live.trader.save_state",
-            side_effect=lambda f, data, lock, lg: captured.update(data),
-        ):
-            trader._save_state()
-        assert "portfolio" in captured
-
-        # "restart": a fresh trader loads the same snapshot
-        trader2 = _make_trader()
-        with patch("quant.live.trader.load_state", return_value=captured):
-            trader2._load_local_state()
-
-        restored = trader2.portfolio.position("paper", "SPY")
-        assert restored is not None
-        assert restored.signed_qty == 10
-        assert trader2.portfolio.cash == pytest.approx(trader.portfolio.cash)
-        assert trader2.portfolio.starting_equity == pytest.approx(
-            trader.portfolio.starting_equity
-        )
-
-    def test_malformed_snapshot_is_dropped_loudly(self) -> None:
-        trader = _make_trader()
-        with patch(
-            "quant.live.trader.load_state",
-            return_value={"portfolio": {"no": "valid keys"}},
-        ):
-            trader._load_local_state()
-        # default portfolio retained (fail closed), no crash
-        assert trader.portfolio is not None
-
-
-# ===========================================================================
-# Live position schema (P0.6) — declaration, producer, and guard all agree
-# ===========================================================================
-
-
-def test_live_position_schema_uses_singular_order_id() -> None:
-    """``LivePositionDict`` declares the singular ``OrderId`` the producer
-    emits — the legacy plural ``OrderIds`` dict field is gone (never produced)."""
-    fields = set(LivePositionDict.__annotations__)
-    assert "OrderId" in fields
-    assert "OrderIds" not in fields
-
-
-def test_live_position_dict_producer_and_guard_agree() -> None:
-    """The producer emits ``OrderId`` (not ``OrderIds``) and the boundary
-    guard accepts the produced record."""
-    pf = Portfolio(starting_equity=10_000.0)
-    pf.apply_fill(
-        Fill(
-            venue="alpaca",
-            symbol="SPY",
-            side=Side.BUY,
-            qty=10,
-            price=100.0,
-            strategy="mom",
-            order_id="ord-001",
-        )
+def _broker_position(symbol: str, qty: float, avg: float, current: float):
+    """A minimal stub of an alpaca position model (the venue is duck-typed)."""
+    return SimpleNamespace(
+        symbol=symbol,
+        qty=qty,
+        avg_entry_price=avg,
+        current_price=current,
     )
-    pos = pf.position("alpaca", "SPY")
-    assert pos is not None
 
-    d = _live_position_dict(pos)
 
-    assert d["OrderId"] == "ord-001"
-    assert "OrderIds" not in d
-    assert is_live_position(d)
+class TestAccountReconstruction:
+    def test_derives_open_positions_and_cash_from_broker_state(self) -> None:
+        pf = reconstruct_portfolio_from_account(
+            [
+                _broker_position("SPY", 10, 450.0, 460.0),
+                _broker_position("QQQ", -5, 300.0, 310.0),
+            ],
+            cash=50_000.0,
+            venue="alpaca",
+        )
+        spy = pf.position("alpaca", "SPY")
+        qqq = pf.position("alpaca", "QQQ")
+        assert spy is not None and spy.signed_qty == 10
+        assert qqq is not None and qqq.signed_qty == -5
+        assert pf.cash == pytest.approx(50_000.0)
+        # current_price rides addon_data so unrealized PnL can be priced later
+        assert spy.addon_data["current_price"] == pytest.approx(460.0)
+
+    def test_zero_qty_positions_are_ignored(self) -> None:
+        pf = reconstruct_portfolio_from_account(
+            [_broker_position("SPY", 0, 450.0, 0.0)], cash=10_000.0
+        )
+        assert pf.position("alpaca", "SPY") is None
+
+
+class TestAlpacaVenueAccountAccess:
+    def test_reconstruct_portfolio_reads_account(self) -> None:
+        account = MagicMock()
+        account.read.return_value = (
+            [_broker_position("SPY", 10, 100.0, 110.0)],
+            5_000.0,
+        )
+        venue = AlpacaVenue(clients={}, data_source=MagicMock(), account=account)
+        pf = venue.reconstruct_portfolio()
+        assert pf is not None
+        assert pf.position("alpaca", "SPY") is not None
+        assert pf.cash == pytest.approx(5_000.0)
+
+    def test_alpaca_account_reads_first_client(self) -> None:
+        client = MagicMock()
+        client.get_all_positions.return_value = [
+            _broker_position("SPY", 10, 100.0, 110.0)
+        ]
+        account = MagicMock()
+        account.cash = "4200.0"
+        client.get_account.return_value = account
+        acct = AlpacaAccount({"paper": client})
+        positions, cash = acct.read()
+        assert len(positions) == 1
+        assert cash == pytest.approx(4200.0)

@@ -88,13 +88,13 @@ def find_sources(subscription: Subscription) -> list[str]:
 def _builtin(name: str) -> Callable[..., Any] | None:
     """Resolve a lazily-imported built-in data source (or ``None``)."""
     if name == "backtest":
-        from quant.backtest.backtest_data_handler import (  # layering-ok (registry)
+        from quant.backtest.backtest_data_handler import (  # layering-ok (registry)  # noqa: PLC0415
             BacktestDataHandler,
         )
 
         return BacktestDataHandler
     if name == "alpaca":
-        from quant.data.data_handler import AlpacaDataHandler
+        from quant.data.data_handler import AlpacaDataHandler  # noqa: PLC0415
 
         return AlpacaDataHandler
     return None

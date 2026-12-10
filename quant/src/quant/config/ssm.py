@@ -82,7 +82,7 @@ class SSMConfigSource(BaseConfigSource):
     def _client(self) -> _SSMClient:
         """Lazily create the boto3 SSM client (never at import time)."""
         if self._ssm is None:
-            import boto3  # quant[ssm] extra; base install never needs it
+            import boto3  # quant[ssm] extra; base install never needs it  # noqa: PLC0415
 
             region = self._region_name or _imds_region()
             self._ssm = boto3.client("ssm", region_name=region)

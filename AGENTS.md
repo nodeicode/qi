@@ -113,6 +113,7 @@ for the area you are changing. Links reference files in this tree (resolve-check
 | [`agents/config.md`](agents/config.md) | config | version-checked poll, local-first, plugin backends |
 | [`agents/observability.md`](agents/observability.md) | observability | spans (age ∥ duration), emitter, extension |
 | [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyProtocol`, one registry line, add-a-strategy example |
+| [`agents/live-trading.md`](agents/live-trading.md) | live trader | thin venue orchestrator, broker-as-source-of-truth, no snapshot file |
 
 **Scheduled under their owning task groups** (referenced, but not yet shipped):
 per-port conformance/extension docs (instruments, execution, backtest) land

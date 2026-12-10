@@ -54,8 +54,9 @@ python run_trader.py
 
 The trader fails fast with an actionable message if the extra or credentials
 are missing (never silently half-starts). Point it at a paper/hardened Alpaca
-account for a true paper run; it persists a portfolio snapshot to
-`trader_state.json` and recovers it on restart.
+account for a true paper run; the live account state is read from the broker
+(the venue's account access is the source of truth) — no local portfolio
+snapshot file is read or written.
 
 ## Prod config: SSM Parameter Store (`quant[ssm]`)
 

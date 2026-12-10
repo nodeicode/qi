@@ -12,9 +12,9 @@ Usage
 
 from __future__ import annotations
 
-from typing import Protocol, TypeGuard, runtime_checkable
+from typing import Protocol, runtime_checkable
 
-from quant.core.protocols import PositionDict, StrategyProtocol
+from quant.core.protocols import StrategyProtocol
 from quant.utils.strategy_config import BaseStrategyConfig
 
 # ---------------------------------------------------------------------------
@@ -38,52 +38,3 @@ class LiveStrategyProtocol(StrategyProtocol, Protocol):
     env: str
     client_name: str
     config: BaseStrategyConfig
-
-
-# ---------------------------------------------------------------------------
-# Live position schema — extends PositionDict with live-execution fields.
-# Use as the return type for executor enter_trade methods.
-# ---------------------------------------------------------------------------
-
-
-class LivePositionDict(PositionDict, total=False):
-    """
-    Full position record as built by live executors.
-
-    The single sanctioned ``PositionDict`` subclass in the codebase: it extends
-    the backtest-compatible shared contract with live-only execution/broker
-    fields (Strategy, Ticker, Env, Qty, PositionSize, Vol_Ratio, OrderId) that
-    are passed as ``**extra`` kwargs to ``engine.build_position``.
-
-    A record is only trustworthy as a live position once it passes
-    ``is_live_position`` — do not construct or ``cast`` one without running
-    that boundary guard. Option/iron-condor envelope fields were removed with
-    the equity-only trim; unknown strategy fields ride the record as flat
-    extras; do not add further subclasses.
-
-    ``OrderId`` is the singular broker id the producer
-    (``quant.live.trader._live_position_dict``) emits per position — the
-    legacy plural ``OrderIds`` dict was never produced and is not declared.
-    """
-
-    # ── Common live fields ──────────────────────────────────────────────────
-    Strategy: str
-    Ticker: str
-    Qty: int
-    Env: str
-    PositionSize: float
-    Vol_Ratio: float
-    OrderId: str
-
-
-def is_live_position(position: PositionDict) -> TypeGuard[LivePositionDict]:
-    """Boundary lift: true when *pos* carries the live-equity execution fields.
-
-    Validates (never ``cast``) the keys the live executor and trader need to
-    close and account for a position, so a partial record from crash recovery
-    or a malformed producer cannot be silently treated as a tradable live
-    position (fail closed on that record).  The option/iron-condor envelope
-    fields were removed with the equity-only trim.
-    """
-    required = ("Strategy", "Ticker", "Env", "Qty", "OrderId")
-    return all(key in position for key in required)

@@ -1,14 +1,11 @@
 # Unified Trader Utils
 # Helper functions for the Unified Trader
-import json
 import logging
 import os
-import threading
 from pathlib import Path
-from typing import Any
 
 # -----------------------------------------------------------------------------
-# Configuration & State Management Helpers
+# Configuration Helpers
 # -----------------------------------------------------------------------------
 
 # Resolve the ``quant`` package directory (this module's grandparent, i.e.
@@ -39,42 +36,6 @@ def resolve_env(logger: logging.Logger) -> str:
             f"Environment marker {_ENV_FILE} not found, defaulting to '{env}'."
         )
     return env
-
-
-def save_state(
-    state_file: str,
-    state: dict[str, Any],
-    lock: threading.RLock,
-    logger: logging.Logger,
-) -> None:
-    """
-    Save trader state to file atomically.
-    """
-    with lock:
-        try:
-            # Atomic write
-            temp_file = f"{state_file}.tmp"
-            with open(temp_file, "w") as f:
-                json.dump(state, f, indent=4, default=str)
-            os.replace(temp_file, state_file)
-        except Exception as e:
-            logger.error(f"Error saving state: {e}")
-
-
-def load_state(state_file: str, logger: logging.Logger) -> dict[str, Any]:
-    """
-    Load trader state from file.
-    """
-    if not os.path.exists(state_file):
-        return {}
-    try:
-        with open(state_file) as f:
-            state = json.load(f)
-        logger.info("State loaded successfully.")
-        return state
-    except Exception as e:
-        logger.error(f"Error loading state: {e}")
-        return {}
 
 
 # -----------------------------------------------------------------------------

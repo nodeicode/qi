@@ -35,7 +35,9 @@ class BaseBacktester:
         if data_handler is not None:
             self.data_handler = data_handler
         else:
-            from quant.data.data_handler import AlpacaDataHandler  # quant[alpaca] extra
+            from quant.data.data_handler import (  # noqa: PLC0415
+                AlpacaDataHandler,  # quant[alpaca] extra
+            )
 
             self.data_handler = AlpacaDataHandler()
         _s0, _s1 = parse_naive_utc(start_date, end_date)
