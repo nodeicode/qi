@@ -17,8 +17,16 @@ from quant.data._registry import (
     get_datasource,
     register_datasource,
 )
+from quant.data.options import (
+    AlpacaOptionQuoteSource,
+    CbboQuoteMissingError,
+    OptionQuoteSource,
+    format_alpaca_symbol,
+    resolve_cbbo_option_snapshot,
+)
 from quant.data.subscription import (
     BARS_COLUMNS,
+    OPTION_QUOTE_COLUMNS,
     Datatype,
     Subscription,
     normalize_bars_frame,
@@ -27,12 +35,18 @@ from quant.data.synthetic_data_handler import SyntheticDataHandler
 
 __all__ = [
     "BARS_COLUMNS",
+    "OPTION_QUOTE_COLUMNS",
+    "AlpacaOptionQuoteSource",
+    "CbboQuoteMissingError",
     "Datatype",
+    "OptionQuoteSource",
     "Subscription",
     "SyntheticDataHandler",
     "datasource_offers",
     "find_sources",
+    "format_alpaca_symbol",
     "get_datasource",
     "normalize_bars_frame",
     "register_datasource",
+    "resolve_cbbo_option_snapshot",
 ]

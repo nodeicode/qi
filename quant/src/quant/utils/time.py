@@ -95,6 +95,39 @@ INTERVAL_ALIASES: dict[str, str] = {
 DAILY_BAR_INTERVAL = "1d"
 
 
+def session_et_time(ts) -> tuple[int, int, pd.Timestamp]:
+    """(hour, minute, date) in America/New_York for a UTC-naive (or aware) stamp.
+
+    Naive stamps are the engine/data convention for UTC wall clock. Returns
+    the ET hour/minute and the tz-naive ET date so a venue can express session
+    boundaries (e.g. EOD force-close after 15:30 ET) without doing tz math
+    inline in the decision path.
+    """
+    et = pd.Timestamp(ts)
+    if et.tz is None:
+        et = et.tz_localize("UTC").tz_convert(_ET)
+    else:
+        et = et.tz_convert(_ET)
+    return et.hour, et.minute, et.normalize().tz_localize(None)
+
+
+def is_session_eod_bar_utc(ts, eod_hour: int = 15, eod_minute: int = 30) -> bool:
+    """True when *ts* (UTC-naive/aware) falls at/after the ET EOD session hour.
+
+    The default (>= 15:30 ET) matches the final 15m bar of the US-equity
+    session, which an intraday option venue uses to force-close expiring
+    condors at the day's last bar.
+    """
+    hour, minute, _ = session_et_time(ts)
+    return hour * 100 + minute >= int(eod_hour) * 100 + int(eod_minute)
+
+
+def session_et_date(ts) -> str:
+    """ET session date (YYYY-MM-DD) of a UTC-naive/aware stamp."""
+    _, _, et_date = session_et_time(ts)
+    return et_date.strftime("%Y-%m-%d")
+
+
 _INTRADAY_MINUTE = ("1m", "5m", "15m", "30m", "60m")
 _INTRADAY_HOUR = ("1h", "2h", "4h")
 

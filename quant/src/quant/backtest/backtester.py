@@ -260,8 +260,18 @@ class Backtester(BaseBacktester):
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 
+        # The engine drives ENTRY and the strategy's manual exits (proximity /
+        # max-hold closing orders) through ``process_strategy``. Expiry-day
+        # settlement is venue-owned: after each bar's decision pass the
+        # execution client settles any group whose option expires that day
+        # (auto-liquidation first, else intrinsic EOD) off its own tradable
+        # manage frame — independent of the engine's session gate.
+        _subs = self._resolve_subscriptions()
+        _first = next(iter(_subs), None)
+        _manage_cadence = _first.cadence if _first is not None else "1h"
         for ts in self._timeline():
             self.engine.process_strategy(self.strategy, ts, self._venue)
+            execution_client.manage_groups(now=ts, cadence=_manage_cadence, eod=True)
 
         # Close positions still active at end of the backtest window.
         execution_client.force_close_remaining()

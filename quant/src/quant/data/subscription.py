@@ -23,25 +23,59 @@ from quant.instruments import Instrument
 # columns (Title-case, matching the live Alpaca shape and the backtest fixtures).
 BARS_COLUMNS: tuple[str, ...] = ("Open", "High", "Low", "Close", "Volume")
 
+# Canonical OPTION_QUOTE snapshot columns — one row per option leg, at a quote
+# as-of, with the underlying spot repeated per row as snapshot context. ``asof``
+# is naive-UTC; ``expiry`` is the expiry date string (e.g. ``"2026-11-25"``);
+# ``option_kind`` is ``"call"`` | ``"put"``; ``bid``/``ask``/``mid`` are the
+# two-sided premium ($/share) and ``strike`` the strike price.
+OPTION_QUOTE_COLUMNS: tuple[str, ...] = (
+    "asof",
+    "expiry",
+    "strike",
+    "option_kind",
+    "bid",
+    "ask",
+    "mid",
+    "spot",
+)
+
 
 class Datatype(StrEnum):
-    """Typed data kinds the port ships. ``BARS`` is the v1 datatype."""
+    """Typed data kinds the port ships. ``BARS`` is the v1 datatype.
+
+    ``OPTION_QUOTE`` completes the option surface this module already shapes
+    (``OPTION_QUOTE_COLUMNS``): a *declared* per-underlying two-sided quote
+    feed that the fill-time quote source resolves (see
+    ``quant.data.options.OptionQuoteSource``). The engine serves it as a
+    best-effort buffer (empty on an unpriced surface) exactly like any other
+    subscription datatype.
+    """
 
     BARS = "bars"
+    OPTION_QUOTE = "option_quote"
 
 
 def normalize_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Project *df* onto the canonical bars shape.
 
-    Returns a frame with exactly ``BARS_COLUMNS`` in canonical order. Timestamps
-    are left as the handler produced them (both roots emit naive-UTC that the
-    engine feeds ``decide``); asserting the columns here is what makes the
-    backtest/live shapes agree by construction.
+    Returns a frame with exactly ``BARS_COLUMNS`` in canonical order, plus
+    ``Raw_Close`` when the feed supplied it. Timestamps are left as the handler
+    produced them (both roots emit naive-UTC that the engine feeds ``decide``);
+    asserting the columns here is what makes the backtest/live shapes agree by
+    construction.
     """
     missing = [c for c in BARS_COLUMNS if c not in df.columns]
     if missing:
         raise KeyError(f"bars frame missing canonical columns: {missing}")
-    return df[list(BARS_COLUMNS)]
+    cols = list(BARS_COLUMNS)
+    # Carry the unadjusted tradable close through when the feed supplied it, so
+    # a price-vs-strike decision (e.g. a proximity manage exit) can compare the
+    # actual market price to a raw strike. Live-served prices are raw/unadjusted
+    # anyway, so this is live-consistent; adjusted ``Close`` alone would be
+    # rescaled for backtest history and mis-scale old dates against raw strikes.
+    if "Raw_Close" in df.columns:
+        cols = [*cols, "Raw_Close"]
+    return df[cols]
 
 
 @dataclass(frozen=True)

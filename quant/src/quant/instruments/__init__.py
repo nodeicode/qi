@@ -26,9 +26,23 @@ from quant.instruments._registry import (
 from quant.instruments.base import AssetClass, Instrument, InstrumentClass
 from quant.instruments.equity import EquityInstrument
 from quant.instruments.future import FutureInstrument
-from quant.instruments.option import OptionInstrument, OptionKind
+from quant.instruments.option import (
+    IC_MAX_CREDIT,
+    IC_MIN_CREDIT,
+    IC_OFFSET,
+    IC_ROLES,
+    IC_WING,
+    OptionInstrument,
+    OptionKind,
+    snap_ic_strikes,
+)
 
 __all__ = [
+    "IC_MAX_CREDIT",
+    "IC_MIN_CREDIT",
+    "IC_OFFSET",
+    "IC_ROLES",
+    "IC_WING",
     "AssetClass",
     "EquityInstrument",
     "FutureInstrument",
@@ -40,5 +54,6 @@ __all__ = [
     "instrument_class_for",
     "register_instrument_class",
     "resolve",
+    "snap_ic_strikes",
     "validate_instrument",
 ]
