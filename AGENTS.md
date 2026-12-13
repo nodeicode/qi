@@ -63,7 +63,7 @@ This repo is mid-rebuild: the active contract is the OpenSpec change
 
 | Path | Responsibility |
 |---|---|
-| `quant/src/quant/core/` | `StrategyBase` (fetch/decide/run), protocols |
+| `quant/src/quant/core/` | strategy primitive: `StrategyBase` (fetch/decide/run), protocols |
 | `quant/src/quant/data/` | Data source + MemBars fast path + cache |
 | `quant/src/quant/backtest/` | Backtest driver, fill simulation, metrics |
 | `quant/src/quant/strategies/` | `example_equity` + `get_strategy` registry / entry points |
@@ -73,13 +73,13 @@ This repo is mid-rebuild: the active contract is the OpenSpec change
 | `quant/tests/` | The one test suite (incl. import-layering + goldens) |
 | `agents/` | Per-subsystem agent docs (invariants + extension points — see §6) |
 | `docs/` | primitives index (§5) / quickstart / extensibility / architecture / deployment / evaluation-methodology / whitepaper-backtest-live-drift |
-| `openspec/` | Specs + the active change `openspec/changes/lean-quant-engine/` |
+| `openspec/` | Specs + the active change `openspec/changes/strategy-owning-run/` |
 
-## 5. Closed primitives (counted set — design D11)
+## 5. Closed primitives (counted set)
 
 The SDK exposes a closed, counted set of **8 primitives** (full index with
-derivation + tier tags: `docs/primitives.md`; mirrored from the OpenSpec design
-D11). Keep all three in sync when the set changes:
+derivation + tier tags: `docs/primitives.md`; established in the active
+`strategy-owning-run` change). Keep all three in sync when the set changes:
 
 | # | Primitive | Derivation | Tier |
 |---|---|---|---|

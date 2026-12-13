@@ -83,6 +83,7 @@ out concretely:
 ```python
 # quant/strategies/example_equity/strategy.py (StrategyBase rewrite)
 from quant.core import StrategyBase
+from quant.data import Feed
 from quant.order import make_order
 
 class ExampleEquityStrategy(StrategyBase):
@@ -90,10 +91,10 @@ class ExampleEquityStrategy(StrategyBase):
     config = ExampleEquityConfig(
         instruments=[EquityInstrument(
             symbol="SPY", venue="backtest",
-            contract=EquityContract(price_precision=2, lot=1),
+            price_precision=2, lot_size=1,
         )],
         venue="backtest",
-        feeds={"spy_15m": {"cadence": "15m"}},   # declared feed/cadence for fetch
+        feeds=[Feed(symbol="SPY", venue="backtest", cadence="15m")],  # for fetch
         # framework risk/execution fields kept for the author to read:
         initial_capital=100_000.0, buying_power_fraction=0.95,
         max_concurrent_positions=1, pre_load_days=60, data_delay=0,
@@ -105,7 +106,7 @@ class ExampleEquityStrategy(StrategyBase):
     def fetch(self, now, venue):
         # publish closed frames at the 15m cadence against the strategy's
         # own cursor; empty stream = not due. ``closed_bar_asof(now, "15m")``
-        bars = venue.data_source.fetch("spy_15m", window_start, now)
+        bars = venue.data_source.get_data(feed, window_start, now)
         yield bars   # one published frame per due cadence step
 
     def decide(self, data, portfolio) -> list[Order]:

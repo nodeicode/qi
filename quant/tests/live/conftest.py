@@ -43,8 +43,8 @@ def mock_monitor(request: pytest.FixtureRequest):
     ``UnifiedTrader`` wires the optional emit hook by default (``MONITOR=1``);
     the queue consumer (sidecar) is a developer-built extension, and the
     public tree no longer ships one.  ``emit`` is a ``MagicMock`` that
-    records events for assertions, and the trader still wires
-    ``_monitor_emit`` into ``TradingEngine`` as in prod.
+    records events for assertions, and the trader still wires ``_monitor_emit``
+    into each loaded ``StrategyBase`` as in prod.
 
     ``tests/unit/test_monitor_emit.py`` exercises the real emit module and is
     excluded from this stub.

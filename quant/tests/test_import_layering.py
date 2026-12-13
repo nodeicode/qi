@@ -13,10 +13,10 @@ The submodule enforces one-way layering (see ``openspec/changes/...`` and the
   dynamic-load line) may import it.  (The old ``core/monitor_utils.py``
   shadow-signal bridge was cut in the group 7 monitor trim.)
 
-These rules are enforced by ruff ``TID251`` ``banned-api`` in ``pyproject.toml``
-AND scanned here at the AST level, so a missing ``banned-api`` entry is still
-caught.  Any sanctioned exception must carry an inline ``# layering-ok`` on the
-import line and be mirrored here.
+These rules are scanned here at the AST level over every ``quant`` import, so a
+violation is caught deterministically without relying on a linter rule.  Any
+sanctioned exception must carry an inline ``# layering-ok`` on the import line
+and be mirrored here.
 """
 
 from __future__ import annotations

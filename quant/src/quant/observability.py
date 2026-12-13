@@ -6,9 +6,9 @@ perpendicular to **duration** (loop/fetch time), and one optional emit
 interface. Everything else — shadow signals, reconciliation, sidecars,
 dashboards — is extended functionality developers build on top of these.
 
-Producers (the engine, the live trader) and the monitor consumer share the
-exact same closed set of span keys, so a producer can never invent an
-off-registry string at call time.
+Producers (the strategy-run decision path and the live trader) and the
+monitor consumer share the exact same closed set of span keys, so a producer
+can never invent an off-registry string at call time.
 """
 
 from __future__ import annotations

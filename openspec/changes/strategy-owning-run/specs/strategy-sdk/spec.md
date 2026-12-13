@@ -75,8 +75,8 @@ THEN construction fails with a clear message
 
 #### Scenario: Declarative reference config resolves
 GIVEN the canonical reference config for `example_equity`:
-`instruments=[EquityInstrument("SPY", contract=EquityContract(price_precision=2, lot=1))]`,
-a feed/cadence declaration consumed by `fetch` (e.g. a `spy_15m` feed),
+`instruments=[EquityInstrument(symbol="SPY", venue="backtest", price_precision=2, lot_size=1)]`,
+a feed/cadence declaration consumed by `fetch` (a declared `Feed`),
 `venue="backtest"`, plus framework fields `initial_capital=100_000.0`,
 `max_concurrent_positions=1`, `pre_load_days=60`
 WHEN the strategy/config is constructed

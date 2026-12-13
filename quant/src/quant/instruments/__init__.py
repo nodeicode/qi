@@ -1,7 +1,8 @@
 """Typed instruments — one of the closed 8 primitives Qi counts on.
 
 Qi exposes a closed, counted set of 8 primitives (venue, portfolio, position,
-instrument, observability, config, data, engine — see ``docs/primitives.md``)
+instrument, observability, config, data, strategy — ``StrategyBase`` — see
+``docs/primitives.md``)
 whose membership is derived by test. Instrument types unify in one glossary
 set so the instrument vocabulary is the same in research, backtest, and live.
 Ticker string sugar is limited to the resolver conveniences (``resolve`` /

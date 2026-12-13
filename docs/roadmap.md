@@ -74,7 +74,7 @@ documented starting point.
 
 Concrete, scoped work deferred out of the P0/P1 lean-engine hygiene PR. Each is
 self-contained and keeps the invariants (one pipeline, adjusted bars,
-bar-driven scheduling, determinism, import layering) intact. Tracked here so
+strategy-owned cadence, determinism, import layering) intact. Tracked here so
 nothing dangles; open a small issue or change per item when picked up.
 
 1. **Split the data primitive.** `AlpacaDataHandler` (≈1200 LOC) is a monolith:
