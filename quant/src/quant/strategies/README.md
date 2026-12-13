@@ -2,24 +2,24 @@
 
 This document outlines the requirements for writing strategy modules in
 `quant/strategies/`. Every strategy is one class + one registry line, built on
-the declarative surface (spec `strategy-authoring`): it declares typed
-instruments, typed data subscriptions, and a venue, then implements a single
-author body `decide(events, portfolio)` that BOTH evaluates the portfolio's
-existing positions for exits and generates entries. The engine
-(`quant/core/engine.py`) drives that one body in backtest and live identically.
+the strategy-owned surface (spec `strategy-authoring`): it declares typed
+instruments, typed feeds, and a venue, implements a data entry `fetch(now,
+venue)` and a single author body `decide(data, portfolio)`, and inherits the
+`run` loop from `quant.core.strategy.StrategyBase` — which drives backtest and
+live identically.
 
 > **Timestamp contract:** strategies never touch timezone logic. Indexes are
 > canonical tz-naive UTC (handlers enforce it via `data/_times.py`); a
 > strategy only *reads* `df.index` stamps and may use the pure calendar
 > helpers in `quant/utils/time.py` (`closed_bar_asof`, `bar_close_utc`).
 
-> **Architecture note:** All trading decisions flow through `TradingEngine`
-> (backtest and live instantiate one engine per strategy). The engine runs the
-> typed node pipeline — ResolveSubscriptions → DetermineDue → GateBySession →
-> ServeData → ShapeEvents → your `decide` → SubmitDecisions → Transcript — so
-> your strategy never needs to know whether it is running live or in backtest.
-> See [`quant/core/README.md`](../core/README.md) for the full pipeline
-> diagram.
+> **Architecture note:** All trading decisions flow through `StrategyBase.run`
+> (backtest and live run the identical class — there is no engine). The run
+> loop calls your `fetch` at each delivery stamp, then drains the published
+> frames through the venue session gate, your `decide`, venue order submission,
+> and the decision record — so your strategy never needs to know whether it is
+> running live or in backtest. See [`quant/core/README.md`](../core/README.md)
+> for the full run-loop walkthrough.
 
 ## 1. Directory Structure
 
@@ -36,25 +36,36 @@ quant/strategies/
 
 ## 2. Declarative Class Interface
 
-A strategy subclasses `quant.strategies.base.Strategy` (or satisfies the
-structural `StrategyProtocol`) and declares:
+A strategy subclasses `quant.strategies.base.Strategy` (the terminal-package
+re-export of `quant.core.strategy.StrategyBase`) and declares:
 
 - `name` — registry key / log prefix;
 - `config` — a `BaseStrategyConfig` subclass carrying framework risk/execution
-  fields plus the declarations (`instruments`, `subscriptions`, `venue`);
+  fields plus the declarations (`instruments`, `feeds`, `venue`), validated at
+  construction;
 - `instruments` — typed instruments the strategy trades;
-- `subscriptions` — `(instrument, datatype, cadence)` data subscriptions;
+- `feeds` — `Feed(venue, symbol, datatype, cadence)` data identities;
 - `venue` — a registered venue id (validated at construction).
 
-The author body is the entire decision logic:
+Two methods define the strategy:
 
 ```python
-def decide(self, events, portfolio) -> list[Order]:
+def fetch(self, now, venue) -> None:
 ```
 
-- `events` — closed adjusted bars for the due subscriptions (`events.bars(symbol)`
-  is an empty frame, never `None`, when the symbol is not due this tick; adapter
-  feeds read via `events.data(feed)`);
+- `fetch(now, venue)` — the data entry / cadence seam. For each declared feed
+  whose bar boundary advanced (`next_closed(feed, now)`), read the settled
+  lookback window through the venue's data source (`get_data(feed, start,
+  end)`) and `publish(feed, window, now=now)`. An empty publish means not due
+  and is a no-op. Cadence is strategy-owned: bar alignment is one option, not a
+  mandate.
+
+```python
+def decide(self, data, portfolio) -> list[Order]:
+```
+
+- `data` — one published frame (closed adjusted bars; empty frame, never
+  `None`, when nothing was delivered);
 - `portfolio` — the injected read-only portfolio holding this strategy's open
   positions (always a constructed view, never `None`);
 - returns typed `Order` items (built with `quant.order.make_order`) — an
@@ -65,28 +76,25 @@ There is no 3-method contract (`calculate_indicators` / `generate_signals` /
 `manage_trade`), no signal-string routing, and no engine-side
 `evaluate_manage_exit` machinery anywhere in the SDK.
 
-## 3. How `TradingEngine` Calls Your Strategy
+## 3. How the run loop drives your strategy
 
-`TradingEngine.process_strategy(strategy, now, venue)` runs one full tick per
-strategy, per cycle (live) or per bar (backtest), over the node pipeline:
+`StrategyBase.run(venue, source)` — inherited, never reimplemented — runs one
+full decision path per strategy:
 
 ```
-1. ResolveSubscriptions   declared (instrument, datatype, cadence) list
-2. DetermineDue           cadence-advanced (or custom-rule) due subscriptions
-3. GateBySession          venue session calendar (pinned, non-replaceable)
-4. ServeData              closed adjusted bars via get_data(subscription, ...)
-5. ShapeEvents            typed Events + injected read-only portfolio
-6. Decide                 YOUR strategy.decide(events, portfolio)
-7. SubmitDecisions        typed Orders → venue execution client
-8. Transcript             deterministic decision record
+1. fetch(now, venue)     YOUR fetch publishes the settled frames at its cadence
+2. session gate          venue.is_open_at gates intraday frames (daily bars run)
+3. decide(data, pf)      YOUR decide: entries + exits → typed Orders
+4. submit                typed Orders → venue.execution_client
+5. record                deterministic decision record (strategy.records)
 ```
 
-Your strategy participates in step 6 only. It may also declare a custom
-scheduling rule (`config.node_bodies = {"DetermineDue": rule}`) and data
-adapters (`config.data_adapters = [...]`) — see `docs/extensibility.md`.
+Your strategy participates in steps 1 and 3. The venue session gate is pinned
+and non-replaceable; cadence and any non-bar data shapes (a sentiment feed, an
+economic calendar) live in your `fetch`.
 
 ## 4. Example
 
 `quant/strategies/example_equity/` is the canonical reference: a 1h SPY
-moving-average crossover implementing exactly the declarative surface above.
+moving-average crossover implementing exactly the surface above (fetch/decide).
 Model new strategies on it.

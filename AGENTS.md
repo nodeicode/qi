@@ -6,27 +6,27 @@ For human contributors **and** AI agents. Read this before changing anything.
 
 **Qi** (`nodeicode/qi`, public, PolyForm Internal Use 1.0.0) is a lean, boring-Python SDK for
 quantitative research → backtest → paper → live. One decision pipeline
-(`quant.core.engine.process_strategy`) runs byte-for-byte identically in
-backtest and live — only the executor differs — so research results are
-truthful previews of live behavior. Qi is the public foundation cut from a
-private production superset; the public story is `README.md`.
+(`StrategyBase.run`) runs byte-for-byte identically in backtest and live — only
+the venue differs — so research results are truthful previews of live behavior.
+Qi is the public foundation cut from a private production superset; the public
+story is `README.md`.
 
 This repo is mid-rebuild: the active contract is the OpenSpec change
-`openspec/changes/lean-quant-engine/` (primitives: venue, portfolio,
-observability, runtime-config; agent-context docs). Its specs are the contract
-and `tasks.md` is the checklist — read both before working on the SDK shape.
+`openspec/changes/strategy-owning-run/`. Its specs are the contract and
+`tasks.md` is the checklist — read both before working on the SDK shape.
 
 ## 1. Invariants (do not break without discussion)
 
-1. **One pipeline.** Backtest and live both run `process_strategy` /
-   `process_ticker`; live and backtest differ **only** in the executor.
+1. **One pipeline.** Backtest and live both run `StrategyBase.run(venue,
+   source)`; live and backtest differ **only** in the venue.
 2. **Adjusted-bar invariant.** Signals run on adjusted bars only; `Raw_Close`
    is backtest-only execution.
-3. **Bar-driven scheduling.** `INTERVAL` (signal) and `MANAGE_INTERVAL`
-   (manage) gates drive the tick; no intra-`generate_signals` data fetches or
+3. **Strategy-owned cadence.** The strategy's `fetch` decides when and what it
+   publishes (closed-bar alignment is one option, never a mandate); the venue
+   session calendar gates each dispatched run; no intra-`decide` data fetches or
    ad-hoc clocks.
-4. **Determinism.** Engine decisions are a pure function of (strategy,
-   config, bars, executor events), guarded by two-process golden replay tests
+4. **Determinism.** Run decisions are a pure function of (strategy, config,
+   frame stream, venue effects), guarded by two-process golden replay tests
    (`quant/tests/backtest/test_determinism_two_process.py`,
    `test_golden_regression.py`).
 5. **Import layering is enforced by a test** (`quant/tests/test_import_layering.py`),
@@ -54,20 +54,20 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 - `uv run ty check` — strict type checking (`quant/ty.toml`).
 - CI (`.github/workflows/ci.yml`) runs uv sync + ruff + the one suite on every
   push/PR to `main`.
-- Q1 is a **library**, not a CLI — primitives and engine are imported directly
-  (offline backtest: `Backtester` + `quant.data.SyntheticDataHandler`; live: a
-  runnable `UnifiedTrader` snippet / script). See `docs/quickstart.md` and
-  `docs/deployment.md`.
+- Q1 is a **library**, not a CLI — primitives and `StrategyBase` are imported
+  directly (offline backtest: `Backtester` + `quant.data.SyntheticDataHandler`;
+  live: a runnable `UnifiedTrader` snippet / script). See
+  `docs/quickstart.md` and `docs/deployment.md`.
 
 ## 4. Layout
 
 | Path | Responsibility |
 |---|---|
-| `quant/src/quant/core/` | Decision engine, protocols, sizing |
+| `quant/src/quant/core/` | `StrategyBase` (fetch/decide/run), protocols |
 | `quant/src/quant/data/` | Data source + MemBars fast path + cache |
 | `quant/src/quant/backtest/` | Backtest driver, fill simulation, metrics |
 | `quant/src/quant/strategies/` | `example_equity` + `get_strategy` registry / entry points |
-| `quant/src/quant/live/` | Trader loop, executors, monitor, config, session |
+| `quant/src/quant/live/` | Thin multi-threaded trader supervisor, monitor, config, session |
 | `quant/src/quant/utils/` | Time, positions, indicators, config helpers |
 | `quant/src/quant/observability.py` | Spans (age ∥ duration) + emitter interface |
 | `quant/tests/` | The one test suite (incl. import-layering + goldens) |
@@ -90,7 +90,7 @@ D11). Keep all three in sync when the set changes:
 | 5 | observability (`quant.observability`) | universal-seam | port (emitter) / pinned (span keys) |
 | 6 | config (`quant.config`) | universal-seam | port |
 | 7 | data (`quant.data`) | universal-seam | port |
-| 8 | engine (`quant.core.engine`) | parity-load-bearing | pinned |
+| 8 | strategy (`quant.core` — `StrategyBase`) | parity-load-bearing | pinned |
 
 **Parity-load-bearing** = backtest/live disagreement would lie; **universal-seam**
 = every strategy touches it. **Pinned** = the spine (least replaceable);
@@ -106,7 +106,7 @@ for the area you are changing. Links reference files in this tree (resolve-check
 
 | Doc | Subsystem | Covers |
 |---|---|---|
-| [`agents/decision-engine.md`](agents/decision-engine.md) | engine | one pipeline, determinism, bar-driven scheduling |
+| [`agents/decision-engine.md`](agents/decision-engine.md) | strategy run | one pipeline, determinism, session gate |
 | [`agents/portfolio.md`](agents/portfolio.md) | portfolio | fills-only Position, aggregation, snapshot/recovery |
 | [`agents/venue.md`](agents/venue.md) | venue | broker+session unit, naive-UTC, backtest determinism |
 | [`agents/data-access.md`](agents/data-access.md) | data | `DataSourceProtocol`, settled-bar rule, offline example |
@@ -150,7 +150,7 @@ itself.
 
 - `README.md` — quickstart + CLI (`uv run quant-backtest`).
 - `docs/quickstart.md` — <5-minute clone → backtest → paper, no AWS.
-- `openspec/changes/lean-quant-engine/` — specs + tasks for the current rebuild.
+- `openspec/changes/strategy-owning-run/` — specs + tasks for the current rebuild.
 - Per-subsystem agent docs (`agents/*.md`) — index in §6.
 
 ## 9. Definition of done

@@ -2,8 +2,8 @@
 
 The venue is the single, swappable unit a strategy trades through: **identity +
 session/calendar state + market-data source + execution client** in one object.
-A strategy/engine addresses every broker-and-session concern through its venue
-— it never scrapes calendars, bars, or order plumbing from scattered modules.
+A strategy addresses every broker-and-session concern through its venue — it
+never scrapes calendars, bars, or order plumbing from scattered modules.
 `AlpacaVenue` (live) and `BacktestVenue` (simulation) ship; extra venues
 register by name, and swapping one for the other leaves strategy and decision
 code unchanged.
@@ -30,12 +30,13 @@ code unchanged.
    always derived once — whatever close is in effect (calendar or default)
    minus `force_close_before_minutes` — so the calendar-less fallback carries
    the same exit buffer as the calendar branch, never zero.
-5. **The order seam is typed orders in, fills out.** `execution_client`
-   accepts the typed `Order` the author body builds via
+5. **The venue is the final order-execution authority.** The strategy's own
+   `run` submits every typed `Order` the author body builds via
    `make_order(instrument, …)` (`quant.order`;
-   `ExecutionClientProtocol.submit(order)`) and reports a `Fill`; a reported
-   fill feeds the shared `Portfolio` the strategy reads. The strategy never
-   holds a broker object — only the venue declaration and its typed seams.
+   `ExecutionClientProtocol.submit(order, now=..., cadence=...)`) to the venue's
+   execution client and reports a `Fill`; a reported fill feeds the shared
+   `Portfolio` the strategy reads. The strategy never holds a broker object —
+   only the venue declaration and its typed seams.
 6. **Rollover recomputes.** Session state re-resolves per date; a query after
    date rollover refreshes open/close/forced-close from the calendar rather
    than reusing a cached previous-day window.
@@ -45,12 +46,14 @@ code unchanged.
 The `Venue` Protocol composes four concerns:
 
 - **`.data_source`** — a `DataSourceProtocol | None`. Bars come from
-  `data_source.get_data(subscription, start, end, ...)`, the subscription-based
-  seam (a typed `(instrument, datatype, cadence)` request returning the
-  canonical `BARS_COLUMNS` shape; see `agents/data-access.md`).
+  `data_source.get_data(feed, start, end, ...)`, the feed-keyed seam (a typed
+  `Feed` request returning the canonical `BARS_COLUMNS` shape; see
+  `agents/data-access.md`).
 - **`.execution_client`** — an `ExecutionClientProtocol | None`. Orders go
-  through `execution_client.submit(order) -> Fill | None`; a `None` return
-  means the order was not filled on this attempt (gated/rejected).
+  through `execution_client.submit(order, now=..., cadence=...) -> Fill | None`
+  (the strategy's `run` forwards the delivery clock + feed cadence so the venue
+  can price/route the fill); a `None` return means the order was not filled on
+  this attempt (gated/rejected).
 - **Session/calendar** — `session_for(now) -> SessionDay`,
   `is_open_at(now)`, and `allows_entry_at(now)` drive scheduling. `SessionDay`
   is the frozen `(on, open, close, forced_close)` UTC-naive window for one
@@ -63,7 +66,8 @@ Hosts may leave `data_source` / `execution_client` unset at construction and
 attach them later (the backtester wires its windowed handler and fill engine in
 its simulation loop; the live trader wires the broker source and execution
 client). `BaseVenue` provides the shared session/calendar resolution; concrete
-venues subclass it.
+venues subclass it. The strategy's own `run` (see `agents/decision-engine.md`)
+is the one pipeline that consumes all four surfaces.
 
 ## Where it lives
 
@@ -82,8 +86,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription, SyntheticDataHandler
-from quant.instruments import EquityInstrument
+from quant.data import Feed, SyntheticDataHandler
 from quant.venue import BacktestVenue, to_utc_naive, venue_by_name
 from quant.venue.base import DataSourceProtocol
 
@@ -101,24 +104,22 @@ print(to_utc_naive(pd.Timestamp("2024-06-03 15:00", tz="UTC")))
 
 
 # The data source is a `DataSourceProtocol` duck-type attached to the venue,
-# fulfilling typed subscriptions via get_data(subscription, start, end).
-instrument = EquityInstrument(symbol="SPY", venue="backtest",
-                              price_precision=2, lot_size=1)
-sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
+# fulfilling typed feeds via get_data(feed, start, end).
+feed = Feed(symbol="SPY", venue="backtest", cadence="1d")
 
 source = SyntheticDataHandler()                   # offline, keyless bars
 assert isinstance(source, DataSourceProtocol)     # runtime-checkable
 
 venue = BacktestVenue(data_source=source)
-df = venue.data_source.get_data(sub, "2024-01-02", "2024-03-29")
+df = venue.data_source.get_data(feed, "2024-01-02", "2024-03-29")
 print(df.columns.tolist())                        # Open/High/Low/Close/Volume
 
 # Venues also resolve by name from config.
 print(venue_by_name("backtest").id)               # "backtest"
 ```
 
-The same strategy/engine code runs identically against `AlpacaVenue` (live) —
-only the venue object differs; decisions and session semantics are unchanged.
+The same strategy code runs identically against `AlpacaVenue` (live) — only the
+venue object differs; decisions and session semantics are unchanged.
 
 ## Extension points
 
@@ -130,10 +131,11 @@ only the venue object differs; decisions and session semantics are unchanged.
   `(open_utc_naive, close_utc_naive)` (or `None` for a closure) and inject it.
   `AlpacaCalendar` is the shipped live reference.
 - **Data source** — attach any `DataSourceProtocol`
-  (`get_data(subscription, start, end)`); the engine stays deterministic as
-  long as bars are adjusted + bar-driven.
+  (`get_data(feed, start, end)`); the strategy-run path stays deterministic as
+  long as bars are adjusted.
 - **Execution client** — inject an execution client with your broker's fill
-  semantics; only the venue's execution surface changes.
+  semantics; the strategy's `run` submits through it, so only the venue's
+  execution surface changes.
 
 ## Verify
 

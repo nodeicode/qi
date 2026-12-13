@@ -13,11 +13,12 @@ Most algorithmic strategies die not for lack of alpha but for **backtest–live
 drift**: the live system is a separate, sloppier reimplementation of the idea
 that was backtested, so the thing that was validated on paper never really
 runs in production. This paper describes a concrete, working alternative: a
-production trading engine in which the **exact same decision pipeline** executes
-in backtest and live, differing only in the **executor** (which turns a signal
-into a fill). The invariant is maintained by construction, not by convention, and
-is enforced operationally by a sidecar that re-runs the backtest's decision
-logic live and diffs it against actual decisions.
+production strategy run in which the **exact same decision pipeline** —
+`StrategyBase.run` — executes in backtest and live, differing only in the
+**venue** (whose execution client turns a decision into a fill). The invariant
+is maintained by construction, not by convention, and is enforced operationally
+by a sidecar that re-runs the backtest's decision logic live and diffs it
+against actual decisions.
 
 ## 1. The problem
 
@@ -38,32 +39,35 @@ week can be rationalized away. The result is that the strategy you validated is
 not the strategy you run, and nobody has a single artifact that says what it
 *actually* does in both worlds.
 
-## 2. The core design: one pipeline, swap the executor
+## 2. The core design: one pipeline, swap the venue
 
-The engine centralizes the decision in one function
-(`process_strategy`), and both environments call it:
+The strategy owns the decision in one inherited function (`StrategyBase.run`),
+and both environments drive it:
 
 ```
-production:  trader → engine.process_strategy(tick, executor=LiveExecutor)
-backtest:    driver → engine.process_strategy(tick, executor=BacktestExecutor)
+production:  trader → strategy.run(venue=AlpacaVenue, source=live stamps)
+backtest:    driver → strategy.run(venue=BacktestVenue, source=timeline)
 ```
 
-The entire decision — manage exits, entry gate, signal evaluation, sizing — is
-identical. The **executor** is a thin, injected interface: the backtest executor
-returns a simulated fill; the live executor routes an actual order. Everything
-the optimizer or reviewer wants to inspect lives in one place, so there is
-structurally no "live version" of the logic to drift.
+The entire decision — data entry, manage exits, entry gate, signal evaluation,
+sizing — is identical. The **venue** is the thin, injected environment seam:
+the backtest venue returns a simulated fill; the live venue routes an actual
+order through its execution client. Everything the optimizer or reviewer wants
+to inspect lives in one place, so there is structurally no "live version" of
+the logic to drift.
 
 Two invariants make this sound rather than cosmetic:
 
 - **Adjusted-bar discipline.** Signals evaluate on adjusted bars in both worlds;
   raw close is backtest-only. Because adjusted `Close == Raw_Close` on the
-  decision bar (factor 1.0 after the last corporate action), the engine sees the
-  same price in backtest and live — no lookahead from unadjusted history, and
-  no "different data" excuse for divergence.
-- **Bar-driven scheduling.** Both worlds are driven by bars, not by ad-hoc
-  clocks or intra-signal fetches. A bar is a bar whether it comes from history
-  or the feed, so the decision cadence is identical by construction.
+  decision bar (factor 1.0 after the last corporate action), the run path sees
+  the same price in backtest and live — no lookahead from unadjusted history,
+  and no "different data" excuse for divergence.
+- **Strategy-owned cadence.** Cadence is the strategy's own: `fetch` decides
+  when and what it publishes, and the venue session calendar gates each
+  dispatched run. Both worlds run the same `fetch`/`decide` on the same frames,
+  so the decision cadence is identical by construction — no ad-hoc clocks or
+  intra-`decide` fetches.
 
 ## 3. Enforcing trust at runtime: the sidecar
 

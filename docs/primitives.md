@@ -7,17 +7,17 @@ numbering is for counting/indexing, never ranking.
 **Derivation** (why a thing is a primitive):
 
 - **parity-load-bearing** — if backtest and live disagree here, results lie
-  (engine decisions, position, portfolio, instrument, venue identity,
+  (strategy-run decisions, position, portfolio, instrument, venue identity,
   adjusted-bar / interval semantics);
 - **universal-seam** — every strategy touches this regardless of venue/asset
   (data, execution, config, observability).
 
 **Tier** (replaceability — decided by how Qi is used):
 
-- **pinned** — the spine: engine decisions, portfolio/position accounting,
-  instrument-ontology root rules;
-- **port** — replaceable behind conformance: venue, data source, executor,
-  instrument type.
+- **pinned** — the spine: the strategy-owned run path, portfolio/position
+  accounting, instrument-ontology root rules;
+- **port** — replaceable behind conformance: venue, data source, execution
+  client, instrument type.
 
 ## The closed 8
 
@@ -30,13 +30,15 @@ numbering is for counting/indexing, never ranking.
 | 5 | observability | `quant.observability` | universal-seam | port (emitter) / pinned (span-key set) |
 | 6 | config | `quant.config` | universal-seam | port |
 | 7 | data | `quant.data` / `DataSourceProtocol` | universal-seam | port |
-| 8 | engine | `quant.core.engine` | parity-load-bearing | pinned |
+| 8 | strategy | `quant.core` (`StrategyBase`) | parity-load-bearing | pinned |
 
 ## What is deliberately NOT a primitive
 
 Anything narrow, non-universal, or alpha-specific: caches, clocks, message
-buses, risk engines, and the strategy itself are implementation details or
-alpha-owned, not primitives. A composed convenience (a universe, a rotation, a
+buses, and risk engines are implementation details, and the strategy's author
+body itself is alpha-owned — but the strategy OWNER class (`StrategyBase`, the
+one decision carrier) is the counted primitive #8, because the one-pipeline
+invariant re-derives onto it. A composed convenience (a universe, a rotation, a
 hedge shape) is a **concept**, not a 9th primitive — see `docs/concepts/`.
 
 ## Why it matters

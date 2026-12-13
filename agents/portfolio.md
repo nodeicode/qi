@@ -15,10 +15,11 @@ construction — no forks.
    `Portfolio.apply_fill(fill)`. Nothing on a position is changed by side
    effects; any code that writes a position field directly is a bug.
 
-   The engine hands the author body a read-only view (`portfolio.read_only()`)
-   — every read surface (equity, exposure, open positions, metrics) but no
-   mutator — so a strategy can size/exits against its positions but never
-   mutate state through the injected object (fills stay venue-owned).
+   The strategy's `run` hands the author body a read-only view
+   (`portfolio.read_only()`) sourced from the venue's account access — every
+   read surface (equity, exposure, open positions, metrics) but no mutator — so
+   a strategy can size/exits against its positions but never mutate state
+   through the injected object (fills stay venue-owned).
 2. **Positions are keyed by `(venue, symbol)`.** Two positions on the same
    instrument at different venues are distinct objects. A typed
    `quant.instruments.Instrument` keeps the key source of truth; ticker strings
@@ -31,9 +32,10 @@ construction — no forks.
 4. **Accounts settle.** When a position closes, realized PnL is recorded on the
    position and the portfolio folds the proceeds into its cash ledger:
    `equity - starting_equity == realized + unrealized`.
-5. **Live state is recoverable.** The trader persists a portfolio snapshot
-   (open + settled positions and account state) in `trader_state.json` and
-   restores it on restart via `Portfolio.from_snapshot` — no manual re-derivation.
+5. **Snapshots are a feature, not a live path.** `Portfolio.to_snapshot()` /
+   `Portfolio.from_snapshot()` round-trip positions and account state for
+   offline reports/reviews. The live trader does NOT persist a snapshot — the
+   broker account via the venue is the source of truth for live state.
 
 ## Where it lives
 
@@ -47,12 +49,12 @@ construction — no forks.
 
 - **Backtest**: `Backtester(..., portfolio=Portfolio(), venue="backtest")` —
   the backtest venue's execution client (`quant/venue/backtest.py`) streams
-  simulated fills into the optional portfolio.
+  simulated fills into the optional portfolio as `StrategyBase.run` submits
+  orders per closed-bar stamp.
 - **Live**: the live venue's execution client
   (`quant/venue/live.py` `LiveExecutionClient`, wired with `portfolio=`)
-  emits fills from venue entry/exit execution; `UnifiedTrader` owns a
-  `Portfolio(name="live")` and persists/restores its snapshot with the trader
-  state.
+  emits fills as each strategy's own `run` submits; the venue's account access
+  (`reconstruct_portfolio()`) reads the broker as source of truth.
 
 ## Quickstart — the position lifecycle
 
@@ -94,8 +96,7 @@ mean the same thing in research, backtest, and live.
   `Portfolio` per strategy, then read `portfolio.metrics(prices)` — a single
   combined view plus a `per_strategy` breakdown.
 - **Snapshot/recovery**: `portfolio.to_snapshot()` / `Portfolio.from_snapshot()`
-  are the persistence seam; the live trader already calls them around
-  `trader_state.json`.
+  are the persistence seam for offline reports; live state stays on the broker.
 - **Composite add-on data**: a venue attaches composition (a multi-leg
   breakdown, a net price, unit attribution) via `Fill.addon_data` /
   `Position.addon_data`; the ledger never reads it — portfolio math is

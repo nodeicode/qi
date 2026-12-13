@@ -34,16 +34,22 @@ Q1 is a **library**: you drive the pipeline directly from a Python script or a
 notebook. A zero-key offline backtest on the reference `example_equity` strategy
 is a few lines — synthetic bars need no network and no API keys:
 
+Cadence is strategy-owned: `example_equity` declares a 1h feed by default, while
+the offline synthetic handler serves business-day bars — so the demo pairs the
+reference strategy with a matching `1d` feed declaration (any bars feed works):
+
 ```bash
 uv run python - <<'PY'
 from quant.backtest.backtester import Backtester
-from quant.data import SyntheticDataHandler
+from quant.data import SyntheticDataHandler, Feed
 from quant.strategies.example_equity.strategy import (
     ExampleEquityConfig,
     ExampleEquityStrategy,
 )
 
-cfg = ExampleEquityConfig()
+cfg = ExampleEquityConfig(
+    feeds=[Feed(symbol="SPY", venue="backtest", cadence="1d")]
+)
 bt = Backtester(
     cfg,
     ExampleEquityStrategy(cfg),
@@ -61,8 +67,8 @@ PY
 
 You get a deterministic result on any machine (synthetic bars, same inputs →
 same trades/metrics). Drop `data_handler=SyntheticDataHandler()` for a real venue
-and `Backtester` runs the same pipeline against live bars — only the venue's
-execution seam changes (see `docs/deployment.md`).
+and `Backtester` runs the same `StrategyBase.run` pipeline against live bars —
+only the venue's execution seam changes (see `docs/deployment.md`).
 
 ## 3. Paper dry-run (zero-AWS dev mode)
 
@@ -108,8 +114,8 @@ systemd unit).
 uv run test
 ```
 
-Runs the whole suite (engine + data + backtest + live goldens) under the same
-environment. Expect the full suite to pass (~650 tests).
+Runs the whole suite (data + backtest + strategies + live goldens) under the
+same environment. Expect the full suite to pass.
 
 ## Next steps
 

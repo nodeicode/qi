@@ -1,107 +1,65 @@
-# quant/core — Trading Engine
+# quant/core — StrategyBase
 
-Centralized decision logic shared by **backtest** (`quant/src/quant/backtest/`)
-and **live** (the trader in `quant/live/trader.py`).
+The one decision pipeline shared by **backtest** (`quant/src/quant/backtest/`)
+and **live** (the trader in `quant/live/trader.py`): `StrategyBase`, the
+strategy primitive. Each strategy IS the pipeline — there is no separate engine
+object.
 
 ## Why
 
-Before `quant/core`, decisions were implemented independently in the
-backtester classes and in the live trader. Any change had to be mirrored in
-both places — and they inevitably diverged.
-
-`TradingEngine` is the single class that runs one deterministic decision path
-in both environments. Callers own *execution* (simulated fills vs. a venue
-client). Backtest and live execute the exact same typed node pipeline — the
-only difference is the venue object (its data source, session calendar, and
-execution client):
+Before `StrategyBase`, decisions were orchestrated by a `TradingEngine`
+running a typed node pipeline. That engine is deleted: the strategy class now
+owns `fetch` (its data entry / cadence), `decide` (its author body), and the
+inherited `run` loop (queue → venue session gate → decide → venue submission →
+decision record). Callers own only *delivery* (stamps) and the venue
+(simulated fills vs a venue client). Backtest and live execute the exact same
+`run` — the only difference is the venue object (its data source, session
+calendar, and execution client):
 
 | | Backtest | Live |
 |---|---|---|
 | **Venue** | backtest session calendar, simulated fills | live session calendar, venue execution client |
-| **Bars** | served from the seeded handler per bar | served from the live data source per cycle |
-| **Decision body** | `strategy.decide(events, portfolio)` | same `decide` — identical |
-| **Transcript** | deterministic record | deterministic record — identical shape |
+| **Bars** | served from the seeded handler per stamp | served from the live data source per cycle |
+| **Decision body** | `strategy.fetch(now, venue)` + `strategy.decide(data, portfolio)` | same `fetch` + `decide` — identical |
+| **Record** | deterministic decision record | deterministic decision record — identical shape |
 
-## Pipeline
+## The run loop (`StrategyBase.run`)
 
-```mermaid
-flowchart TB
-    subgraph CALLER["Caller (Backtester or Trader)"]
-        BT["Backtester<br/><i>per bar, historical</i>"]
-        LT["trader.py<br/><i>per interval, real-time</i>"]
-    end
-
-    subgraph ENGINE["TradingEngine  (quant/core/engine.py)"]
-        direction TB
-
-        subgraph STEP1["1. Resolve"]
-            RES["ResolveSubscriptions (declared (inst, datatype, cadence))"]
-        end
-
-        subgraph STEP2["2. Scheduling + Gate"]
-            DD["DetermineDue (cadence or custom rule)"]
-            GS["GateBySession (venue session calendar, pinned)"]
-            DD --> GS
-        end
-
-        subgraph STEP3["3. Serve + Shape"]
-            SB["ServeData (closed adjusted bars)"]
-            SE["ShapeEvents (typed events + read-only portfolio)"]
-            SB --> SE
-        end
-
-        subgraph STEP4["4. Author body + Submit"]
-            DE["strategy.decide(events, portfolio)"]
-            SUB["SubmitDecisions (typed Orders)"]
-            DE --> SUB
-        end
-
-        STEP1 --> STEP2
-        STEP2 -->|"due"| STEP3
-        STEP3 --> STEP4
-        STEP4 -->|"fills"| TR["Transcript (deterministic record)"]
-    end
-
-    subgraph EXECUTION["Execution (differs)"]
-        FILL["Fill Simulation<br/><i>backtest: simulated fill</i><br/><i>live: venue execution client</i>"]
-    end
-
-    BT -->|bar loop| STEP1
-    LT -->|interval trigger| STEP1
-    STEP4 --> FILL
-```
-
-## One tick, end to end (`process_strategy`)
-
-The caller above the pipeline is a single method —
-`process_strategy(strategy, now, venue)` — shared verbatim by backtest and
-live. There is no executor protocol anymore: the `venue` object is the only
-environment difference (its session calendar gates the run, its `data_source`
-serves bars, its `execution_client` fills orders). This is the parity
-guarantee: any behavior that must match in backtest and live lives in the
-typed node pipeline; anything environment-specific lives on the venue.
+`StrategyBase.run(venue, source)` is shared verbatim by backtest and live. For
+each delivery stamp it calls `fetch(now, venue)` (the strategy's own cadence /
+data entry, which publishes settled frames into its per-strategy queue), then
+drains the published frames: venue session gate → `decide(data, portfolio)` →
+submit typed `Order`s to `venue.execution_client` → append the decision record.
+There is no executor protocol: the `venue` object is the only environment
+difference. This is the parity guarantee.
 
 ```
-1. ResolveSubscriptions   declared (instrument, datatype, cadence) list
-2. DetermineDue           cadence-advanced (or custom-rule) due subscriptions
-3. GateBySession          venue session calendar gates intraday bars (pinned)
-4. ServeData              closed adjusted bars via get_data(subscription, ...)
-5. ShapeEvents            typed Events + injected read-only portfolio
-6. Decide                 strategy.decide(events, portfolio)  [author body]
-7. SubmitDecisions        typed Orders → execution client
-8. Transcript             deterministic decision record
+1. fetch(now, venue)     strategy's cadence/data entry: publish settled frames
+2. session gate         venue.is_open_at gates intraday frames (daily bars run)
+3. decide(data, pf)     author body: entries + exits → typed Orders
+4. submit               typed Orders → venue.execution_client (fill clock venue-owned)
+5. record               deterministic decision record (strategy.records)
 ```
 
-The live execution client (the live venue's `quant.venue.live.LiveExecutionClient`)
-submits every typed order the author body builds, gating on the venue session
-and reconciling (partial) fills into the shared Portfolio. The legacy per-asset
-class executor dispatch was absorbed into that one client.
+In backtest the backtester drives `run(venue, [ts])` synchronously over the
+closed-bar timeline; live the trader spawns one self-driving `run` loop per
+strategy across its thread pool. The live execution client (`quant.venue.live`
+`LiveExecutionClient`) submits every typed order the author body builds, gating
+on the venue session and reconciling (partial) fills into the shared Portfolio.
+The legacy per-asset class executor dispatch was absorbed into that one client.
+
+## Warm start (`backfill`)
+
+`backfill(venue)` is a best-effort, off-path pre-warm: it reads the declared
+feeds' lookback windows through the venue's data source so the first live run
+after market open serves from a backfilled store. A failure leaves the first
+run cold.
 
 ## Asset Classes
 
-All asset classes flow through the same pipeline. The strategy declares typed
-instruments and subscriptions; the venue's execution client resolves the
-contract facts (lot, multiplier, tick size) and fills the order:
+All asset classes flow through the same `run`. The strategy declares typed
+instruments and feeds; the venue's execution client resolves the contract
+facts (lot, multiplier, tick size) and fills the order:
 
 | Instrument | Fill Model |
 |---|---|
@@ -112,66 +70,58 @@ contract facts (lot, multiplier, tick size) and fills the order:
 Sizing is **strategy-owned**: the author body computes the target quantity
 from instrument contract facts (lot, multiplier, margin) and the portfolio,
 then builds the typed order via `make_order(instrument, …)` (see
-`quant.strategies` `size_equity_lot` / `size_futures_margin`). The legacy
-`quant.core.sizing` registry and signal-string routing are deleted; there is
-no `route(signal)` / `build_position_dict` request schema anywhere on the
-decision path.
+`quant.strategies` `size_equity_lot` / `size_futures_margin`). There is no
+signal-string routing and no `build_position_dict` request schema anywhere on
+the decision path.
 
-## Key Methods & Nodes
+## Key surface
 
-The decision path is a typed, acyclic **node pipeline** (`quant.core.nodes`)
-in pinned `NODE_ORDER` — ResolveSubscriptions → DetermineDue → GateBySession →
-ServeData → ShapeEvents → decide → SubmitDecisions → Transcript —
-topologically identical in backtest and live (parity is the arrows). Only the
-*bodies* of the replaceable nodes are strategy-selectable: `DetermineDue`
-custom scheduling rules and data adapters at the ServeData→ShapeEvents seam;
-the venue-session gate (`GateBySession`) is pinned and never replaceable. The
-strategy's config declares node overrides via `node_bodies` (custom
-scheduling) and `data_adapters` (non-subscription feeds).
+### `StrategyBase` (`quant/core/strategy.py`)
+- **`fetch(now, venue)`** — data entry: publish the settled frames decisions
+  need at the strategy's OWN cadence (bar alignment via `next_closed` /
+  `closed_bar_asof` is a choice, never a mandate; an empty publish = not due).
+- **`decide(data, portfolio)`** — the one author body: generate entries and
+  evaluate the portfolio's open positions for exits; returns typed `Order`s
+  (an exit/reduce is an opposite-side `Order` sized by the author).
+- **`run(venue, source)`** — the whole pipeline (fetch → session gate →
+  decide → submit → record); inherited, never reimplemented.
+- **`publish(feed, data, *, now)`** / **`next_closed(feed, now)`** — the
+  pub/sub queue seam `fetch` uses.
+- **`backfill(venue)`** — off-path warm start via
+  `DataSourceProtocol.get_data(feed, start, end)`.
+- **`records`** — the deterministic decision record of the run (one entry per
+  dispatched frame: now, feed key, decisions, fills).
 
-### Node defaults (`quant.core.nodes`)
-- **`ResolveSubscriptionsNode`** — the strategy's declared `(instrument, datatype, cadence)` list
-- **`DetermineDueNode` / `SchedulingRuleNode`** — cadence-advanced (or custom-rule) due subscriptions
-- **`GateBySessionNode`** (pinned) — venue session calendar gates intraday bars; daily bars always run
-- **`ServeDataNode`** — serves closed adjusted bars through `get_data(subscription, start, end)`
-- **`ShapeEventsNode`** — typed `Events` + the injected read-only portfolio (always constructed)
-- **`DecideNode`** — the author body `strategy.decide(events, portfolio)` inside the `DECIDE` span
-- **`SubmitDecisionsNode`** — submits typed `Order`s as-is; loud-rejects untyped items
-- **`TranscriptNode`** — appends the deterministic decision record
-
-### Engine surface (`quant.core.engine`)
-- **`process_strategy(strategy, now, venue)`** — one processing tick over the pipeline
-- **`warmup(now)`** — best-effort pre-open cache warm (off the decision path; non-SLO `warmup_total_ns` span)
-- **`submit_decisions(venue, decisions, ...)`** — public submit seam that delegates to `SubmitDecisionsNode`
-
-### Leaf helpers (`quant.core._utils` unless noted)
-- **`tick_dispatch_ns` / `set_tick_dispatch_ns`** — the trader's dispatch-jitter context read by the monitor plane
-- **`_trim_incomplete_daily_bar`** — the backtest data handler's daily-closure trim
-- **`closed_bar_asof` / `bar_close_utc` / `is_daily_cadence`** — bar-clock math (`quant.utils.time`)
-- **`Span` / `SpanName` / `span_key` / `SLO_SPAN_KEYS`** — the telemetry surface (`quant.observability`)
+### Helpers
+- **`tick_dispatch_ns` / `set_tick_dispatch_ns`** — the trader's dispatch-jitter
+  context, now in `quant.live.utils`.
+- **`_trim_incomplete_daily_bar`** — the backtest data handler's daily-closure
+  trim, now in `quant.data._times`.
+- **`closed_bar_asof` / `bar_close_utc` / `is_daily_cadence`** — bar-clock math
+  (`quant.utils.time`).
+- **`Span` / `SpanName` / `span_key` / `SLO_SPAN_KEYS`** — the telemetry surface
+  (`quant.observability`).
 
 ## Usage
 
 ### Live (trader.py)
 ```python
-from quant.core.engine import TradingEngine
+from quant.core import StrategyBase
+from quant.venue import AlpacaVenue
 
-# Constructor is (strategy, data_handler) — config comes from strategy.config;
-# monitor_emit is the optional live hook (trader wires the monitor emitter).
-engine = TradingEngine(strategy, data_handler, monitor_emit=monitor_emit)
-
-# One full tick runs the node pipeline; the venue's session calendar gates it
-# and its execution client fills the typed orders the author body builds.
-engine.process_strategy(strategy, now, venue)
+# The strategy is constructed once; the trader (or any host) supplies the venue
+# and delivery stamps. run() owns the whole decision path.
+strategy = MyStrategy(cfg)
+asyncio.run(strategy.run(alpaca_venue, live_stamps))
 ```
 
 ### Backtest
 ```python
 from quant.backtest.backtester import Backtester
 
-# The backtester drives engine.process_strategy(strategy, now, venue) per bar
-# through the backtest venue; the venue simulates fills and prices exits in
-# tradable space (adjusted bars for decisions, raw close for execution).
+# The backtester drives strategy.run(venue, [ts]) synchronously per closed-bar
+# stamp through the backtest venue; the venue simulates fills and prices exits
+# in tradable space (adjusted bars for decisions, raw close for execution).
 trader = Backtester(cfg, strategy, start, end, symbol, data_handler=...)
 trades = trader.run_backtest()
 ```

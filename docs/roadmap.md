@@ -6,14 +6,17 @@ next*, the intended direction across releases. It is not a promise or a
 schedule — it records direction so agents and contributors can tell "in
 scope for later" from "out of scope, deliberately."
 
-## Current focus: the strategy-as-dataflow surface
+## Current focus: the strategy-owned run
 
-Qi is re-orienting its strategy-authoring surface from "a passive protocol the
-engine drives through a fixed 3-method pipeline" toward "**an author-owned body
-that ingests typed data + portfolio/account state and produces typed Orders to
-a venue**." The engine stops owning decisions and becomes the determinism /
-replay / parity harness. This is being shaped in the active change
-`strategy-dataflow` and is the foundation everything below builds on.
+Qi has re-oriented its strategy-authoring surface from "a passive protocol an
+engine drives through a fixed node pipeline" toward "**an author-owned class
+(`StrategyBase`) that fetches its own data, ingests portfolio/account state,
+and produces typed Orders to a venue**." The engine was **deleted, not
+demoted** — there is no shared decision harness left; `StrategyBase.run` is the
+determinism / replay / parity carrier both environments drive. Cadence is
+**strategy-owned, not bar-driven**: `fetch` decides when and what it publishes,
+and the venue session calendar still gates each dispatched run. This is the
+foundation everything below builds on.
 
 ## Long-term goals
 
@@ -33,8 +36,8 @@ boring and truthful while it broadens:
   acting across several instruments.
 
 Each step is a *data-port* widening, not a strategy-surface change: strategies
-declare subscriptions, the cross-strategy data port decides how to fulfill them
-in backtest (replay) and live (stream).
+declare feeds, the cross-strategy data port decides how to fulfill them in
+backtest (replay) and live (stream).
 
 ### 2. Re-derive and re-document the correctness story
 
@@ -59,12 +62,13 @@ Qi used to ship an opinionated provisioning + deploy stack (OpenTofu staging/pro
 EC2, SSM-secret bootstrap, a seen-but-unreferenced GitHub Actions deploy
 workflow, and a systemd/shell-script tower). It was fragile, host-specific, and
 a poor default for other operators, so it was removed. Instead Qi documents the
-deployment **contract** — config backends (`file`/`env`/`ssm`), state-dir
-persistence (`trader_state.json`), a graceful-SIGTERM lifecycle, and the OTel
-emit seam — and serves a small set of **example recipes** (a container image
-plus an optional systemd unit, a Coolify/Railway/Fly manifest, a Nomad job with
-Vault) that an operator forks into their own setup. No single recipe is "the
-official deployment"; each is a documented starting point.
+deployment **contract** — config backends (`file`/`env`/`ssm`), broker-as-
+source-of-truth live state (no `trader_state.json`), a graceful-SIGTERM
+lifecycle, and the OTel emit seam — and serves a small set of **example
+recipes** (a container image plus an optional systemd unit, a
+Coolify/Railway/Fly manifest, a Nomad job with Vault) that an operator forks
+into their own setup. No single recipe is "the official deployment"; each is a
+documented starting point.
 
 ## Actionable follow-ups (carried from the lean-engine audit, PR #11)
 
@@ -77,7 +81,7 @@ nothing dangles; open a small issue or change per item when picked up.
    broker TradingClients, REST + Databento fetch, the MemBars fast path, the
    Arrow cache facade, ws-stream lifecycle, and options reference data. Extract
    into `providers/` (Alpaca REST, Databento), a `mem/` fast path, and a thin
-   handler, keeping the `get_data(subscription)` seam and canonical
+   handler, keeping the feed-keyed `get_data(feed, ...)` seam and canonical
    `BARS_COLUMNS` shape identical. Golden/determinism + live tests gate it.
 2. **Extract `get_historical_data`'s nested paths.** The MemBars / gap-repair /
    full-fetch branches deserve dedicated `_serve_from_mem` / `_repair_gaps` /
@@ -96,8 +100,8 @@ nothing dangles; open a small issue or change per item when picked up.
    unparseable cadence; unify the intraday interval tables and raise instead of
    assuming a default.
 6. **Sector-rebalance recipe: read-only turnover / trade-history / tax-lot
-   context on `Portfolio`.** The ingest surface (`DataAdapter` → `events.data`)
-   and multi-position views already exist; `decide` still lacks turnover, trade
+   context on `Portfolio`.** The strategy-owned fetch/data-entry surface and
+   multi-position views already exist; `decide` still lacks turnover, trade
    history, and tax-lot context. Requires a real fill ledger (closed positions
    zero their exit/price facts today). A *concept*, not a new primitive.
 

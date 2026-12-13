@@ -8,8 +8,8 @@ It is the opposite of a heavyweight trading framework: no platform, no event-loo
 
 The hard part of quant is not finding a signal — it is knowing your backtest tells the truth, and keeping a strategy honest between backtest and live. Qi engineers for that specifically:
 
-- **One decision pipeline** (`process_strategy`) runs identical in backtest and live; only the executor differs. Backtest↔live drift is structurally impossible.
-- **Deterministic engine** — a golden, two-process replay test proves an identical decision sequence for identical inputs.
+- **One decision pipeline** — `StrategyBase.run` runs identical in backtest and live; only the venue differs. Backtest↔live drift is structurally impossible.
+- **Deterministic run** — a golden, two-process replay test proves an identical decision sequence for identical inputs.
 - **Adjusted-bar invariant** — signals run on adjusted bars; raw close is backtest-only.
 - **Lean primitives you extend** — `quant.observability` is spans + an emitter; shadow signals, reconcile, dashboards are things you build on top.
 
@@ -25,18 +25,23 @@ uv run test                  # full suite (engine + data + backtest + live)
 Q1 is a **library**: drive the pipeline from a script or a notebook. An offline
 backtest on the reference equity strategy (no keys, no AWS):
 
+The strategy declares its own cadence — the offline synthetic handler serves
+business-day bars, so the demo pairs the reference strategy with a matching
+`1d` feed (any bars feed works; see `docs/extensibility.md`):
+
 ```bash
 uv run python - <<'PY'
 from quant.backtest.backtester import Backtester
-from quant.data import SyntheticDataHandler
+from quant.data import SyntheticDataHandler, Feed
 from quant.strategies.example_equity.strategy import (
     ExampleEquityConfig, ExampleEquityStrategy,
 )
-cfg = ExampleEquityConfig(INTERVAL="1d", MANAGE_INTERVAL="1d")
+cfg = ExampleEquityConfig(feeds=[Feed(symbol="SPY", venue="backtest", cadence="1d")])
 bt = Backtester(cfg, ExampleEquityStrategy(cfg), "2024-01-02",
                 "2024-06-28", "SPY", data_handler=SyntheticDataHandler())
 trades = bt.run_backtest(); bt.compute_equity_curve()
 print("entries:", len(trades))
+print("final_equity:", round(float(bt.equity_curve.iloc[-1]), 2))
 PY
 ```
 
@@ -51,11 +56,11 @@ live is a runnable `UnifiedTrader` snippet — see `docs/quickstart.md` (full
 
 ```
 src/quant/            # the SDK — one distribution
-  core/               # decision engine, protocols, sizing
-  data/               # data source + MemBars fast path + cache
+  core/               # StrategyBase (fetch/decide/run) + protocols
+  data/               # data source + MemBars (bounded per-feed store) + cache
   backtest/           # driver, fill simulation, metrics
   strategies/         # example_equity (reference) + registry/entry-points
-  live/               # trader loop, executors, monitor, config, session
+  live/               # thin multi-threaded trader supervisor, monitor, config
   observability.py    # spans (age ∥ duration) + emitter interface
   utils/              # time, positions, indicators, config
 ```
