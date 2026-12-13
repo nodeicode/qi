@@ -18,10 +18,12 @@ For one delivery stamp at `now` through the wired `venue`, `run` does, in order:
 
 1. **Publish — the strategy's `fetch(now, venue)`.** The data entry owns the
    cadence: it decides when and what to publish into the per-strategy queue.
-   Bar-aligned strategies use `next_closed(feed, now)` (the
-   `closed_bar_asof(now, cadence)` boundary in `quant.utils.time`, advanced
-   per feed) and publish the closed adjusted window read through the venue's
-   data source; an empty publish means "not due" and is a no-op.
+   Bar-aligned strategies use `next_closed(feed, now)` — the
+   `closed_bar_asof(now, cadence)` boundary in `quant.utils.time` — publish
+   the closed adjusted window read through the venue's data source, then
+   record the delivered boundary per feed via `advance_closed(feed,
+   boundary)` (a failed read stays unrecorded and is re-offered next call);
+   an empty publish means "not due" and is a no-op.
 2. **Drain — gate by the venue session.** Each published frame is gated by the
    venue session (`venue.is_open_at`) for intraday cadences; daily-or-longer
    bars (`is_daily_cadence`, exact `1d`/`1wk`/`1mo` membership in

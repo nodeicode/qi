@@ -55,17 +55,20 @@ class OrderStrategy(Strategy):
 
     def fetch(self, now, venue) -> None:
         # Data entry: publish the just-closed window of each declared feed
-        # (cadence-advanced via ``next_closed``) so decisions run on settled bars.
+        # (bar-aligned via ``next_closed`` + ``advance_closed``) so decisions
+        # run on settled bars.
         data_source = getattr(venue, "data_source", None)
         for feed in self.feeds:
-            closed = self.next_closed(feed, now)
-            if closed is None:
+            boundary = self.next_closed(feed, now)
+            if boundary is None:
                 continue
             get_data = getattr(data_source, "get_data", None)
             if get_data is None:
                 continue
-            start = closed - pd.Timedelta(days=60)
-            self.publish(feed, get_data(feed, start, closed), now=now)
+            start = boundary - pd.Timedelta(days=60)
+            window = get_data(feed, start, boundary)
+            self.publish(feed, window, now=now)
+            self.advance_closed(feed, boundary)
 
     def decide(self, data, portfolio) -> list:
         # No data/portfolio reading here: the body simply decides to act.

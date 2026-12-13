@@ -98,17 +98,18 @@ class GoldenEquityStrategy(Strategy):
     def fetch(self, now: object, venue: Venue) -> None:
         data_source = getattr(venue, "data_source", None)
         for feed in self.feeds:
-            closed = self.next_closed(feed, now)
-            if closed is None:
+            boundary = self.next_closed(feed, now)
+            if boundary is None:
                 continue
-            start = closed - pd.Timedelta(
+            start = boundary - pd.Timedelta(
                 days=int(getattr(self.config, "BARS_LOOKBACK_DAYS", 120))
             )
             get_data = getattr(data_source, "get_data", None)
             if get_data is None:
                 continue
-            window = get_data(feed, start, closed)
+            window = get_data(feed, start, boundary)
             self.publish(feed, window, now=now)
+            self.advance_closed(feed, boundary)
 
     # ── author body ────────────────────────────────────────────────────────────
     def decide(self, data: object, portfolio: object) -> list[Order]:

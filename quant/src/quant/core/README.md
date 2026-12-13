@@ -85,8 +85,10 @@ the decision path.
   (an exit/reduce is an opposite-side `Order` sized by the author).
 - **`run(venue, source)`** — the whole pipeline (fetch → session gate →
   decide → submit → record); inherited, never reimplemented.
-- **`publish(feed, data, *, now)`** / **`next_closed(feed, now)`** — the
-  pub/sub queue seam `fetch` uses.
+- **`publish(feed, data, *, now)`** / **`next_closed(feed, now)`** /
+  **`advance_closed(feed, boundary)`** — the pub/sub queue seam `fetch` uses
+  (publish the window, then record the delivered boundary via `advance_closed`
+  so a failed read is re-offered).
 - **`backfill(venue)`** — off-path warm start via
   `DataSourceProtocol.get_data(feed, start, end)`.
 - **`records`** — the deterministic decision record of the run (one entry per

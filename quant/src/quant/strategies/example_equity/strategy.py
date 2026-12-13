@@ -119,14 +119,17 @@ class ExampleEquityStrategy(StrategyBase):
         advanced past the strategy's last delivered boundary, the settled
         lookback window (the same span ``decide`` needs for its rolling MAs)
         is read from the venue's data source and published into the delivery
-        queue. A cadence that closed nothing is not due — no publish, no-op.
+        queue. The cursor records the boundary only after a successful
+        publish, so a read that fails or has no source is re-offered on the
+        next fetch instead of being skipped forever. A cadence that closed
+        nothing is not due — no publish, no-op.
         """
         data_source = getattr(venue, "data_source", None)
         for feed in self.feeds:
-            closed = self.next_closed(feed, now)
-            if closed is None:
+            boundary = self.next_closed(feed, now)
+            if boundary is None:
                 continue
-            start = closed - pd.Timedelta(
+            start = boundary - pd.Timedelta(
                 days=int(getattr(self.config, "BARS_LOOKBACK_DAYS", 120))
             )
             get_data = getattr(data_source, "get_data", None)
@@ -137,8 +140,9 @@ class ExampleEquityStrategy(StrategyBase):
                     feed,
                 )
                 continue
-            window = get_data(feed, start, closed)
+            window = get_data(feed, start, boundary)
             self.publish(feed, window, now=now)
+            self.advance_closed(feed, boundary)
 
     # ── author body ────────────────────────────────────────────────────────
     def decide(self, data: object, portfolio: object) -> list[Order]:

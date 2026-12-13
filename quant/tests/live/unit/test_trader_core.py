@@ -264,12 +264,13 @@ def test_threads_run_n_strategies_on_one_venue_independently() -> None:
 
     class _PubStrat(_LoopStrat):
         def fetch(self, now, venue) -> None:
-            closed = self.next_closed(self.feeds[0], now)
-            if closed is None:
+            boundary = self.next_closed(self.feeds[0], now)
+            if boundary is None:
                 return
-            start = closed - datetime.timedelta(days=3)
-            bars = venue.data_source.get_data(self.feeds[0], start, closed)
+            start = boundary - datetime.timedelta(days=3)
+            bars = venue.data_source.get_data(self.feeds[0], start, boundary)
             self.publish(self.feeds[0], bars, now=now)
+            self.advance_closed(self.feeds[0], boundary)
 
         def decide(self, data, portfolio) -> list:
             bars = data if isinstance(data, object) else []
@@ -386,12 +387,13 @@ def test_run_emits_fetch_and_decide_spans_via_stamped_hook(mock_monitor) -> None
 
     class _EmittingStrat(_LoopStrat):
         def fetch(self, now, venue) -> None:
-            closed = self.next_closed(self.feeds[0], now)
-            if closed is None:
+            boundary = self.next_closed(self.feeds[0], now)
+            if boundary is None:
                 return
-            start = closed - datetime.timedelta(days=3)
-            bars = venue.data_source.get_data(self.feeds[0], start, closed)
+            start = boundary - datetime.timedelta(days=3)
+            bars = venue.data_source.get_data(self.feeds[0], start, boundary)
             self.publish(self.feeds[0], bars, now=now)
+            self.advance_closed(self.feeds[0], boundary)
 
         def decide(self, data, portfolio) -> list:
             return [make_order(self.instruments[0], Side.BUY, 1, strategy=self.name)]

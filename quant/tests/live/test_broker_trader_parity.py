@@ -108,12 +108,13 @@ class _Strat(Strategy):
     def fetch(self, now, venue) -> None:
         data_source = getattr(venue, "data_source", None)
         for feed in self.feeds:
-            closed = self.next_closed(feed, now)
-            if closed is None:
+            boundary = self.next_closed(feed, now)
+            if boundary is None:
                 continue
-            start = closed - pd.Timedelta(days=3)
-            window = data_source.get_data(feed, start, closed)
+            start = boundary - pd.Timedelta(days=3)
+            window = data_source.get_data(feed, start, boundary)
             self.publish(feed, window, now=now)
+            self.advance_closed(feed, boundary)
 
     def decide(self, data, portfolio) -> list:
         bars = data if isinstance(data, pd.DataFrame) else pd.DataFrame()

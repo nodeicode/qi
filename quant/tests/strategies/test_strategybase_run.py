@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from quant.core import Delivered, StrategyBase
 from quant.data import Feed
@@ -497,3 +498,83 @@ class TestEmitToProcessLatency:
         assert len(records) == 1
         assert "emit_ns" not in records[0]
         assert strategy._emit_process_samples == []
+
+
+class TestClosedCursorAdvance:
+    """The bar-aligned cursor seam: ``next_closed`` is pure boundary compute
+    (it never advances the cursor) and ``advance_closed`` records the
+    boundary only after a successful publish — so a failed data read leaves
+    the same boundary re-offered on the next call."""
+
+    def test_next_closed_is_pure_until_advance_records(self) -> None:
+        """Repeated ``next_closed`` offers return the same boundary and leave
+        the cursor empty; ``advance_closed`` records it and the boundary is
+        then not due (dedup)."""
+        from quant.strategies.example_equity.strategy import ExampleEquityStrategy
+
+        strategy = ExampleEquityStrategy(_config())
+        feed = strategy.feeds[0]
+        boundary = strategy.next_closed(feed, _OPEN_NOW)
+        assert boundary is not None
+
+        # Pure computation: the same offer returns the same boundary with no
+        # cursor write until the caller records the delivery.
+        assert strategy.next_closed(feed, _OPEN_NOW) == boundary
+        assert strategy._delivered_open == {}
+
+        strategy.advance_closed(feed, boundary)
+        assert strategy._delivered_open[feed.key()] == boundary
+        # An offer at or before the recorded boundary is not due.
+        assert strategy.next_closed(feed, _OPEN_NOW) is None
+
+    def test_get_data_failure_leaves_cursor_unadvanced(self) -> None:
+        """A bar-aligned fetch whose data read raises never records the
+        boundary: the next call is offered the same boundary again."""
+        from quant.strategies.example_equity.strategy import ExampleEquityStrategy
+
+        class _RaisingRead:
+            def get_data(self, feed, start, end, **kwargs):
+                del feed, start, end, kwargs
+                raise RuntimeError("data source down")
+
+        strategy = ExampleEquityStrategy(_config())
+        venue = SimpleNamespace(data_source=_RaisingRead())
+        feed = strategy.feeds[0]
+        boundary = strategy.next_closed(feed, _OPEN_NOW)
+        assert boundary is not None
+
+        with pytest.raises(RuntimeError):
+            strategy.fetch(_OPEN_NOW, venue)
+
+        # The raising read never reached a publish, so the cursor stays empty
+        # and the same boundary is re-offered on the next call.
+        assert strategy._delivered_open == {}
+        assert strategy.next_closed(feed, _OPEN_NOW) == boundary
+
+    def test_publish_then_advance_dedups_the_same_closed_bar(self) -> None:
+        """The reference fetch pattern (publish, then advance) makes a second
+        offer within the same closed bar a no-op — the dedup live relies on.
+        """
+        from quant.strategies.example_equity.strategy import ExampleEquityStrategy
+
+        reads: list = []
+
+        class _ServingRead:
+            def get_data(self, feed, start, end, **kwargs):
+                del feed, end, kwargs
+                reads.append(start)
+                return _frame(100.0, 102.0)
+
+        strategy = ExampleEquityStrategy(_config())
+        venue = SimpleNamespace(data_source=_ServingRead())
+        feed = strategy.feeds[0]
+        boundary = strategy.next_closed(feed, _OPEN_NOW)
+        assert boundary is not None
+
+        strategy.fetch(_OPEN_NOW, venue)
+        assert len(strategy._delivered_open) == 1
+        assert strategy._delivered_open[feed.key()] == boundary
+
+        # The same closed bar offered again is not due: no read, no publish.
+        strategy.fetch(_OPEN_NOW, venue)
+        assert len(reads) == 1

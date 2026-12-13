@@ -284,18 +284,32 @@ class StrategyBase:
     def next_closed(self, feed: Feed, now: object) -> pd.Timestamp | None:
         """The newest closed bar-open for *feed* as of *now* not yet published.
 
-        A bar-aligned ``fetch`` calls this per declared feed: it returns the
-        ``closed_bar_asof(now, cadence)`` boundary the first time it advances
-        and ``None`` afterwards (not due). The cursor is per feed key, so each
-        declared cadence advances independently.
+        Pure boundary computation: returns the ``closed_bar_asof(now,
+        cadence)`` boundary while it lies past the stored cursor (a fresh
+        bar) and ``None`` afterwards (not due). The cursor is NOT advanced
+        here — a bar-aligned ``fetch`` records the delivery with
+        :meth:`advance_closed` only after a successful :meth:`publish`, so a
+        failed data read re-offers the same boundary on the next call. The
+        cursor is per feed key, so each declared cadence advances
+        independently.
         """
         closed = closed_bar_asof(now, feed.cadence)
         key = feed.key()
         last = self._delivered_open.get(key)
         if last is not None and closed <= last:
             return None
-        self._delivered_open[key] = closed
         return closed
+
+    def advance_closed(self, feed: Feed, boundary: pd.Timestamp) -> None:
+        """Record *boundary* as the newest published closed bar-open for *feed*.
+
+        A bar-aligned ``fetch`` calls this immediately after a successful
+        :meth:`publish` so the cursor stores only what was actually
+        delivered: a read that never published (no data source, a raising
+        read) leaves the boundary unrecorded and :meth:`next_closed` re-offers
+        it on the next call.
+        """
+        self._delivered_open[feed.key()] = boundary
 
     # ── warm start (off the decision path) ───────────────────────────────
     def backfill(self, venue: Venue, *, now: object | None = None) -> bool:

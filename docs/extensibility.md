@@ -55,14 +55,17 @@ class MyStrategy(Strategy):
         super().__init__()
     def fetch(self, now, venue):
         # Cadence is strategy-owned: publish the just-closed window of each
-        # declared feed when its bar boundary advanced.
+        # declared feed when its bar boundary advanced, then record the
+        # boundary only after the publish succeeded (a failed read is
+        # re-offered on the next fetch).
         for feed in self.feeds:
-            closed = self.next_closed(feed, now)
-            if closed is None:
+            boundary = self.next_closed(feed, now)
+            if boundary is None:
                 continue
-            start = closed - pd.Timedelta(days=120)
-            window = venue.data_source.get_data(feed, start, closed)
+            start = boundary - pd.Timedelta(days=120)
+            window = venue.data_source.get_data(feed, start, boundary)
             self.publish(feed, window, now=now)
+            self.advance_closed(feed, boundary)
     def decide(self, data, portfolio):
         # One author body: evaluate entries and exits from the published frame
         # and the injected read-only portfolio; return typed Order items.

@@ -63,8 +63,10 @@ schedule around a closed market.
    `quant.strategies.base.Strategy` for terminal-package imports) and declare
    `name`, `config`, `instruments`, `feeds`, `venue`.
 2. Implement `fetch(now, venue)` — for each declared feed whose
-   `next_closed(...)` boundary advanced, read the closed adjusted window
-   through the venue's data source and `publish(feed, window, now=now)`.
+   `next_closed(...)` boundary advanced (pure: it never advances the cursor
+   itself), read the closed adjusted window through the venue's data source,
+   `publish(feed, window, now=now)`, then `advance_closed(feed, boundary)`
+   so the cursor records only successfully delivered bars.
 3. Implement `decide(data, portfolio)` — evaluate the portfolio's open
    positions for exits (opposite-side `Order`s), generate entries from the
    published data, size from instrument facts + the portfolio, and return typed
