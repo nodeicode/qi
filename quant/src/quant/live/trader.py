@@ -1,26 +1,25 @@
 #!/usr/bin/env python
 """
-Unified Trader — thin venue orchestrator over the strategy-owned run loop.
+Unified Trader — thin multi-threaded supervisor of self-driving strategy loops.
 
 Deploys self-contained modular strategies in a multi-threaded runner. Each
 strategy declares a venue (``config.venue``); the trader resolves **one venue
 per declared id** (the venue itself owns broker auth, data sourcing,
-account/portfolio access, ordering, and its session) and drives each strategy
-through its own ``StrategyBase.run`` — the strategy owns the whole decision
-pipeline (fetch → session gate → decide → venue submission → decision record).
-The trader holds no broker objects, data handlers, wallets, or session
-trackers: the broker account via the venue's account access is the source of
-truth for live state, and no local ``trader_state.json`` snapshot is read or
-written.
+account/portfolio access, ordering, and its session). The trader then spawns
+one self-driving loop per strategy — each runs ``StrategyBase.run`` — and is
+nothing more than a supervisor over those loops: it starts/stops them, adds
+and removes them on config updates (warm-starting added/restarted loops via
+``backfill``), fans them across a ``ThreadPoolExecutor``, and shares only
+bounded per-feed stores. The trader holds no engines, drives no shared
+per-minute heartbeat, fetches no data for strategies, and submits no orders:
+final order execution is the venue's execution client, reached by each
+strategy's own ``run``.
 
-Supported live strategy shape (parity with backtest):
-    declares typed instruments and bars feeds (venue, symbol, datatype,
-    cadence), and a venue, with a config carrying DATA_DELAY (backtest
-    fill-clock delay in minutes, for parity with a delayed live feed) — then
-    overrides the single author body decide(data, portfolio) that generates
-    entries and evaluates the portfolio's open positions for exits. No internal
-    data fetches inside the author body; data arrives via the strategy's own
-    fetch at its declared cadence.
+The venue is the single seam that differs between live and backtest; the same
+``StrategyBase.run`` drives both, so live behavior is a truthful preview of
+the backtest path. The broker account via the venue's account access is the
+source of truth for live state, and no local ``trader_state.json`` snapshot is
+read or written.
 
 Reference strategy: example_equity (1h bars feed).
 
@@ -38,6 +37,8 @@ import threading
 import time
 from typing import Any
 
+import pandas as pd
+
 from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
 from quant.data.data_handler import AlpacaDataHandler
 
@@ -46,13 +47,8 @@ from quant.data.data_handler import AlpacaDataHandler
 # -----------------------------------------------------------------------------
 from quant.live.protocols import LiveStrategyProtocol
 from quant.live.strategy_loader import declared_feeds, load_strategies
-from quant.live.utils import (
-    resolve_env,
-    set_tick_dispatch_ns,
-    setup_logging,
-    tick_dispatch_ns,
-)
-from quant.observability import Span, SpanName
+from quant.live.utils import resolve_env, setup_logging
+from quant.utils.time import closed_bar_asof
 from quant.venue import AlpacaVenue, venue_by_name
 from quant.venue.base import to_utc_naive
 
@@ -124,7 +120,7 @@ _CONFIG_BACKENDS = frozenset({"file", "env", "ssm"})
 
 
 def _resolve_config_backend() -> str:
-    """Resolve the runtime-config backend name from the environment.
+    """Return the runtime-config backend name from the environment.
 
     Explicit ``QI_CONFIG_BACKEND`` wins; otherwise an inline ``QI_CONFIG_JSON``
     selects the env backend; otherwise the local file backend is the default
@@ -157,7 +153,7 @@ def _config_backend_present(source: ConfigSource) -> bool:
 
 
 # -----------------------------------------------------------------------------
-# Unified Trader Class
+# Unified Trader — thin supervisor of per-strategy run loops
 # -----------------------------------------------------------------------------
 class UnifiedTrader:
     def __init__(self, *, logger: logging.Logger | None = None) -> None:
@@ -165,8 +161,7 @@ class UnifiedTrader:
 
         # Build the runtime-config backend selected by configuration and wrap
         # it in the generic ConfigSync shell (a passive poller: no threads, no
-        # callbacks; the main loop calls poll() each tick and applies any
-        # change synchronously).
+        # callbacks; a supervisor config-watcher polls it periodically).
         backend = _resolve_config_backend()
         if backend == "ssm":
             _env = resolve_env(self.logger)
@@ -243,16 +238,33 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
-        # The engine-as-orchestrator was deleted: each strategy owns its own
-        # decision pipeline via ``StrategyBase.run`` (the trader supplies the
-        # venue + delivery stamps on the tick). ``self.engines`` is retained
-        # as an empty per-strategy registry so the warm-up / dispatch helpers
-        # iterate harmlessly under the upcoming supervisor rebuild; it holds no
-        # engine objects because there are no engines left to hold.
-        self.engines: dict[str, Any] = {}
+        # Loop-supervisor state. The trader holds NO engines; each strategy is
+        # a self-driving ``StrategyBase.run`` loop with its own queue + cursor
+        # (never shared across threads). ``_loops`` maps strategy name → the
+        # pool Future running its loop (``None`` until the pool is started);
+        # ``_stop_flags`` maps name → an Event with which the supervisor stops
+        # that loop; ``_strategy_versions`` bumps on each loop (re)start so a
+        # config change invalidates a warm-started loop's backfilled spans.
+        self._loops: dict[str, Any] = {}
+        self._stop_flags: dict[str, threading.Event] = {}
+        self._strategy_versions: dict[str, int] = {}
+        self._loop_lock = threading.RLock()
 
-        # RLock guards shared state accessed from process_strategy worker threads.
-        self.lock = threading.RLock()
+        # Populated once ``start()`` runs; a ``None`` pool means the supervisor
+        # is not running (boot/config updates still bookkeep loops correctly).
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._watcher_stop: threading.Event | None = None
+
+        # Tuning knobs: delivery-stamp cycle (live cadence granularity) and the
+        # config-watcher poll interval (config updates are applied lazily).
+        self._loop_cycle_seconds = float(os.environ.get("QI_LOOP_CYCLE_SEC", "1.0"))
+        self._config_poll_seconds = float(os.environ.get("QI_CONFIG_POLL_SEC", "60"))
+        self._loop_stop_timeout = float(os.environ.get("QI_LOOP_STOP_TIMEOUT", "30"))
+
+        # Register one loop per loaded strategy (spawned when ``start()`` runs
+        # and the pool is alive; ``_start_loop`` bookkeeps intent until then).
+        for s in self.strategies:
+            self._start_loop(s)
 
         self.logger.info("Trading Clients loaded: %s", list(self.clients.keys()))
 
@@ -267,9 +279,8 @@ class UnifiedTrader:
         client, so a config update never reopens credentials or rebuilds handler
         state); only genuinely new venue ids are constructed. Each reused venue's
         execution-client strategy basket is resynced to the now-current group.
-        Engines are keyed by strategy name and stay put; only venue bindings are
-        reassigned. Venue-owned portfolios are re-derived on the next account
-        refresh.
+        Loops keep running; only venue bindings are reassigned on a config
+        update, and loop add/remove is handled by ``_apply_config_update``.
         """
         # Existing venues are retained (even when a group is briefly empty) so
         # a later config update that re-introduces the id reuses the venue's
@@ -330,18 +341,175 @@ class UnifiedTrader:
                     self.logger.warning("stream stop failed for %s: %s", venue.id, e)
 
     # -------------------------------------------------------------------------
-    # Live Config Updates
+    # Loop supervision
+    # -------------------------------------------------------------------------
+    def _loop_running(self, name: str) -> bool:
+        """True when *name* has a live loop (bookkept or running in a pool)."""
+        return name in self._stop_flags
+
+    def _start_loop(self, strategy: LiveStrategyProtocol) -> None:
+        """Register and (when the pool is live) spawn *strategy*'s loop.
+
+        Warms the strategy's feeds via ``backfill`` before the loop starts so
+        the first due run serves from the backfilled store. The strategy's own
+        queue + cursor are per-strategy, so no mutable cursor or stream is
+        shared across threads. When the supervisor is not started this only
+        bookkeeps the loop (''intent'' — ``start()`` later spawns it).
+        """
+        with self._loop_lock:
+            name = strategy.name
+            venue = self.venue_for.get(name)
+            if venue is None:
+                self.logger.error("[%s] no venue bound; cannot start loop", name)
+                return
+            stop = self._stop_flags.get(name) or threading.Event()
+            self._stop_flags[name] = stop
+            self._strategy_versions[name] = self._strategy_versions.get(name, 0) + 1
+            self.logger.info(
+                "[%s] loop version %d", name, self._strategy_versions[name]
+            )
+            if self._pool is not None:
+                try:
+                    if hasattr(strategy, "backfill"):
+                        strategy.backfill(venue)
+                except Exception:  # pragma: no cover - defensive
+                    self.logger.exception("[%s] backfill failed; will run cold", name)
+                future = self._pool.submit(self._loop_worker, strategy, venue, stop)
+                self._loops[name] = future
+                self.logger.info("[%s] loop started", name)
+            else:
+                # Supervisor not running: record the loop intent only.
+                self._loops[name] = None
+                self.logger.info("[%s] loop registered (supervisor not started)", name)
+
+    def _stop_loop(self, name: str) -> None:
+        """Stop *name*'s loop: set its stop Event, await the worker, drop state.
+
+        Only this strategy's loop is stopped; unrelated loops are untouched, so
+        a config update removing one strategy never restarts its peers.
+        """
+        with self._loop_lock:
+            stop = self._stop_flags.pop(name, None)
+            if stop is not None:
+                stop.set()
+            future = self._loops.pop(name, None)
+            if future is not None:
+                try:
+                    future.result(timeout=self._loop_stop_timeout)
+                except Exception:  # pragma: no cover - defensive
+                    self.logger.exception("[%s] loop stop timed out or errored", name)
+            # ``_strategy_versions`` is left untouched here so a ``_restart_loop``
+            # (config-change invalidation) bumps the generation counter; a removed
+            # strategy's version is dropped explicitly by ``_apply_config_update``.
+            self.logger.info("[%s] loop stopped", name)
+
+    def _restart_loop(self, name: str, strategy: LiveStrategyProtocol) -> None:
+        """Stop then re-start one strategy's loop (config-change invalidation).
+
+        A kept strategy whose overrides changed must drop its warm-started
+        backfilled spans and re-warm under the new config, so its loop is
+        stopped, backfilled fresh, and restarted — leaving peers untouched.
+        """
+        self._stop_loop(name)
+        self._start_loop(strategy)
+
+    def _loop_worker(
+        self,
+        strategy: LiveStrategyProtocol,
+        venue: Any,
+        stop: threading.Event,
+    ) -> None:
+        """One self-driving strategy loop: ``StrategyBase.run`` until *stop*.
+
+        ``run`` owns the whole decision path — on each delivery stamp it calls
+        the strategy's ``fetch`` (its cadence/data entry), then drains the
+        published frames through the venue-session gate, the author body
+        ``decide``, venue order submission, and the decision record. The venue
+        is the strategy's execution authority; no cursor or mutable stream is
+        shared across worker threads. A crash is logged loudly and the loop
+        exits (the supervisor records the gone loop).
+        """
+        try:
+            asyncio.run(strategy.run(venue, self._live_stamps(strategy, venue, stop)))
+        except Exception:  # pragma: no cover - defensive
+            self.logger.exception("[%s] strategy loop crashed", strategy.name)
+        finally:
+            self.logger.info("[%s] strategy loop exited", strategy.name)
+
+    async def _live_stamps(self, strategy, venue, stop: threading.Event):
+        """Endless async iterable of delivery stamps until *stop* is set.
+
+        Yields a fresh naive-UTC clock each cycle so the strategy's own fetch
+        can advance its cadence; emits the per-strategy heartbeat each cycle;
+        then paces with a bounded sleep. The async generator proxy-wraps so
+        ``StrategyBase.run`` consumes a live clock stream, and returning when
+        *stop* is set lets a worker wind down promptly.
+        """
+        while not stop.is_set():
+            now = datetime.datetime.now(datetime.UTC)
+            yield now
+            self._monitor_heartbeat(now)
+            await asyncio.sleep(self._loop_cycle_seconds)
+
+    # -------------------------------------------------------------------------
+    # Monitor wiring — strategy-set cadence-lag / store-bounds series
+    # -------------------------------------------------------------------------
+    def _monitor_heartbeat(self, now=None) -> None:
+        """Emit per-strategy cadence-lag + per-feed store-bounds series.
+
+        Replaces the deleted shared per-minute heartbeat: one emission per
+        strategy carrying that strategy's cadence lag (age of its newest
+        closed bar as of *now*) and its feed store-bounds age, so a consumer
+        sees which strategy is starved or stale rather than a global wall-clock
+        pace. Emits nothing when the monitor hook is absent.
+        """
+        if self._monitor_emit is None:
+            return
+        now_ts = pd.Timestamp(to_utc_naive(now or datetime.datetime.now(datetime.UTC)))
+        for s in self.strategies:
+            venue = self.venue_for.get(s.name)
+            if venue is None:
+                continue
+            self._monitor_emit(
+                {
+                    "kind": "heartbeat",
+                    "strategy": s.name,
+                    "cadence_lag_ns": self._cadence_lag_ns(s, now_ts),
+                    "store_bounds_ns": self._store_bounds_ns(s, venue),
+                }
+            )
+
+    def _cadence_lag_ns(self, strategy, now: pd.Timestamp) -> int:
+        """Nanoseconds since the newest closed bar of *strategy*'s feeds at
+        *now* (0 when it declares no feeds or has none due yet)."""
+        if not getattr(strategy, "feeds", None):
+            return 0
+        newest = max(closed_bar_asof(now, f.cadence) for f in strategy.feeds)
+        return int(max(0, (now - newest).total_seconds()) * 1_000_000_000)
+
+    def _store_bounds_ns(self, strategy, venue) -> int:
+        """Age (ns) of the venue's oldest per-feed store bar for *strategy*'s
+        feeds; 0 when the venue exposes no store-bounds surface (unknown)."""
+        source = getattr(venue, "data_source", None)
+        bounds = getattr(source, "store_bounds", None)
+        if callable(bounds):
+            try:
+                return int(bounds())
+            except Exception:  # pragma: no cover - defensive
+                pass
+        return 0
+
+    # -------------------------------------------------------------------------
+    # Live config updates — loop lifecycle + backfill invalidation
     # -------------------------------------------------------------------------
     def _apply_config_update(self, new_config: dict[str, Any]) -> None:
-        """Reconcile running strategies against an SSM config update.
+        """Reconcile running strategies against a config update.
 
-        Called from the main loop only, between strategy fan-outs — no lock
-        needed as no worker threads are active at this point. **Added** — new
-        base name: fresh instance + venue binding. **Removed** — base
-        name gone from config: instance dropped (positions stay on the broker,
-        the source of truth). **Changed** — overrides applied in-place.
-        Added/removed strategies self-drive via their own ``StrategyBase.run``;
-        the trader re-resolves venue bindings for the new basket.
+        **Added** — new base name: fresh instance + loop started (+ venue
+        binding). **Removed** — base name gone: instance + loop dropped
+        (positions stay on the broker, the source of truth). **Changed** —
+        overrides applied in-place and that strategy's loop restarted so the
+        new config's warm start is backfilled fresh (invalidation).
 
         Removal is decided from raw config names, not ``load_strategies``
         success, so a transient import failure cannot silently disable a
@@ -368,10 +536,10 @@ class UnifiedTrader:
         current: dict[str, LiveStrategyProtocol] = {s.name: s for s in self.strategies}
         added = [name for name in new_instances if name not in current]
 
-        # Two-tier removal (see historic behavior): dropped base name always
-        # removes; a re-pointed client (base present, different instance name)
-        # removes old + adds new; a transient import failure (base present, no
-        # new instance) preserves the running one.
+        # Two-tier removal: dropped base name always removes; a re-pointed
+        # client (base present, different instance name) removes old + adds new;
+        # a transient import failure (base present, no new instance) preserves
+        # the running one.
         new_instance_bases = {_base_of(n) for n in new_instances}
         removed = [
             name
@@ -381,15 +549,22 @@ class UnifiedTrader:
         ]
         kept = [name for name in current if name not in removed]
 
+        # Removed — drop the instance and its loop bookkeeping (peers untouched).
         for name in removed:
             self.strategies[:] = [s for s in self.strategies if s.name != name]
             self.logger.info(f"[ConfigSync] {name}: removed.")
+            self._stop_loop(name)
+            self._strategy_versions.pop(name, None)
 
+        # Added — hold the fresh instance on the basket; its loop starts after
+        # venues are re-resolved (the loop needs its venue binding).
         for name in added:
-            instance = new_instances[name]
-            self.strategies.append(instance)
+            self.strategies.append(new_instances[name])
             self.logger.info(f"[ConfigSync] {name}: added.")
 
+        # Changed — apply overrides in place; a strategy whose config changed
+        # needs its backfilled spans invalidated (loop restarted, re-warmed).
+        changed_strategies: list[LiveStrategyProtocol] = []
         for name in kept:
             strategy = current[name]
             entry = new_entries.get(_base_of(name))
@@ -402,7 +577,8 @@ class UnifiedTrader:
             for k, v in overrides.items():
                 if not hasattr(strategy.config, k):
                     self.logger.warning(
-                        f"[ConfigSync] {strategy.name}: unknown key '{k}' \u2014 skipped."
+                        f"[ConfigSync] {strategy.name}: unknown key '{k}' "
+                        "\u2014 skipped."
                     )
                     continue
                 try:
@@ -414,223 +590,88 @@ class UnifiedTrader:
                     )
             if applied:
                 self.logger.info(
-                    f"[ConfigSync] {strategy.name}: applied {len(applied)} override(s): {applied}"
+                    f"[ConfigSync] {strategy.name}: applied "
+                    f"{len(applied)} override(s): {applied}"
                 )
+                changed_strategies.append(strategy)
 
-        # Strategy basket may have changed — re-resolve venue bindings and keep
-        # the live bar-stream subscription aligned per venue data source.
+        # Strategy basket changed — re-resolve venue bindings and keep the live
+        # bar-stream subscription aligned per venue data source.
         self.venues, self.venue_for, self._strategies_by_venue = self._build_venues()
         try:
             self._reconcile_streams()
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning(f"[ConfigSync] bar stream reconcile failed: {e}")
 
-    # -------------------------------------------------------------------------
-    # Data & Strategy Execution
-    # -------------------------------------------------------------------------
-    def process_strategy(
-        self, strategy: LiveStrategyProtocol, now: datetime.datetime
-    ) -> None:
-        """Drive one due run of *strategy* at *now* through its venue.
-
-        The strategy owns the whole decision path: ``StrategyBase.run`` for a
-        single delivery stamp runs ``fetch`` (publishing the settled frames at
-        the strategy's cadence), then the session gate, the author body
-        ``decide``, venue order submission, and the decision record.
-        ``asyncio.run`` starts a fresh event loop for this worker so the
-        strategy's pub/sub queue runs without sharing a loop across the pool's
-        threads. ``now`` is canonicalised to tz-naive UTC (the venue boundary
-        contract). Exceptions are caught here so one broken strategy cannot
-        prevent others in a tick; the per-future try/except in ``run`` is a
-        secondary safety net.
-        """
-        now = to_utc_naive(now)
-        try:
-            asyncio.run(strategy.run(self.venue_for[strategy.name], [now]))
-        except Exception as e:
-            self.logger.exception(
-                f"[{getattr(strategy, 'name', '?')}] Unhandled error in strategy runner: {e}"
-            )
-
-    def _process_strategy_timed(
-        self, strategy: LiveStrategyProtocol, now: datetime.datetime, submit_ns: int
-    ) -> None:
-        """Worker entrypoint that measures dispatch jitter.
-
-        ``submit_ns`` is captured by the caller at ``pool.submit`` time; the
-        elapsed wall time until this worker actually starts is published via the
-        ``tick_dispatch_ns`` contextvar, which the strategy-run monitor events
-        pick up without any trader↔core coupling.
-        """
-        dispatch_ns = time.perf_counter_ns() - submit_ns
-        prev = tick_dispatch_ns()
-        set_tick_dispatch_ns(dispatch_ns)
-        try:
-            self.process_strategy(strategy, now)
-        finally:
-            set_tick_dispatch_ns(prev)
+        # Start loops for added strategies and restart changed ones (invalidate
+        # backfill) now that venues are re-resolved.
+        for name in added:
+            self._start_loop(new_instances[name])
+        for strategy in changed_strategies:
+            self._restart_loop(strategy.name, strategy)
 
     # -------------------------------------------------------------------------
-    # Main Loop
+    # Top-level lifecycle
     # -------------------------------------------------------------------------
-    def _dispatch_strategies(
-        self,
-        strategies: list,
-        now: datetime.datetime,
-        pool: concurrent.futures.ThreadPoolExecutor,
-    ) -> None:
-        """Submit *strategies* to the pool and await each future.
-
-        One pool for the process lifetime (created in ``run``); runtime-added
-        strategies queue. The submit timestamp lets each worker measure
-        dispatch jitter (loop → pool → worker start).
-        """
-        if not strategies:
-            return
-        futures = {
-            pool.submit(self._process_strategy_timed, s, now, time.perf_counter_ns()): s
-            for s in strategies
-        }
-        for future in concurrent.futures.as_completed(futures):
-            strategy = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                self.logger.exception(
-                    f"[{strategy.name}] Unhandled error in strategy runner: {e}"
-                )
-
-    def _warm_up_all(self, now: datetime.datetime) -> bool:
-        """Best-effort, strategy-agnostic backfill for every running strategy.
-
-        The old per-engine warm-up went away with the engine; strategies now
-        warm through their own ``StrategyBase`` backfill/data entry against
-        the venue's data source. This method is retained as a no-op hook (the
-        per-strategy backfill spawn lives with the loop supervisor rebuild) and
-        reports ``warmed=False`` until that wiring lands. Off the decision-path
-        SLOs; the monitor tracks warm-up as its own non-SLO series
-        (``kind: warmup``).
-        """
-        per_strategy_ns: dict[str, int] = {}
-        event: dict[str, Any] = {"kind": "warmup", "warmed": False}
-        warmed = False
-        with Span(SpanName.WARMUP_TOTAL, emit=self._monitor_emit, event=event):
-            for s_name, engine in self.engines.items():
-                try:
-                    _ts = time.perf_counter_ns()
-                    if engine.warmup(now, self.venue_for[s_name]):
-                        warmed = True
-                    per_strategy_ns[str(s_name)] = time.perf_counter_ns() - _ts
-                except Exception:
-                    # Warm-up is best-effort — a failure just means the first
-                    # tick runs cold (the normal pre-warm behavior).
-                    self.logger.exception(f"[{s_name}] warm-up failed, will run cold")
-        event["warmed"] = warmed
-        return warmed
-
-    def run(self) -> None:
+    def start(self) -> None:
+        """Start the supervisor: reconcile streams, spawn one loop per strategy,
+        and begin watching the config backend for updates."""
         self.logger.info("Starting Unified Trader...")
-
-        # Start the live delayed-SIP minute-bar fills FIRST so bars bank in the
-        # in-memory store while warm-up runs; then warm-up before the loop.
         try:
             self._reconcile_streams()
         except Exception as e:  # pragma: no cover - defensive
             self.logger.warning("bar stream failed to start: %s", e)
-        try:
-            self._warm_up_all(datetime.datetime.now(datetime.UTC))
-        except Exception as e:  # pragma: no cover - defensive
-            self.logger.exception(f"startup warm-up failed: {e}")
 
-        # One strategy pool for the process lifetime (thread spawn per minute
-        # was pure churn); sized generously so runtime-added strategies queue
-        # rather than spawn new threads. Shut down on exit.
-        pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(4, len(self.strategies) * 2)
+        # One pool for the process lifetime; loops queue rather than spawn new
+        # threads on config updates. Each loop is one synchronous deterministic
+        # unit (a strategy), sharing only bounded per-feed stores — no shared
+        # cursor or mutable stream across threads.
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(4, len(self.strategies) * 2),
+            thread_name_prefix="strategy-loop",
         )
-        try:
-            self._main_loop(pool)
-        finally:
-            self._stop_streams()
-            pool.shutdown(wait=True)
+        self._watcher_stop = threading.Event()
+        for s in self.strategies:
+            self._start_loop(s)
 
-    def _main_loop(self, pool: concurrent.futures.ThreadPoolExecutor) -> None:
-        last_loop_start: datetime.datetime | None = None
-        while True:
+        # A lightweight config watcher applies runtime updates so loops can be
+        # added/removed without a shared heartbeat or dispatch fan-out.
+        if self._config_poll_seconds > 0:
+            self._pool.submit(self._config_watcher, self._watcher_stop)
+
+    def _config_watcher(self, stop: threading.Event) -> None:
+        """Poll the config backend and apply updates until *stop* is set."""
+        while not stop.is_set():
             try:
-                now = datetime.datetime.now(datetime.UTC)
-                # Main-loop cycle drift vs the nominal 60 s cadence (sleep
-                # drift + config-poll contention), published on the heartbeat.
-                main_loop_lag_ns = 0
-                if last_loop_start is not None:
-                    main_loop_lag_ns = (
-                        int((now - last_loop_start).total_seconds() * 1e9)
-                        - 60_000_000_000
-                    )
-                last_loop_start = now
-
-                # Gate per venue on its own session, refresh its account access
-                # (off the author-body path), and dispatch its strategies.
-                any_open = False
-                for vid, group in self._strategies_by_venue.items():
-                    venue = self.venues.get(vid)
-                    if venue is None:
-                        continue
-                    open_now = callable(
-                        getattr(venue, "is_open_at", None)
-                    ) and venue.is_open_at(now)
-                    if not open_now:
-                        continue
-                    any_open = True
-                    reconstruct = getattr(venue, "reconstruct_portfolio", None)
-                    if callable(reconstruct):
-                        try:
-                            reconstruct(now=now)
-                        except Exception as e:
-                            self.logger.warning(
-                                "account refresh failed for %s: %s", vid, e
-                            )
-                    self._dispatch_strategies(group, now, pool)
-
-                if not any_open:
-                    self.logger.info("Market closed. Waiting...")
-                    time.sleep(60)
-                    continue
-
-                # Poll the config backend once per tick (lightweight — only
-                # parses the payload when the backend version changes).
                 new_cfg = self.config_sync.poll()
                 if new_cfg is not None:
                     self._apply_config_update(new_cfg)
+            except Exception:  # pragma: no cover - defensive
+                self.logger.exception("config poll failed")
+            stop.wait(self._config_poll_seconds)
 
-                if self._monitor_enabled:
-                    try:
-                        from quant.live.monitor.emit import (  # noqa: PLC0415
-                            emit as monitor_emit,  # defers the quant[otel] extra
-                        )
+    def stop(self) -> None:
+        """Stop every loop, the config watcher, and the pool; stop streams."""
+        self.logger.info("Stopping Unified Trader...")
+        for name in list(self._loops):
+            self._stop_loop(name)
+        if self._watcher_stop is not None:
+            self._watcher_stop.set()
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+        self._stop_streams()
 
-                        monitor_emit(
-                            {"kind": "heartbeat", "main_loop_lag_ns": main_loop_lag_ns}
-                        )
-                    except Exception:
-                        # A monitor failure must never halt the tick loop.
-                        pass
-
-                # Sleep until next minute starts to prevent drift.
-                now_local = datetime.datetime.now()
-                next_minute = (now_local + datetime.timedelta(minutes=1)).replace(
-                    second=0, microsecond=0
-                )
-                sleep_seconds = (next_minute - now_local).total_seconds()
-                time.sleep(max(0.1, sleep_seconds))
-
-            except KeyboardInterrupt:
-                self.logger.info("Stopping...")
-                self._stop_streams()
-                break
-            except Exception as e:
-                self.logger.error(f"Main loop error: {e}")
-                time.sleep(60)
+    def run(self) -> None:
+        """Blocking entrypoint: start the supervisor and run until interrupted."""
+        self.start()
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            self.logger.info("Stopping (interrupt)...")
+        finally:
+            self.stop()
 
 
 def main() -> None:

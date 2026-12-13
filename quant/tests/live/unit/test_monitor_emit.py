@@ -54,7 +54,10 @@ def test_emit_noop_without_opentelemetry(monkeypatch):
 
     monkeypatch.setattr(emit_mod, "_build_meter", _fail)
     emit_mod.emit({"kind": "signal_evaluated", "ticker": "SPY"})  # must not raise
-    emit_mod.emit({"kind": "heartbeat", "main_loop_lag_ns": 12})  # must not raise
+    # Strategy-set heartbeat: per-strategy cadence-lag series.
+    emit_mod.emit(
+        {"kind": "heartbeat", "strategy": "example_equity", "cadence_lag_ns": 12}
+    )
     assert emit_mod.enabled() is False
 
 
@@ -71,9 +74,16 @@ def test_emit_records_histogram_with_attributes(monkeypatch):
 
 def test_emit_records_heartbeat_separately(monkeypatch):
     reader = _install_meter(monkeypatch)
-    emit_mod.emit({"kind": "heartbeat", "main_loop_lag_ns": 5})
+    # The heartbeat is a strategy-set series: cadence-lag + the strategy tag.
+    emit_mod.emit(
+        {"kind": "heartbeat", "strategy": "example_equity", "cadence_lag_ns": 5}
+    )
     rows = _metric_rows(reader)
-    assert ("qi.main_loop_lag_ns", {"kind": "heartbeat"}, 5.0) in rows
+    assert (
+        "qi.cadence_lag_ns",
+        {"kind": "heartbeat", "strategy": "example_equity"},
+        5.0,
+    ) in rows
 
 
 def test_emit_ignores_bookkeeping_fields(monkeypatch):

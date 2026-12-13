@@ -1,23 +1,24 @@
-"""Foundational parity: the broker-backed ``UnifiedTrader`` is deterministic.
+"""Foundational parity: the broker-backed strategy-owned run path is deterministic.
 
-Proves the FULL live trader (the real ``UnifiedTrader`` constructed as in prod,
-but with a **mocked Alpaca broker** — no keys, no network) walks the shared
-decision pipeline deterministically: the same inputs yield the same decision
+Proves the LIVE strategy-owned pipeline (the same ``StrategyBase.run`` the thin
+``UnifiedTrader`` supervises, driven here against a **mocked Alpaca broker** —
+no keys, no network) is deterministic: the same inputs yield the same decision
 sequence, the same broker orders, and the same Portfolio state, every run.
 
 This is the live-side half of the Qi parity guarantee: the capstone
 ``test_all_primitives_parity`` proves the live *venue* path matches the backtest
-golden; this test pins the *broker-backed trader object* itself as a
-deterministic, repeatable surface on every change/commit (`uv run test` → CI).
+golden; this test pins the *broker-backed live path* itself (venue → execution
+client → fill → Portfolio → live book) as a deterministic, repeatable surface on
+every change/commit (`uv run test` → CI).
 
-The mocked broker exposes the identical ``TradingClient`` surface prod uses
-(``get_account`` / ``submit_order`` / ``get_order_by_id``) and returns
-deterministic fills, so the decision → order → fill → Portfolio → live book
-loop is fully exercised offline.
+The mocked broker exposes the identical ``TradingClient`` surface prod uses and
+returns deterministic fills, so the decision → order → fill → Portfolio → live
+book loop is fully exercised offline.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 from dataclasses import dataclass, field
@@ -26,9 +27,8 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument
-from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
@@ -42,11 +42,9 @@ from quant.venue.alpaca import AlpacaAccount
 class _SeamExecutionClient:
     """A typed-``Order`` execution seam for the broker harness.
 
-    Routes the engine's real typed ``Order`` straight to the tracking broker
-    double (bypassing the MagicMock-stubbed alpaca request objects, whose
-    fields are unintelligible), so the broker records real symbols/qtys and the
-    venue's account access reflects them.
-    """
+    Routes the strategy's real typed ``Order`` straight to the tracking broker
+    double so the broker records real symbols/qtys and the venue's account
+    access reflects them."""
 
     def __init__(self, broker) -> None:
         self.broker = broker
@@ -82,18 +80,19 @@ class _Cfg(BaseStrategyConfig):
     BASE_SLIPPAGE_FACTOR: float = 0.01
     DATA_DELAY: int = 0
 
-    instruments: list = field(
-        default_factory=lambda: [_SPY],
+    instruments: list = field(default_factory=lambda: [_SPY])
+    feeds: list = field(
+        default_factory=lambda: [Feed(symbol="SPY", venue="alpaca", cadence="1m")]
     )
-    subscriptions: list = field(
-        default_factory=lambda: [
-            Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1m")
-        ],
-    )
+    venue: str = "alpaca"
 
 
-class _Strat(Strategy, LiveStrategyProtocol):
-    """BUY-once-while-flat: guarantees at least one decision per fresh run."""
+class _Strat(Strategy):
+    """BUY-once-while-flat: guarantees at least one decision per fresh run.
+
+    ``fetch`` publishes the just-closed 1m window; ``decide`` sizes a BUY from
+    the instrument lot + the injected venue portfolio when flat. Runs the same
+    ``StrategyBase.run`` path the live supervisor invokes."""
 
     name = "parity_paper"
     venue = "alpaca"
@@ -101,14 +100,24 @@ class _Strat(Strategy, LiveStrategyProtocol):
     def __init__(self) -> None:
         self.config = _Cfg()
         self.instruments = list(self.config.instruments)
-        self.subscriptions = list(self.config.subscriptions)
+        self.feeds = list(self.config.feeds)
         self.env = "paper"
         self.client_name = "paper"
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
-        bars = events.bars("SPY")
-        if bars is None or bars.empty:
+    def fetch(self, now, venue) -> None:
+        data_source = getattr(venue, "data_source", None)
+        for feed in self.feeds:
+            closed = self.next_closed(feed, now)
+            if closed is None:
+                continue
+            start = closed - pd.Timedelta(days=3)
+            window = data_source.get_data(feed, start, closed)
+            self.publish(feed, window, now=now)
+
+    def decide(self, data, portfolio) -> list:
+        bars = data if isinstance(data, pd.DataFrame) else pd.DataFrame()
+        if bars.empty:
             return []
         close = float(bars["Close"].iloc[-1])
         if not portfolio.open_positions(self.name):
@@ -126,12 +135,7 @@ class _Strat(Strategy, LiveStrategyProtocol):
 
 
 class _Broker:
-    """An in-memory Alpaca ``TradingClient`` double with deterministic fills.
-
-    Tracks the opened position (per symbol) and cash so the venue's account
-    access (``AlpacaAccount.read``) reflects fills — the broker account is the
-    source of truth for live state, and this double simulates that surface.
-    """
+    """An in-memory Alpaca ``TradingClient`` double with deterministic fills."""
 
     def __init__(self, equity: float = 100000.0) -> None:
         self._n = 0
@@ -146,7 +150,6 @@ class _Broker:
     def submit_order(self, order) -> MagicMock:
         self._n += 1
         self.submitted.append("submit")
-        # Deterministic full fill at $100 — the broker prints the position/cash.
         signed = self._signed(order)
         sym = order.instrument.symbol
         self.positions[sym] = self.positions.get(sym, 0.0) + signed
@@ -154,19 +157,12 @@ class _Broker:
         return MagicMock(id=f"order_{self._n}")
 
     def get_order_by_id(self, order_id):
-        return {
-            "status": "FILLED",
-            "filled_qty": "100",
-            "filled_avg_price": "100.0",
-        }
+        return {"status": "FILLED", "filled_qty": "100", "filled_avg_price": "100.0"}
 
     def get_all_positions(self):
         return [
             SimpleNamespace(
-                symbol=sym,
-                qty=qty,
-                avg_entry_price=100.0,
-                current_price=100.0,
+                symbol=sym, qty=qty, avg_entry_price=100.0, current_price=100.0
             )
             for sym, qty in self.positions.items()
             if qty
@@ -200,11 +196,9 @@ def _bars(now: datetime.datetime) -> pd.DataFrame:
 def _build_broker_trader():
     """Build a broker-backed ``UnifiedTrader`` against a fresh mocked broker.
 
-    Strategy loading + the data handler are stubbed so the trader constructs
-    as in production (no network/credentials); the ``alpaca`` venue is then
-    re-wired to the mocked broker account (venue-owned auth + account access)
-    + the deterministic bar handler.
-    """
+    The ``alpaca`` venue is wired to the mocked broker account (venue-owned
+    account access) + the deterministic bar handler. The strategy's own run
+    path is the driver (the trader supervises the loop in prod)."""
     broker = _Broker()
     mock_dh = MagicMock()
     strategy = _Strat()
@@ -215,8 +209,6 @@ def _build_broker_trader():
     ):
         trader = UnifiedTrader()
 
-    # Rewire the alpaca venue: broker-backed clients + account access (broker
-    # positions/cash) + the deterministic data source serving the strategy.
     venue = AlpacaVenue(
         clients={"paper": broker},
         data_source=mock_dh,
@@ -238,52 +230,50 @@ def _build_broker_trader():
         mock_dh.get_historical_data.return_value = df
         mock_dh.get_data.return_value = df
 
-    return trader, strategy, broker, service_data
+    return trader, strategy, broker, venue, service_data
 
 
-# A fixed start so two determinism runs seed the *identical* trader clock
-# (wall clock would make the transcript timestamps drift run-to-run).
+# A fixed start so two determinism runs seed the *identical* delivery clock
+# (wall clock would make the decision-record timestamps drift run-to-run).
 _FIXED_NOW = datetime.datetime(2024, 1, 2, 9, 30)
 
 
 def _run_once() -> tuple[list[dict], int, dict]:
-    """Drive the broker-backed trader across two due ticks; return a stable
-    serialization of its decision transcript + broker orders + portfolio state.
-    The account is the venue-derived portfolio torn from broker state."""
-    trader, strategy, broker, service_data = _build_broker_trader()
+    """Drive the broker-backed strategy-owned path across two due ticks; return
+    a stable serialization of its decision record + broker orders + portfolio
+    state. The account is the venue-derived portfolio torn from broker state."""
+    _trader, strategy, broker, venue, service_data = _build_broker_trader()
     now = _FIXED_NOW
     service_data(now)
-    trader.process_strategy(strategy, now)
+    asyncio.run(strategy.run(venue, [now]))
     now2 = now + datetime.timedelta(minutes=1)
     service_data(now2)
-    trader.process_strategy(strategy, now2)
+    asyncio.run(strategy.run(venue, [now2]))
 
-    transcript = [
+    records = [
         {
-            "now": t["now"],
-            "strategy": t["strategy"],
-            "due": sorted([list(k) for k in t["due_subscriptions"]]),
+            "feed": sorted([list(k) for k in r["feed"]]),
             "decisions": [
-                json.loads(json.dumps(d, default=str)) for d in t["decisions"]
+                json.loads(json.dumps(d, default=str)) for d in r["decisions"]
             ],
         }
-        for t in trader.engines[strategy.name].transcript
+        for r in strategy.records
     ]
-    pf = trader.venues["alpaca"].portfolio
+    pf = venue.portfolio
     state = {
-        "transcript": transcript,
+        "records": records,
         "broker_submits": broker.submit_count,
         "open_positions": (len(pf.open_positions()) if pf else 0),
         "portfolio_closed": (pf.metrics({}).get("closed_positions", 0) if pf else 0),
     }
-    return state, broker.submit_count, transcript
+    return state, broker.submit_count, records
 
 
 def test_broker_backed_trader_executes_and_updates_portfolio():
     """The mocked broker is exercised and fills feed the Portfolio/live book."""
     state, submits, _ = _run_once()
-    assert submits >= 1, "the broker-backed trader must submit at least one order"
-    assert any(d["decisions"] for d in state["transcript"]), "it must decide"
+    assert submits >= 1, "the broker-backed run path must submit at least one order"
+    assert any(d["decisions"] for d in state["records"]), "it must decide"
     # The deterministic BUY entry opens a position (nothing closes in 2 ticks),
     # so the live position book must mirror the just-entered fill.
     assert state["portfolio_closed"] == 0, "no exits within the two-tick window"
@@ -294,8 +284,7 @@ def test_broker_backed_trader_is_deterministic_across_runs():
     """Two identically-seeded broker-backed runs produce byte-identical output.
 
     This is the foundational parity property: same inputs → same decisions,
-    same broker orders, same Portfolio, on every run and every commit.
-    """
-    a, _a_sub, _a_tr = _run_once()
-    b, _b_sub, _b_tr = _run_once()
-    assert a == b, "broker-backed UnifiedTrader must be deterministic"
+    same broker orders, same Portfolio, on every run and every commit."""
+    a, _a_sub, _a_rec = _run_once()
+    b, _b_sub, _b_rec = _run_once()
+    assert a == b, "broker-backed strategy-owned run must be deterministic"

@@ -1,36 +1,39 @@
 """
-Tests for python/trader.py — core UnifiedTrader methods (venue-orchestrator form).
+Tests for python/trader.py — the thin multi-threaded UnifiedTrader supervisor.
+
+Asserts the engine-era surface is gone (no per-strategy TradingEngine objects,
+no shared per-minute heartbeat) and that the supervisor manages one self-driving
+``StrategyBase.run`` loop per strategy across a thread pool: loops are added /
+removed / restarted on config updates without touching peers, each strategy gets
+its own queue + closed-bar cursor (no shared mutable cursor across threads), and
+the monitor heartbeat is a strategy-set cadence-lag / store-bounds series.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import os
-
-# N.B. alpaca is stubbed per-test by the autouse fixture in tests/live/conftest.py.
-import sys
-import time
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import cast
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
-sys.path.append(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
-
+from quant.data import Feed
+from quant.instruments import EquityInstrument
 from quant.live.trader import UnifiedTrader
+from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 
 # ---------------------------------------------------------------------------
-# Minimal strategy/config fixtures
+# Fixtures
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class CoreTestConfig(BaseStrategyConfig):
+class _Cfg(BaseStrategyConfig):
     PRE_LOAD_DAYS: int = 1
     INITIAL_CAPITAL: float = 100_000.0
     MAX_CONCURRENT_POSITIONS: int = 5
@@ -42,68 +45,83 @@ class CoreTestConfig(BaseStrategyConfig):
     BASE_SLIPPAGE_FACTOR: float = 0.001
 
 
-@dataclass
-class DeclarativeTestConfig(BaseStrategyConfig):
-    PRE_LOAD_DAYS: int = 1
-    INITIAL_CAPITAL: float = 100_000.0
-    MAX_CONCURRENT_POSITIONS: int = 5
-    STOP_LOSS_PERCENT: float = 0.30
-    TAKE_PROFIT_PERCENT: float = 2.0
-    USE_TRAIL_LOSS: bool = False
-    MAX_HOLDING_MINUTES: int = 480
-    MIN_SIGNAL_CONFIDENCE: float = 0.5
-    BASE_SLIPPAGE_FACTOR: float = 0.001
+class _LoopStrat(Strategy):
+    """A minimal StrategyBase double with its own queue/cursor (built by the
+    base at construction) — used to prove the supervisor keeps one cursor per
+    strategy and never shares it across threads."""
 
-    subscriptions: list = field(default_factory=list)
+    _SPY = EquityInstrument(symbol="SPY", venue="alpaca")
+    instruments: ClassVar[list] = [_SPY]
+    feeds: ClassVar[list] = [Feed(symbol="SPY", venue="alpaca", cadence="1m")]
 
-
-class CoreTestStrategy:
-    def __init__(self, name: str = "CoreStrategy_paper") -> None:
+    def __init__(self, name: str, venue: str = "alpaca") -> None:
         self.name = name
-        self.config = DeclarativeTestConfig()
+        self.venue = venue
+        self.config = _Cfg()
         self.env = "paper"
         self.client_name = "paper"
-        self.venue = "alpaca"
+        super().__init__()
 
-    def decide(self, events, portfolio) -> list:
+    def fetch(self, now, venue) -> None:
+        return None
+
+    def decide(self, data, portfolio) -> list:
         return []
 
 
-# ---------------------------------------------------------------------------
-# Factory: build a fully-mocked UnifiedTrader
-# ---------------------------------------------------------------------------
+class _StubVenue:
+    id = "alpaca"
+
+    def __init__(self) -> None:
+        self.execution_client = MagicMock()
+        self.data_source = MagicMock()
 
 
-def _make_trader(strategy_name: str = "CoreStrategy_paper") -> UnifiedTrader:
-    strategy = CoreTestStrategy(strategy_name)
+def _make_trader(strategies=None, *, venue: _StubVenue | None = None) -> UnifiedTrader:
+    """A UnifiedTrader with deps mocked and a stub venue pre-seeded so venue
+    rebuilds (config updates) reuse it instead of constructing AlpacaVenue."""
+    strategies = list(strategies or [])
     with (
         patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
-        patch("quant.live.trader.load_strategies", return_value=[strategy]),
+        patch("quant.live.trader.load_strategies", return_value=strategies),
     ):
         trader = UnifiedTrader()
+    stub = venue if venue is not None else _StubVenue()
+    trader.venues.setdefault("alpaca", stub)
+    for s in trader.strategies:
+        trader.venue_for[s.name] = stub
+        trader._strategies_by_venue.setdefault("alpaca", []).append(s)
     return trader
 
 
-def _install_venue(trader, is_open_side_effect):
-    """Swap the trader's real venue for a controllable session stub."""
-    stub = SimpleNamespace(
-        id="alpaca",
-        # is_open_at consumes a per-call side_effect list (e.g. [True, KI]).
-        is_open_at=MagicMock(side_effect=is_open_side_effect),
-    )
-    trader.venues = {"alpaca": stub}
-    trader.venue_for = {s.name: stub for s in trader.strategies}
-    return stub
+def _strategy(name: str, venue: str = "alpaca") -> _LoopStrat:
+    return _LoopStrat(name, venue)
+
+
+def _mk(name: str) -> _LoopStrat:
+    return _strategy(name)
 
 
 # ===========================================================================
-# process_strategy + scheduling
+# Engine/heartbeat surface is gone
 # ===========================================================================
+
+
+def test_trader_holds_no_engines() -> None:
+    trader = _make_trader([_mk("CoreStrategy_paper")])
+    assert not hasattr(trader, "engines"), "per-strategy engine dict must be gone"
+    assert not hasattr(trader, "_main_loop"), "shared per-minute heartbeat loop gone"
+    assert not hasattr(trader, "_dispatch_strategies")
+    assert not hasattr(trader, "_warm_up_all")
+
+
+def test_trader_has_no_process_strategy_glue() -> None:
+    trader = _make_trader([_mk("CoreStrategy_paper")])
+    assert not hasattr(trader, "process_strategy")
+    assert not hasattr(trader, "_process_strategy_timed")
 
 
 class TestCleanupFunction(unittest.TestCase):
-    """Module-level cleanup() is registered with atexit and calls logging.shutdown."""
-
     def test_cleanup_calls_logging_shutdown(self) -> None:
         import quant.live.trader as trader_module
 
@@ -113,167 +131,203 @@ class TestCleanupFunction(unittest.TestCase):
         mock_shutdown.assert_called_once()
 
 
-class TestProcessStrategy(unittest.TestCase):
-    def test_dispatch_through_strategy_venue(self) -> None:
-        """process_strategy hands the strategy's venue to its engine (UTC-naive now)."""
-        trader = _make_trader()
-        stub = _install_venue(trader, [])
-        with patch.object(
-            trader.engines["CoreStrategy_paper"], "process_strategy"
-        ) as mp:
-            trader.process_strategy(
-                trader.strategies[0], datetime.datetime.now(datetime.UTC)
-            )
-        mp.assert_called_once()
-        args = mp.call_args[0]
-        assert args[2] is stub
-
-
 # ===========================================================================
-# UnifiedTrader.run() — main loop branches against the venue session
+# Loop lifecycle — add/remove/restart without touching peers
 # ===========================================================================
 
 
-class TestTraderRun(unittest.TestCase):
-    """Exercise every branch in UnifiedTrader.run() without real I/O."""
+def test_boot_registers_one_loop_per_strategy() -> None:
+    trader = _make_trader([_mk("a_paper"), _mk("b_paper"), _mk("c_paper")])
+    assert trader._loop_running("a_paper")
+    assert trader._loop_running("b_paper")
+    assert trader._loop_running("c_paper")
 
-    def setUp(self) -> None:
-        self.trader = _make_trader()
 
-    def test_run_market_closed_sleeps_60(self) -> None:
-        """All venues closed → sleep(60) + continue.
-        Second iteration raises KeyboardInterrupt to exit the loop."""
-        _install_venue(self.trader, [False, KeyboardInterrupt()])
-        with patch("quant.live.trader.time") as mock_time:
-            self.trader.run()
+def test_apply_update_adds_loop_without_restarting_others() -> None:
+    trader = _make_trader([_mk("keep_paper"), _mk("drop_paper")])
+    keep_version = trader._strategy_versions["keep_paper"]
 
-        mock_time.sleep.assert_any_call(60)
+    new_instance = _mk("add_paper")
+    with patch(
+        "quant.live.trader.load_strategies",
+        return_value=[_mk("keep_paper"), new_instance],
+    ):
+        trader._apply_config_update(
+            {
+                "strategies": [
+                    {"name": "keep", "config": {}},
+                    {"name": "add", "config": {}},
+                ]
+            }
+        )
 
-    def test_run_config_update_applied_when_poll_returns_cfg(self) -> None:
-        """poll() returning a config dict → _apply_config_update is called."""
-        new_cfg = {"strategies": []}
-        _install_venue(self.trader, [True, KeyboardInterrupt()])
-        with (
-            patch.object(self.trader.config_sync, "poll", return_value=new_cfg),
-            patch.object(self.trader, "_apply_config_update") as mock_apply,
-            patch("quant.live.trader.time"),
-        ):
-            self.trader.run()
+    assert trader._loop_running("add_paper")  # new loop started
+    assert "keep_paper" in {s.name for s in trader.strategies}
+    assert "drop_paper" not in {s.name for s in trader.strategies}
+    # The kept loop was NOT restarted by the add/remove.
+    assert trader._strategy_versions.get("keep_paper") == keep_version
+    assert trader._loop_running("keep_paper")
 
-        mock_apply.assert_called_once_with(new_cfg)
 
-    def test_run_no_strategies_is_a_noop_loop(self) -> None:
-        """No strategies → nothing dispatched; the closed-branch sleep still
-        lets the loop exit cleanly (no venues open with an empty basin)."""
-        self.trader.strategies = []
-        self.trader._strategies_by_venue = {}
-        with (
-            patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(self.trader, "process_strategy") as mock_ps,
-            patch("quant.live.trader.time") as mock_time,
-        ):
-            mock_time.sleep.side_effect = KeyboardInterrupt()
-            self.trader.run()
+def test_apply_update_removes_loop_without_restarting_others() -> None:
+    trader = _make_trader([_mk("live_paper"), _mk("drop_paper")])
+    live_version = trader._strategy_versions["live_paper"]
 
-        mock_ps.assert_not_called()
+    with patch("quant.live.trader.load_strategies", return_value=[]):
+        trader._apply_config_update({"strategies": [{"name": "live", "config": {}}]})
 
-    def test_run_strategies_executed_via_venues(self) -> None:
-        """With strategies on an open venue, process_strategy is dispatched."""
-        _install_venue(self.trader, [True, KeyboardInterrupt()])
-        with (
-            patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(self.trader, "process_strategy") as mock_ps,
-            patch("quant.live.trader.time"),
-        ):
-            self.trader.run()
+    assert not trader._loop_running("drop_paper")
+    assert trader._loop_running("live_paper")
+    assert trader._strategy_versions["live_paper"] == live_version
 
-        mock_ps.assert_called_once()
 
-    def test_run_exception_in_loop_logs_and_sleeps_60(self) -> None:
-        """Exception inside the try block → logs error + sleeps 60 seconds."""
-        _install_venue(self.trader, [RuntimeError("network down"), KeyboardInterrupt()])
-        with patch("quant.live.trader.time") as mock_time:
-            self.trader.run()
+def test_apply_update_override_restarts_only_changed_strategy() -> None:
+    """A kept strategy whose config changed is re-warmed (backfill invalidation)
+    via a loop restart; an unchanged peer keeps its loop version."""
+    trader = _make_trader([_mk("change_paper"), _mk("stable_paper")])
+    before_change = trader._strategy_versions["change_paper"]
+    stable_version = trader._strategy_versions["stable_paper"]
 
-        mock_time.sleep.assert_any_call(60)
+    with patch(
+        "quant.live.trader.load_strategies",
+        return_value=[_mk("change_paper"), _mk("stable_paper")],
+    ):
+        trader._apply_config_update(
+            {
+                "strategies": [
+                    {"name": "change", "config": {"STOP_LOSS_PERCENT": 0.10}},
+                    {"name": "stable", "config": {}},
+                ]
+            }
+        )
 
-    def test_run_future_exception_is_caught_per_future(self) -> None:
-        """Per-future try/except in run() catches and logs exceptions that
-        escape process_strategy (secondary safety net)."""
-        _install_venue(self.trader, [True, KeyboardInterrupt()])
-        mock_logger = MagicMock()
-        self.trader.logger = mock_logger
-        with (
-            patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(
-                self.trader,
-                "process_strategy",
-                side_effect=RuntimeError("strategy exploded"),
-            ),
-            patch("quant.live.trader.time"),
-        ):
-            self.trader.run()  # must not raise
+    # Changed strategy's backfilled spans are invalidated (version bumped).
+    assert trader._strategy_versions["change_paper"] > before_change
+    assert trader._loop_running("change_paper")
+    # Unchanged peer untouched.
+    assert trader._strategy_versions["stable_paper"] == stable_version
 
-        mock_logger.exception.assert_called()
+
+def test_removed_strategy_leaves_no_venue_bookkeeping() -> None:
+    trader = _make_trader([_mk("foo_paper")])
+    with patch("quant.live.trader.load_strategies", return_value=[]):
+        trader._apply_config_update({"strategies": []})
+    assert trader.strategies == []
+    assert not trader._loop_running("foo_paper")
+    assert "foo_paper" not in trader._strategy_versions
 
 
 # ===========================================================================
-# Monitor wiring (emit hook stubbed via conftest.mock_monitor)
+# Concurrency — per-strategy cursor/queue isolation (no shared mutable state)
 # ===========================================================================
 
 
-def test_trader_starts_monitor_and_wires_emit(mock_monitor):
-    """UnifiedTrader wires the optional emit hook into engines (no sidecar)."""
-    trader = _make_trader("CoreStrategy_paper")
+def test_n_strategies_share_a_venue_but_never_a_cursor() -> None:
+    """N strategies on one venue each own a distinct pub/sub queue and closed-bar
+    cursor (``_delivered_open``); the supervisor shares only the venue."""
+    stubs = [_mk(f"loop{i}_paper") for i in range(3)]
+    trader = _make_trader(stubs)
+    for s in stubs:
+        assert trader.venue_for[s.name].id == "alpaca"
 
-    assert trader._monitor_enabled is True
-    assert trader._monitor_emit is mock_monitor
-    engine = trader.engines["CoreStrategy_paper"]
-    assert engine._monitor_emit is mock_monitor
+    cursors = [id(s._delivered_open) for s in stubs]
+    queues = [id(s._queue) for s in stubs]
+    assert len(set(cursors)) == len(stubs), "each strategy owns a distinct cursor"
+    assert len(set(queues)) == len(stubs), "each strategy owns a distinct queue"
 
 
-def test_trader_run_emits_heartbeat(mock_monitor):
-    """Main loop emits a heartbeat each tick when the monitor is enabled."""
+def test_threads_run_n_strategies_on_one_venue_independently() -> None:
+    """N strategies share one venue yet run concurrently as independent
+    synchronous units: each ``decide``s from its own published frame, with no
+    shared cursor or mutable stream across the threads."""
+    import concurrent.futures
+    from datetime import timezone as _tz
+
+    from quant.order import make_order
+    from quant.portfolio import Portfolio, Side
+
+    class _PubVenue:
+        id = "alpaca"
+
+        def __init__(self) -> None:
+            self.execution_client = MagicMock()
+            self.data_source = MagicMock()
+
+        def is_open_at(self, now) -> bool:
+            return True
+
+        def allows_entry_at(self, now) -> bool:
+            return True
+
+        def reconstruct_portfolio(self, *, now):
+            return Portfolio(starting_equity=100_000)
+
+    class _PubStrat(_LoopStrat):
+        def fetch(self, now, venue) -> None:
+            closed = self.next_closed(self.feeds[0], now)
+            if closed is None:
+                return
+            start = closed - datetime.timedelta(days=3)
+            bars = venue.data_source.get_data(self.feeds[0], start, closed)
+            self.publish(self.feeds[0], bars, now=now)
+
+        def decide(self, data, portfolio) -> list:
+            bars = data if isinstance(data, object) else []
+            if not hasattr(bars, "empty") or bars.empty:
+                return []
+            return [make_order(self.instruments[0], Side.BUY, 1, strategy=self.name)]
+
+    venue = _PubVenue()
+    now = datetime.datetime(2024, 1, 2, 9, 30, tzinfo=datetime.UTC)
+    venue.data_source.get_data.return_value = SimpleNamespace(
+        empty=False, columns=["Close"]
+    )
+    stubs = [_PubStrat(f"t{i}_paper") for i in range(4)]
+    for s in stubs:
+        venue.execution_client.submit.return_value = None
+
+    def drive(s) -> int:
+        return len(asyncio.run(s.run(venue, [now])))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        counts = list(ex.map(drive, stubs))
+
+    # Each strategy's loop decided at least one frame independently.
+    assert all(c >= 1 for c in counts), f"all loops must decide: {counts}"
+
+
+def test_start_registers_each_loop_independently() -> None:
+    stubs = [_mk(f"s{i}_paper") for i in range(3)]
+    trader = _make_trader(stubs)
+    assert len([n for n in trader._stop_flags if trader._loop_running(n)]) == 3
+    # Distinct stop Events allow stopping one loop without touching others.
+    events = [trader._stop_flags[s.name] for s in stubs]
+    assert len({id(e) for e in events}) == 3
+
+
+# ===========================================================================
+# Monitor wiring — strategy-set cadence-lag / store-bounds series
+# ===========================================================================
+
+
+def test_trader_monitor_heartbeat_is_strategy_set(mock_monitor) -> None:
+    """Heartbeat is per-strategy cadence-lag/store-bounds, never a shared
+    per-minute wall-clock pace."""
     from tests.live.conftest import emitted_events
 
-    trader = _make_trader("CoreStrategy_paper")
-    _install_venue(trader, [True, KeyboardInterrupt()])
+    trader = _make_trader([_mk("CoreStrategy_paper")])
     mock_monitor.reset_mock()
+    now = datetime.datetime(2024, 1, 2, 9, 30, tzinfo=datetime.UTC)
 
-    with (
-        patch.object(trader.config_sync, "poll", return_value=None),
-        patch.object(trader, "process_strategy"),
-        patch("quant.live.trader.time"),
-    ):
-        trader.run()
+    trader._monitor_heartbeat(now)
 
-    heartbeats = emitted_events(mock_monitor, kind="heartbeat")
-    assert len(heartbeats) == 1
-    # Heartbeat carries the main-loop cycle drift series.
-    assert isinstance(heartbeats[0].get("main_loop_lag_ns"), int)
-
-    # Worker wrapper publishes dispatch jitter to the monitor plane.
-    from quant.core._utils import tick_dispatch_ns
-
-    captured: dict[str, int] = {}
-    trader_inst = _make_trader("CoreStrategy_paper")
-    trader_inst._monitor_emit = mock_monitor
-
-    def _fake_process_strategy(strategy, now):
-        captured["dispatch"] = tick_dispatch_ns()
-        return []
-
-    trader_inst.process_strategy = _fake_process_strategy
-    submit_ns = time.perf_counter_ns() - 7_000_000  # pretend 7 ms of queue wait
-    from quant.live.protocols import LiveStrategyProtocol
-
-    trader_inst._process_strategy_timed(
-        cast("LiveStrategyProtocol", object()),
-        datetime.datetime.now(datetime.UTC),
-        submit_ns,
-    )
-    assert captured["dispatch"] >= 7_000_000 - 1_000_000
-    assert tick_dispatch_ns() == 0, "wrapper must restore the contextvar"
+    beats = emitted_events(mock_monitor, kind="heartbeat")
+    assert len(beats) == 1
+    beat = beats[0]
+    assert beat["strategy"] == "CoreStrategy_paper"
+    assert isinstance(beat["cadence_lag_ns"], int)
+    assert isinstance(beat["store_bounds_ns"], int)
+    assert "main_loop_lag_ns" not in beat, "shared per-minute lag series is gone"
 
 
 # ===========================================================================
@@ -282,9 +336,6 @@ def test_trader_run_emits_heartbeat(mock_monitor):
 
 
 def test_first_poll_failure_logs_prominent_boot_error(tmp_path, caplog) -> None:
-    """A configured backend whose first poll yields no usable payload logs a
-    prominent boot ERROR naming the backend + payload problem.
-    """
     bad = tmp_path / "strategies_config.json"
     bad.write_text("{ this is not json", encoding="utf-8")
     with (
@@ -301,8 +352,8 @@ def test_first_poll_failure_logs_prominent_boot_error(tmp_path, caplog) -> None:
     assert trader.strategies == []
     messages = " | ".join(r.message for r in caplog.records)
     assert "BOOT" in messages
-    assert "file" in messages  # names the backend
-    assert "payload" in messages  # names the payload problem
+    assert "file" in messages
+    assert "payload" in messages
 
 
 if __name__ == "__main__":

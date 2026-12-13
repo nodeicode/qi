@@ -262,6 +262,40 @@ class StrategyBase:
         self._delivered_open[key] = closed
         return closed
 
+    # ── warm start (off the decision path) ───────────────────────────────
+    def backfill(self, venue: Venue, *, now: object | None = None) -> bool:
+        """Pre-warm the declared feeds' store off the decision path.
+
+        For each declared feed, reads the closed lookback window through the
+        venue's data source (``get_data(feed, start, end)``) so the first live
+        ``fetch`` after market open serves from the backfilled store instead
+        of running cold. Best-effort: a missing data source or a failed read
+        leaves the first run cold. Emits a ``WARMUP_TOTAL`` span (when a hook
+        is wired) and returns True if any feed warmed. The per-feed closed-bar
+        cursor is deliberately NOT advanced here, so the first due ``fetch``
+        still publishes its window fresh.
+        """
+        data_source = getattr(venue, "data_source", None)
+        get_data = getattr(data_source, "get_data", None)
+        if get_data is None:
+            return False
+        now_ts = _canonical_now(now) if now is not None else _utcnow()
+        lookback = int(getattr(self.config, "BARS_LOOKBACK_DAYS", 120))
+        event: dict[str, Any] = {"kind": "warmup", "warmed": False}
+        with Span(SpanName.WARMUP_TOTAL, emit=self._monitor_emit, event=event):
+            warmed = False
+            for feed in self.feeds:
+                end = closed_bar_asof(now_ts, feed.cadence)
+                start = end - pd.Timedelta(days=lookback)
+                try:
+                    get_data(feed, start, end)
+                    warmed = True
+                except Exception:
+                    # Best-effort: a failed warm read leaves the first run cold.
+                    self._log.exception("backfill failed for %s", feed.key())
+            event["warmed"] = warmed
+        return warmed
+
     # ── run: the whole pipeline ────────────────────────────────────────────
     async def run(
         self,

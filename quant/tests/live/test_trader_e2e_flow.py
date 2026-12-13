@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import unittest
 from dataclasses import dataclass, field
@@ -6,9 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument
-from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
@@ -26,7 +26,7 @@ _SPY = EquityInstrument(symbol="SPY", venue="alpaca")
 class _SeamExecutionClient:
     """A typed-``Order`` execution seam for the broker harness.
 
-    Routes the engine's real typed ``Order`` straight to the tracking broker
+    Routes the strategy's real typed ``Order`` straight to the tracking broker
     double (bypassing the MagicMock-stubbed alpaca request objects, whose
     fields are unintelligible)."""
 
@@ -107,27 +107,21 @@ class DummyConfig(BaseStrategyConfig):
     BASE_SLIPPAGE_FACTOR: float = 0.01
     DATA_DELAY: int = 0
 
-    instruments: list = field(
-        default_factory=lambda: [EquityInstrument(symbol="SPY", venue="alpaca")]
-    )
-    subscriptions: list = field(
-        default_factory=lambda: [
-            Subscription(
-                instrument=EquityInstrument(symbol="SPY", venue="alpaca"),
-                datatype=Datatype.BARS,
-                cadence="1m",
-            )
-        ]
+    instruments: list = field(default_factory=lambda: [_SPY])
+    feeds: list = field(
+        default_factory=lambda: [Feed(symbol="SPY", venue="alpaca", cadence="1m")]
     )
     venue: str = "alpaca"
 
 
-class DummyStrategy(Strategy, LiveStrategyProtocol):
+class DummyStrategy(Strategy):
     """Declarative live strategy: BUY when flat; exit when ``exit_on`` is set.
 
-    ``decide`` is the single author body — it sizes entries from the instrument
-    lot + the injected venue portfolio and evaluates the portfolio's open
-    positions for a manage-pass exit when ``exit_on`` is toggled.
+    ``fetch`` publishes the just-closed 1m window; ``decide`` sizes entries
+    from the instrument lot + the injected venue portfolio and evaluates the
+    portfolio's open positions for a manage-pass exit when ``exit_on`` is
+    toggled. Runs through ``StrategyBase.run`` (the same pipeline as backtest),
+    so an order reaching the broker here is the strategy-owned path live.
     """
 
     name = "DummyStrategy_paper"
@@ -137,15 +131,25 @@ class DummyStrategy(Strategy, LiveStrategyProtocol):
         self.name = name
         self.config = DummyConfig()
         self.instruments = list(self.config.instruments)
-        self.subscriptions = list(self.config.subscriptions)
+        self.feeds = list(self.config.feeds)
         self.env = "paper"
         self.client_name = "paper"
         self.exit_on = False
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
-        bars = events.bars("SPY")
-        if bars is None or bars.empty:
+    def fetch(self, now, venue) -> None:
+        data_source = getattr(venue, "data_source", None)
+        for feed in self.feeds:
+            closed = self.next_closed(feed, now)
+            if closed is None:
+                continue
+            start = closed - pd.Timedelta(days=3)
+            window = data_source.get_data(feed, start, closed)
+            self.publish(feed, window, now=now)
+
+    def decide(self, data, portfolio) -> list:
+        bars = data if isinstance(data, pd.DataFrame) else pd.DataFrame()
+        if bars.empty:
             return []
         close = float(bars["Close"].iloc[-1])
         out: list = []
@@ -195,9 +199,9 @@ def _stub_bars(now):
     return df
 
 
-def _build_trader(strategy: DummyStrategy) -> tuple[UnifiedTrader, _Broker, dict]:
+def _build_trader(strategy: DummyStrategy) -> tuple[UnifiedTrader, _Broker, object]:
     """Build a broker-backed trader + rewire the alpaca venue (broker account
-    + deterministic bars). Returns (trader, broker, mock_data_handler)."""
+    + deterministic bars). Returns (trader, broker, venue)."""
     broker = _Broker()
     mock_dh = MagicMock()
 
@@ -221,95 +225,100 @@ def _build_trader(strategy: DummyStrategy) -> tuple[UnifiedTrader, _Broker, dict
     trader.venues = {"alpaca": venue}
     trader.venue_for = {strategy.name: venue}
     trader._strategies_by_venue = {"alpaca": [strategy]}
-    return trader, broker, mock_dh
+    return trader, broker, venue
 
 
-def _fresh_portfolio(trader, now):
+def _drive(strategy, venue, now) -> None:
+    """Run one due delivery through the strategy-owned pipeline (live loop
+    unit) at *now* through *venue*."""
+    asyncio.run(strategy.run(venue, [now]))
+
+
+def _fresh_portfolio(venue, now):
     """Force a fresh broker-account reconstruction for *now* and return it
     (a mid-tick fill is visible only on the next reconstruction)."""
-    venue = trader.venues["alpaca"]
     venue.reconstruct_portfolio(now=now)
     return venue.portfolio
 
 
 class TestUnifiedTraderE2E(unittest.TestCase):
     def test_e2e_flow_equity(self) -> None:
-        """A declarative equity strategy runs through the live venue: the
-        author body's order reaches the broker and the venue-derived account
-        (broker source of truth) reflects the fill."""
+        """A declarative equity strategy runs the strategy-owned path through
+        the live venue: the author body's order reaches the broker and the
+        venue-derived account (broker source of truth) reflects the fill."""
         strategy = DummyStrategy()
-        trader, broker, mock_dh = _build_trader(strategy)
+        _trader, broker, venue = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        venue.data_source.get_data.return_value = _stub_bars(now)
 
-        trader.process_strategy(strategy, now)
+        _drive(strategy, venue, now)
 
         assert broker.submit_count == 1
         assert broker.positions.get("SPY", 0) > 0
         # The venue's account access reflects the broker position.
-        pf = _fresh_portfolio(trader, now)
+        pf = _fresh_portfolio(venue, now)
         assert len(pf.open_positions("DummyStrategy_paper")) == 1
 
     def test_manage_exit_flows_through_decide(self) -> None:
         """A manage-pass exit is decided in the author body, routed to the
         venue, and closes the broker position (venue account reflects it)."""
         strategy = DummyStrategy()
-        trader, broker, mock_dh = _build_trader(strategy)
+        _trader, broker, venue = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        venue.data_source.get_data.return_value = _stub_bars(now)
 
-        trader.process_strategy(strategy, now)  # entry
+        _drive(strategy, venue, now)  # entry
         assert broker.positions.get("SPY", 0) > 0
 
         # Toggle the manage exit and advance to the next due bar minute.
         strategy.exit_on = True
         now2 = now + datetime.timedelta(minutes=1)
-        mock_dh.get_data.return_value = _stub_bars(now2)
-        trader.process_strategy(strategy, now2)
+        venue.data_source.get_data.return_value = _stub_bars(now2)
+        _drive(strategy, venue, now2)
 
         assert broker.positions.get("SPY", 0) == 0  # broker-side closed
-        pf = _fresh_portfolio(trader, now2 + datetime.timedelta(minutes=1))
+        pf = _fresh_portfolio(venue, now2 + datetime.timedelta(minutes=1))
         assert pf.open_positions("DummyStrategy_paper") == []
 
 
 class TestCadenceScheduling(unittest.TestCase):
-    """Verify the reshaped path schedules by per-subscription cadence + dedup."""
+    """Verify the strategy-owned run path schedules by per-feed cadence + dedup."""
 
     def test_same_closed_bar_dedup_skips_second_call(self) -> None:
         """Two ticks within the same closed 1m bar only run the body once."""
         strategy = DummyStrategy()
-        trader, _broker, mock_dh = _build_trader(strategy)
+        _trader, _broker, venue = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        venue.data_source.get_data.return_value = _stub_bars(now)
         with patch.object(strategy, "decide", wraps=strategy.decide) as spy:
-            trader.process_strategy(strategy, now)
-            trader.process_strategy(strategy, now + datetime.timedelta(seconds=30))
+            _drive(strategy, venue, now)
+            _drive(strategy, venue, now + datetime.timedelta(seconds=30))
         assert spy.call_count == 1  # no-op on the repeated bar
 
     def test_new_closed_bar_runs_body_again(self) -> None:
         """A tick on the next closed bar runs the author body again."""
         strategy = DummyStrategy()
-        trader, _broker, mock_dh = _build_trader(strategy)
+        _trader, _broker, venue = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        venue.data_source.get_data.return_value = _stub_bars(now)
         with patch.object(strategy, "decide", wraps=strategy.decide) as spy:
-            trader.process_strategy(strategy, now)
-            trader.process_strategy(strategy, now + datetime.timedelta(minutes=1))
+            _drive(strategy, venue, now)
+            _drive(strategy, venue, now + datetime.timedelta(minutes=1))
         assert spy.call_count == 2
 
     def test_manage_exit_fires_on_due_bar(self) -> None:
-        """A manage-pass exit is decided once the subscription cadence advances
-        even though the entry gate no longer produces an order (position open)."""
+        """A manage-pass exit is decided once the feed cadence advances even
+        though the entry gate no longer produces an order (position open)."""
         strategy = DummyStrategy()
-        trader, broker, mock_dh = _build_trader(strategy)
+        _trader, broker, venue = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        venue.data_source.get_data.return_value = _stub_bars(now)
 
-        trader.process_strategy(strategy, now)  # entry
+        _drive(strategy, venue, now)  # entry
         assert broker.submit_count == 1
 
         strategy.exit_on = True
-        trader.process_strategy(strategy, now + datetime.timedelta(minutes=1))
+        _drive(strategy, venue, now + datetime.timedelta(minutes=1))
         assert broker.submit_count == 2  # the exit order reached the broker
         assert broker.positions.get("SPY", 0) == 0
 
