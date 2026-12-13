@@ -1,7 +1,9 @@
-"""Venue-port conformance suite (spec `venue`; D13; task 11.4).
+"""Venue-port conformance suite (spec `venue`; venue conformance).
 
 Runs the venue contract invariants against both roots: identity + session/calendar
-surface + the naive-UTC decision boundary. `BacktestVenue` passes by construction;
+surface + the naive-UTC decision boundary, plus the **order-execution contract**
+— the venue's execution client accepts a typed ``Order``, reports a ``Fill``, and
+the attached ``Portfolio`` records it. ``BacktestVenue`` passes by construction;
 a conforming custom venue passes and one missing the required surface fails loudly.
 """
 
@@ -11,7 +13,10 @@ from datetime import datetime
 
 import pandas as pd
 
-from quant.venue import BacktestVenue, to_utc_naive
+from quant.instruments import EquityInstrument
+from quant.order import make_order
+from quant.portfolio import Portfolio, Side
+from quant.venue import BacktestExecutionClient, BacktestVenue, to_utc_naive
 
 from ._conformance import ROOTS, run_against_roots
 
@@ -27,6 +32,25 @@ def conform(venue, root) -> None:
     assert to_utc_naive(datetime(2024, 6, 3, 15, 0)).tzinfo is None
     # Session resolution answers an open/closed decision without raising.
     venue.is_open_at(datetime(2024, 6, 3, 15, 0))
+
+    # ── order-execution contract ───────────────────────────────────────────
+    # The venue is the final order-execution authority: submit a typed Order
+    # through its execution client, get a Fill back, and the attached Portfolio
+    # records the open position. A conforming venue must accept an injected
+    # execution client and surface the fill through its account access.
+    pf = Portfolio(starting_equity=100_000.0)
+    instrument = EquityInstrument(symbol="SPY", venue=venue.id or "backtest")
+    client = BacktestExecutionClient(
+        portfolio=pf, price_source=lambda _o: 100.0, ticker="SPY"
+    )
+    venue.execution_client = client
+    fill = venue.execution_client.submit(
+        make_order(instrument, Side.BUY, 5, strategy="conformance")
+    )
+    assert fill is not None, f"{root.label}: an order must produce a Fill"
+    assert len(pf.open_positions("conformance")) == 1, (
+        f"{root.label}: the Fill must land in the Portfolio"
+    )
 
 
 # ── adapters ───────────────────────────────────────────────────────────────
