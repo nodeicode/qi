@@ -14,12 +14,12 @@ its session calendar and data source. It owns:
   the same ``Portfolio`` machinery the backtest venue uses, so the strategy
   reads live fills in the identical position schema (parity by construction).
 
-The shared ``TradingEngine.process_strategy`` loop drives ordering solely
-through :meth:`submit` (the typed-order seam); the legacy scheduling/gating
-duck surface (``should_run`` / ``data_end_dt`` / ``get_precomputed_signal`` /
+The strategy's ``StrategyBase.run`` loop drives ordering solely through
+:meth:`submit` (the typed-order seam); the legacy scheduling/gating duck
+surface (``should_run`` / ``data_end_dt`` / ``get_precomputed_signal`` /
 ``active_positions`` / ``enter`` / ``exit`` / lifecycle hooks / ``record_run``)
-is deleted with the engine phasing it served — the engine gates by per-feed
-cadence plus the venue's session calendar.
+was deleted with the engine — gating happens in ``run`` by the venue's
+session calendar and the strategy's own cadence.
 
 Failures surface as errors: a broker or reconciliation failure raises rather
 than being silently swallowed; only a *gated/rejected* order returns ``None``.

@@ -8,17 +8,12 @@ closed (e.g. holidays); with no calendar the venue is open during its hours.
 
 ``BacktestExecutionClient`` is this venue's execution client and the only
 backtest fill simulator. It owns the run ledger (active positions, trade log,
-running equity) and speaks two surfaces:
-
-* the typed-order seam — ``submit(order)`` simulates a fill from the closed
-  bar's tradable price (limit-crossing rules), and
-* the engine-facing duck surface the shared ``process_strategy`` loop drives
-  (``should_run`` / ``record_run`` / ``data_end_dt`` /
-  ``get_precomputed_signal`` / ``enter`` / ``exit`` / lifecycle hooks, plus
-  ``force_close_remaining`` for end-of-run), so fills price on closed
-  tradable bars, honor the entry/exit timing rules, and record into the same
-  ledger that ``Backtester.compute_equity_curve`` /
-  ``calculate_performance_metrics`` read.
+running equity) and speaks the typed-order seam — ``submit(order)`` simulates
+a fill from the closed bar's tradable price (limit-crossing rules), so fills
+price on closed tradable bars, honor the entry/exit timing rules, and record
+into the same ledger that ``Backtester.compute_equity_curve`` /
+``calculate_performance_metrics`` read. ``force_close_remaining`` closes
+positions still active at the end of the run.
 """
 
 from __future__ import annotations
