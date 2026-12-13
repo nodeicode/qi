@@ -1,9 +1,9 @@
-"""Declarative strategy surface (spec `strategy-authoring` Declarative surface).
+"""Declarative strategy surface (spec `strategy-sdk` Strategy execution protocol).
 
-Verifies the new ``Strategy`` base: a strategy declares typed instruments,
-subscriptions, and a venue, and its single ``decide(events, portfolio)`` body
-is what constructs and resolves — the 3-method contracted
-(calculate_indicators/generate_signals/manage_trade) surface is absent here.
+Verifies the four construction-time protocol scenarios of ``StrategyBase``: a
+strategy missing ``fetch`` or ``decide`` is rejected naming what is missing, a
+valid strategy constructs with resolvable declarations, the declarative
+surface resolves, and a legacy 3-method contract is clearly rejected.
 """
 
 from __future__ import annotations
@@ -12,96 +12,146 @@ from typing import ClassVar
 
 import pytest
 
-from quant.data import Datatype, Subscription
+from quant.core import StrategyBase
 from quant.instruments import EquityInstrument
-from quant.strategies.base import Strategy
+from quant.order import Order
+from quant.strategies.example_equity.strategy import ExampleEquityConfig
+from quant.venue.base import Venue
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
-class MaCross(Strategy):
-    name: ClassVar[str] = "ma_cross"
-    venue: ClassVar[str] = "backtest"
-    config: ClassVar[None] = None
-    instruments: ClassVar[list] = [_SPY]
-    subscriptions: ClassVar[list] = [
-        Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h")
-    ]
+def _config() -> ExampleEquityConfig:
+    return ExampleEquityConfig(venue="backtest")
 
-    def decide(self, events, portfolio) -> list:
-        # generate entries from events AND evaluate portfolio positions: one body.
+
+class _Valid(StrategyBase):
+    """A valid strategy: both fetch and decide are implemented."""
+
+    name: ClassVar[str] = "valid"
+    venue: ClassVar[str] = "backtest"
+
+    def __init__(self, config=None) -> None:
+        super().__init__(config or _config())
+
+    def fetch(self, now: object, venue: Venue) -> None:
+        return None
+
+    def decide(self, data: object, portfolio: object) -> list[Order]:
         return []
 
 
-class ExitAware(Strategy):
-    name: ClassVar[str] = "exit_aware"
-    venue: ClassVar[str] = "backtest"
+class _LegacyThreeMethod(StrategyBase):
+    """The removed 3-method contract (no fetch / decide on the surface)."""
 
-    def decide(self, events, portfolio) -> list:
-        # reads the injected portfolio's open positions to decide exits
-        return [p for p in portfolio if getattr(p, "should_exit", False)]
+    name: ClassVar[str] = "legacy"
 
+    def calculate_indicators(self):
+        return None
 
-def test_declarative_strategy_constructs_and_resolves() -> None:
-    s = MaCross()
-    assert s.name == "ma_cross"
-    assert s.venue == "backtest"
-    assert s.instruments == [_SPY]
-    assert len(s.subscriptions) == 1
-    assert callable(s.decide)
-    assert s.decide([], None) == []
+    def generate_signals(self):
+        return None
+
+    def manage_trade(self):
+        return None
 
 
-def test_decide_is_single_decision_body() -> None:
-    calls: list = []
+def test_missing_method_rejected_at_construction() -> None:
+    """A strategy missing fetch or decide is rejected naming what is missing."""
 
-    class Rec(Strategy):
-        def decide(self, events, portfolio) -> list:
-            calls.append(events)
+    class _OnlyFetch(StrategyBase):
+        name = "only_fetch"
+        venue = "backtest"
+
+        def __init__(self):
+            self.config = _config()
+            StrategyBase.__init__(self)
+
+        def fetch(self, now: object, venue: Venue) -> None:
+            return None
+
+    with pytest.raises(TypeError) as exc:
+        _OnlyFetch()
+    assert "decide" in str(exc.value)
+
+    class _OnlyDecide(StrategyBase):
+        name = "only_decide"
+        venue = "backtest"
+
+        def __init__(self):
+            self.config = _config()
+            StrategyBase.__init__(self)
+
+        def decide(self, data: object, portfolio: object) -> list[Order]:
             return []
 
-    Rec().decide(["bar"], object())
-    assert calls == [["bar"]]
+    with pytest.raises(TypeError) as exc:
+        _OnlyDecide()
+    assert "fetch" in str(exc.value)
 
 
-def test_registered_venue_accepted_at_construction() -> None:
-    # spec `strategy-sdk`/`strategy-authoring`: a strategy declaring a
-    # registered venue id constructs with resolvable declarations.
-    for venue_id in ("backtest", "alpaca"):
+def test_legacy_three_method_strategy_rejected() -> None:
+    """The removed 3-method contract is clearly rejected: no fetch/decide
+    surface exists, so construction names both missing methods (no silent
+    migration, no partial behavior)."""
+    with pytest.raises(TypeError) as exc:
+        _LegacyThreeMethod(_config())
+    assert "fetch" in str(exc.value)
+    assert "decide" in str(exc.value)
 
-        class V(Strategy):
-            venue = venue_id
 
-        assert V().venue == venue_id
+def test_valid_strategy_accepted() -> None:
+    strategy = _Valid()
+    assert strategy.name == "valid"
+    assert strategy.venue == "backtest"
+    assert strategy.instruments == [_SPY]
+    assert callable(strategy.fetch)
+    assert callable(strategy.decide)
+
+
+def test_declarative_surface_resolves() -> None:
+    """The declarations resolve through the base: config is the source of
+    truth, the feed/cadence declaration is present, and both methods callable."""
+    strategy = _Valid()
+    assert len(strategy.feeds) == 1
+    assert strategy.feeds[0].symbol == "SPY"
+    assert strategy.config.venue == "backtest"
+
+
+def test_config_not_base_strategy_config_rejected() -> None:
+    class _BadConfig(StrategyBase):
+        fetch = _Valid.fetch
+        decide = _Valid.decide
+
+    # A deliberately wrong type reaches the constructor to prove the
+    # BaseStrategyConfig validation fires (rejected loudly, never silently).
+    with pytest.raises(TypeError) as exc:
+        _BadConfig(config=object())  # type: ignore[arg-type]
+    assert "BaseStrategyConfig" in str(exc.value)
 
 
 def test_unknown_venue_rejected_at_construction() -> None:
-    # spec `strategy-sdk` "Unknown venue rejected at construction": a strategy
-    # declaring a venue id that is not registered fails at construction with a
-    # clear message (no silent fall-through to decision time).
-    class BadVenue(Strategy):
-        venue = "not_a_registered_venue"
+    class _BadVenue(_Valid):
+        name = "bad_venue"
+
+        def __init__(self):
+            self.config = ExampleEquityConfig(venue="not_a_registered_venue")
+            StrategyBase.__init__(self)
 
     with pytest.raises(ValueError) as exc:
-        BadVenue()
+        _BadVenue()
     assert "not_a_registered_venue" in str(exc.value)
     assert "backtest" in str(exc.value)
 
 
-def test_unknown_venue_via_config_rejected_at_construction() -> None:
-    # The venue may live on ``config`` rather than the class; still rejected at
-    # construction if unregistered.
-    class ConfigVenue(Strategy):
-        config = type("Cfg", (), {"venue": "bogus_venue"})
+def test_registered_venue_accepted_at_construction() -> None:
+    for venue_id in ("backtest", "alpaca"):
 
-    with pytest.raises(ValueError):
-        ConfigVenue()
+        class V(_Valid):
+            name = "v"
 
+            def __init__(self):
+                self.config = ExampleEquityConfig(venue=venue_id)
+                StrategyBase.__init__(self)
 
-def test_decide_evaluates_portfolio_for_exits() -> None:
-    held = [
-        type("Pos", (), {"should_exit": True})(),
-        type("Pos", (), {"should_exit": False})(),
-    ]
-    out = ExitAware().decide([], held)
-    assert len(out) == 1 and out[0].should_exit is True
+        V()

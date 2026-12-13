@@ -37,8 +37,9 @@ class SpanName(StrEnum):
     """
 
     # ── durations (how long work took) ───────────────────────────────────
-    # The declarative decision path measures the author body and its order
-    # submission, plus the loop/schedule cadence and warm-up.
+    # The strategy-owned decision path measures the strategy's data entry
+    # (fetch) and the author body, plus order submission and warm-up.
+    FETCH = "fetch"
     DECIDE = "decide"
     DECISION_SUBMIT = "decision_submit"
     TICK_ELAPSED = "tick_elapsed"

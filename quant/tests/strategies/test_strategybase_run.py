@@ -1,0 +1,215 @@
+"""StrategyBase.run pipeline (spec `decision-engine` One deterministic entry).
+
+Drives a minimal fetch/decide strategy through the strategy-owned run path
+with scripted frame feeds and asserts the three pipeline contracts: frame
+order is preserved, the venue session gates intraday frames (while
+daily-or-longer bars pass a closed session), and every returned ``Order`` is
+submitted to the venue's execution client; plus the pub/sub seam where one
+due ``fetch`` publishing two frames produces two ``decide`` calls and two
+decision-record entries.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+import pandas as pd
+
+from quant.core import Delivered, StrategyBase
+from quant.data import Feed
+from quant.order import Order, make_order
+from quant.portfolio import Side
+from quant.strategies.example_equity.strategy import ExampleEquityConfig
+from quant.venue import BacktestVenue
+from quant.venue.base import Venue
+
+_SPY = "SPY"
+_INTRADAY = Feed(symbol=_SPY, venue="backtest", cadence="15m")
+_DAILY = Feed(symbol=_SPY, venue="backtest", cadence="1d")
+
+# The backtest venue's default session is 13:30-20:00 UTC; 12:00 UTC is a
+# closed-market instant and 15:00 UTC an open-market instant.
+_CLOSED_NOW = pd.Timestamp("2024-01-02 12:00")
+_OPEN_NOW = pd.Timestamp("2024-01-02 15:00")
+
+
+@dataclass
+class _RecorderClient:
+    """Stands in for a venue execution client: records every submitted order."""
+
+    submitted: list = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        self.submitted = list(self.submitted or [])
+
+    def submit(self, order: object):
+        self.submitted.append(order)
+        return None
+
+
+def _venue() -> tuple[BacktestVenue, _RecorderClient]:
+    """A plain backtest venue (open 13:30-20:00 UTC) + a recording client."""
+    client = _RecorderClient()
+    venue = BacktestVenue(execution_client=client)
+    return venue, client
+
+
+def _config(venue: str = "backtest") -> ExampleEquityConfig:
+    return ExampleEquityConfig(venue=venue)
+
+
+def _frame(open_: float, close: float) -> pd.DataFrame:
+    idx = pd.DatetimeIndex(["2024-01-02 14:30", "2024-01-02 14:45"]).as_unit("us")
+    return pd.DataFrame(
+        {
+            "Open": [open_] * 2,
+            "High": [max(open_, close)] * 2,
+            "Low": [min(open_, close)] * 2,
+            "Close": [close] * 2,
+            "Volume": [1000.0] * 2,
+        },
+        index=idx,
+    )
+
+
+class _Minimal(StrategyBase):
+    """Records every dispatched frame; returns one market BUY order per body run."""
+
+    name = "minimal"
+
+    def __init__(self, config=None) -> None:
+        self.seen: list = []
+        super().__init__(config)
+
+    def fetch(self, now: object, venue: Venue) -> None:
+        # No-op: tests publish frames directly through the queue seam.
+        return None
+
+    def decide(self, data: object, portfolio: object) -> list[Order]:
+        self.seen.append(data)
+        return [
+            make_order(
+                self.config.instruments[0],
+                Side.BUY,
+                2,
+                strategy=self.name,
+            )
+        ]
+
+
+def _minimal() -> _Minimal:
+    return _Minimal(_config())
+
+
+class TestRunPipeline:
+    def test_scripted_frame_feed_preserves_order_and_submits_orders(self) -> None:
+        strategy = _minimal()
+        venue, client = _venue()
+
+        f1 = _frame(100.0, 102.0)
+        f2 = _frame(102.0, 104.0)
+        records = strategy.run_sync(
+            venue,
+            [
+                Delivered(_INTRADAY, f1, _OPEN_NOW),
+                Delivered(_INTRADAY, f2, _OPEN_NOW),
+            ],
+        )
+
+        # Frame order is exactly the published order; one record per frame.
+        assert len(strategy.seen) == 2
+        assert strategy.seen[0].equals(f1)
+        assert strategy.seen[1].equals(f2)
+        assert len(records) == 2
+        # One decide per frame → every returned order reached the venue as-is.
+        assert len(client.submitted) == 2
+        assert all(o.quantity == 2 for o in client.submitted)
+        assert all(o.side is Side.BUY for o in client.submitted)
+
+    def test_closed_session_gates_intraday_but_not_daily(self) -> None:
+        strategy = _minimal()
+        venue, client = _venue()
+
+        intraday = Delivered(_INTRADAY, _frame(100.0, 102.0), _CLOSED_NOW)
+        daily = Delivered(_DAILY, _frame(100.0, 102.0), _CLOSED_NOW)
+
+        records = strategy.run_sync(venue, [intraday, daily])
+
+        # The intraday frame ran no body at a closed market (no decide, no
+        # order, no record); the daily bar represents its whole session and
+        # dispatched normally.
+        assert len(strategy.seen) == 1 and strategy.seen[0].equals(daily.data)
+        assert len(records) == 1
+        assert records[0]["feed"] == list(_DAILY.key())
+        assert len(client.submitted) == 1
+
+    def test_open_session_dispatches_intraday(self) -> None:
+        strategy = _minimal()
+        venue, client = _venue()
+        records = strategy.run_sync(
+            venue, [Delivered(_INTRADAY, _frame(1.0, 2.0), _OPEN_NOW)]
+        )
+        assert len(records) == 1
+        assert len(strategy.seen) == 1
+        assert len(client.submitted) == 1
+
+    def test_execution_client_absent_reports_no_fill(self) -> None:
+        strategy = _minimal()
+        venue = BacktestVenue()  # no execution client wired
+        records = strategy.run_sync(
+            venue, [Delivered(_INTRADAY, _frame(1.0, 2.0), _OPEN_NOW)]
+        )
+        # The account falls back to a synthetic portfolio; the order is not
+        # submitted and the record reports no fill (never a fabricated one).
+        assert len(records) == 1
+        assert records[0]["fills"] == [None]
+
+
+class TestPubSubSeam:
+    def test_one_due_fetch_two_frames_two_decides_two_records(self) -> None:
+        """A single due ``fetch`` publishing two frames is consumed as two
+        ``decide`` calls with two decision-record entries."""
+
+        class _DoublePublisher(StrategyBase):
+            name = "double_publisher"
+
+            def __init__(self, config=None) -> None:
+                self.decide_calls: list = []
+                super().__init__(config)
+
+            def fetch(self, now: object, venue: Venue) -> None:
+                # One due run: this strategy publishes two frames for its feed.
+                for i in (1, 2):
+                    self.publish(_DAILY, _frame(float(i), float(i) + 1.0), now=now)
+
+            def decide(self, data: object, portfolio: object) -> list[Order]:
+                self.decide_calls.append(data)
+                return []
+
+        strategy = _DoublePublisher(_config())
+        venue, _client = _venue()
+
+        # run() with a one-stamp source performs one due run: fetch publishes
+        # two frames, the pipeline drains both, decide runs twice.
+        asyncio.run(strategy.run(venue, source=[_OPEN_NOW]))
+
+        assert len(strategy.decide_calls) == 2
+        assert len(strategy.records) == 2
+        # Both record entries carry the same due-run instant and feed key.
+        assert strategy.records[0]["now"] == "2024-01-02T15:00:00"
+        assert all(r["feed"] == list(_DAILY.key()) for r in strategy.records)
+
+    def test_pump_drains_published_frames_synchronously(self) -> None:
+        """The backtest seam: publish() then pump() processes the batch with no
+        event loop — the deterministic path group the replay host uses."""
+        strategy = _minimal()
+        venue, client = _venue()
+
+        f1 = _frame(100.0, 102.0)
+        strategy.publish(_INTRADAY, f1, now=_OPEN_NOW)
+        records = strategy.pump(venue)
+
+        assert len(strategy.seen) == 1 and strategy.seen[0].equals(f1)
+        assert len(records) == 1
+        assert len(client.submitted) == 1

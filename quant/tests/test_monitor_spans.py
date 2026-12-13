@@ -6,11 +6,11 @@ decorator wraps without masking exceptions; (d) the determinism guard — every
 ``SpanName`` maps into ``SPAN_KEYS`` and the latency-SLO rollup set
 ``SLO_SPAN_KEYS ⊆ SPAN_KEYS`` with exactly the two non-SLO spans excluded.
 
-The span set is the reshaped declarative path's set (``DECIDE`` /
-``DECISION_SUBMIT`` for the author body + its submission, the loop/latency
-series, and the off-path ``WARMUP_TOTAL``). The legacy spans the deleted
-signal/manage machinery timed (``RUN_SIGNALS`` / ``PROCESS_TICKER`` /
-``EXECUTION_DISPATCH`` and the fetch spans) are gone with those methods.
+The span set is the strategy-owned run path's set (``FETCH`` for the data
+entry publisher, ``DECIDE`` / ``DECISION_SUBMIT`` for the author body + its
+submission, the loop/latency series, and the off-path ``WARMUP_TOTAL``). The
+legacy spans the deleted signal/manage machinery timed (``RUN_SIGNALS`` /
+``PROCESS_TICKER`` / ``EXECUTION_DISPATCH``) are gone with those methods.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ def test_registry_is_exact_closed_set() -> None:
     assert (
         frozenset(
             {
+                "fetch_ns",
                 "decide_ns",
                 "decision_submit_ns",
                 "tick_elapsed_ns",

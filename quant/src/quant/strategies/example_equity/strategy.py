@@ -1,15 +1,16 @@
-"""example_equity — the public reference strategy (declarative, strategy-dataflow).
+"""example_equity — the public reference strategy (strategy-owned run).
 
 A deliberately simple moving-average crossover on the equity close. It exists
-to (a) make the engine/backtest/live pipeline runnable out-of-the-box without
-any private alpha, and (b) act as the canonical example for ``docs/
-extensibility.md`` (add-a-strategy recipe). It is **not** tuned for
-profitability — it is a harness, not an edge.
+to (a) make the strategy primitive runnable out-of-the-box without any private
+alpha, and (b) act as the canonical example for ``docs/extensibility.md``
+(add-a-strategy recipe). It is **not** tuned for profitability — it is a
+harness, not an edge.
 
-It is written against the declarative surface:
-declare the typed instrument, a ``bars`` feed (one ``(venue, symbol,
-datatype, cadence)`` identity), and a venue, then implement the single author
-body ``decide(events, portfolio)`` which BOTH evaluates the portfolio's open
+It is written against the ``StrategyBase`` surface: declare the typed
+instrument, a ``bars`` feed (one ``(venue, symbol, datatype, cadence)``
+identity), and a venue, then implement ``fetch(now, venue)`` (publish the
+closed windows at the strategy's own cadence) and the single author body
+``decide(data, portfolio)`` which BOTH evaluates the portfolio's open
 positions for exits and generates entries — both roles folded into the one
 author body. The MA windows stay the legacy 10/30 and the entry sizing keeps
 the ~0.95 buying-power fraction so the entry decision sequence reproduces the
@@ -21,18 +22,20 @@ never via ``CAPITAL_PER_TRADE``/``SIZING_STRATEGIES``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import cast
 
 import pandas as pd
 
+from quant.core import StrategyBase
 from quant.data import Feed
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
-from quant.strategies.base import Strategy
+from quant.portfolio.portfolio import _ReadOnlyPortfolio
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.venue.base import Venue
 
 _SYMBOL = "SPY"
 
@@ -96,33 +99,60 @@ class ExampleEquityConfig(BaseStrategyConfig):
     buying_power_fraction: float = 0.95
 
 
-class ExampleEquityStrategy(Strategy):
-    """Moving-average crossover on the equity close (declarative reference)."""
+class ExampleEquityStrategy(StrategyBase):
+    """Moving-average crossover on the equity close (reference strategy)."""
 
-    name: ClassVar[str] = "example_equity"
-    venue: ClassVar[str] = "backtest"
+    name: str = "example_equity"
+    venue: str = "backtest"
+    #: The config narrows in the author body, exposing the author windows.
+    config: ExampleEquityConfig
 
     def __init__(self, config: ExampleEquityConfig | None = None) -> None:
         self.config = config or ExampleEquityConfig()
-        # Mirror the declared config onto the instance/class surface the engine
-        # and data port read (instruments / feeds / venue).
-        self.instruments: list = list(self.config.instruments)
-        self.feeds: list = list(self.config.feeds)
-        self.venue: str = self.config.venue or "backtest"
-        super().__init__()  # validates the declared venue id at construction
+        super().__init__()  # validates config type, methods, and venue id
+
+    # ── data entry: publish closed windows at the strategy's own cadence ──
+    def fetch(self, now: object, venue: Venue) -> None:
+        """Publish the just-closed window of each declared feed (bar-aligned).
+
+        For every declared feed whose ``closed_bar_asof(now, cadence)``
+        advanced past the strategy's last delivered boundary, the settled
+        lookback window (the same span ``decide`` needs for its rolling MAs)
+        is read from the venue's data source and published into the delivery
+        queue. A cadence that closed nothing is not due — no publish, no-op.
+        """
+        data_source = getattr(venue, "data_source", None)
+        for feed in self.feeds:
+            closed = self.next_closed(feed, now)
+            if closed is None:
+                continue
+            start = closed - pd.Timedelta(
+                days=int(getattr(self.config, "BARS_LOOKBACK_DAYS", 120))
+            )
+            get_data = getattr(data_source, "get_data", None)
+            if get_data is None:
+                self._log.warning(
+                    "no data source on venue %s; cannot serve feed %s",
+                    getattr(venue, "id", venue),
+                    feed,
+                )
+                continue
+            window = get_data(feed, start, closed)
+            self.publish(feed, window, now=now)
 
     # ── author body ────────────────────────────────────────────────────────
-    def decide(self, events, portfolio) -> list[Order]:
+    def decide(self, data: object, portfolio: object) -> list[Order]:
         """Single decision body: exits for open positions, then entries.
 
-        ``events.bars(_SYMBOL)`` is the closed adjusted Close series for the
-        1h feed (an empty frame when the symbol is not due this tick — never
-        ``None``); ``portfolio`` is the injected read-only portfolio holding
-        this strategy's open positions. Returns a list of typed ``Order``
-        objects only — an exit/reduce is an opposite-side ``Order`` sized by
-        the author from the open position, with the reason on ``tag``.
+        ``data`` is the published closed adjusted bars window for the 1h feed
+        (empty when nothing was delivered — never ``None``); ``portfolio`` is
+        the injected read-only portfolio holding this strategy's open
+        positions. Returns a list of typed ``Order`` objects only — an
+        exit/reduce is an opposite-side ``Order`` sized by the author from
+        the open position, with the reason on ``tag``.
         """
-        bars = events.bars(_SYMBOL)
+        account = cast("_ReadOnlyPortfolio", portfolio)
+        bars = data if isinstance(data, pd.DataFrame) else pd.DataFrame()
         if bars.empty:
             return []
         close = bars["Close"]
@@ -135,7 +165,7 @@ class ExampleEquityStrategy(Strategy):
         out: list = []
 
         # Manage pass — evaluate the portfolio's open positions for exits.
-        for pos in portfolio.open_positions(self.name):
+        for pos in account.open_positions(self.name):
             if not (
                 exit_risk_hit(pos, self.config, spot=last_close, at=at)
                 or _crossed(fast, slow, down=True)
@@ -151,11 +181,11 @@ class ExampleEquityStrategy(Strategy):
         # Signal pass — generate entries from the due bars, sized on the lot.
         if (
             _crossed(fast, slow, down=False)
-            and len(portfolio.open_positions(self.name))
+            and len(account.open_positions(self.name))
             < self.config.MAX_CONCURRENT_POSITIONS
         ):
             qty = size_equity_lot(
-                portfolio,
+                account,
                 last_close,
                 instrument=instrument,
                 buying_power_fraction=self.config.buying_power_fraction,
