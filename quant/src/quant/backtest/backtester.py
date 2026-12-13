@@ -4,10 +4,10 @@ Unified Backtester — environment adapter over the backtest venue.
 
 Architecture (declarative, strategy-dataflow):
 
-  1. **Data prefetch** — each declared ``(instrument, datatype, cadence)``
-     subscription is fetched once upfront via ``_prefetch_data`` and seeded
-     into a per-run ``BacktestDataHandler`` (replay, no re-parse per bar).
-  2. **Per-bar loop** — the union of the subscriptions' closed-bar timestamps
+  1. **Data prefetch** — each declared feed (one ``(venue, symbol, datatype,
+     cadence)`` identity) is fetched once upfront via ``_prefetch_data`` and
+     seeded into a per-run ``BacktestDataHandler`` (replay, no re-parse per bar).
+  2. **Per-bar loop** — the union of the feeds' closed-bar timestamps
      drives ``engine.process_strategy(strategy, now, venue)`` per tick: the
      engine serves closed bars from the seeded handler, drives the author body
      ``decide``, and submits typed orders to the backtest venue's execution
@@ -37,7 +37,7 @@ import pandas as pd
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
 from quant.core.engine import TradingEngine
-from quant.data.subscription import Subscription
+from quant.data._shapes import Feed
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
     BacktestExecutionClient,
@@ -125,15 +125,15 @@ class Backtester(BaseBacktester):
         # Simulation state.
         self._running_equity: float = float(self.initial_capital)
 
-        # Per-run data handler: seeded once with the subscription replay
+        # Per-run data handler: seeded once with the feed replay
         # buffers, then serves window slices with no re-parse per bar.
         self.engine = TradingEngine(self.strategy, self.data_handler)
 
         # Raw 1h manage frame the execution client prices fills from (tradable).
         self._df_manage: pd.DataFrame = pd.DataFrame()
-        # ``(Subscription, frame)`` pairs fed by ``_prefetch_data`` and seeded
+        # ``(Feed, frame)`` pairs fed by ``_prefetch_data`` and seeded
         # into the per-run data handler in ``_simulate``.
-        self._sub_frames: list[tuple[Subscription, pd.DataFrame]] = []
+        self._feed_frames: list[tuple[Feed, pd.DataFrame]] = []
 
     # ==================================================================
     # Public API
@@ -155,36 +155,36 @@ class Backtester(BaseBacktester):
     # Declared surface resolution
     # ==================================================================
 
-    def _resolve_subscriptions(self) -> list[Subscription]:
+    def _resolve_feeds(self) -> list[Feed]:
         config = getattr(self.strategy, "config", None)
-        subs = list(getattr(config, "subscriptions", None) or [])
-        if not subs:
-            subs = list(getattr(self.strategy, "subscriptions", None) or [])
-        return [s for s in subs if isinstance(s, Subscription)]
+        feeds = list(getattr(config, "feeds", None) or [])
+        if not feeds:
+            feeds = list(getattr(self.strategy, "feeds", None) or [])
+        return [f for f in feeds if isinstance(f, Feed)]
 
     # ==================================================================
     # Data preparation — mirrors the live data source, per subscription
     # ==================================================================
 
     def _prefetch_data(self) -> None:
-        """Fetch each declared subscription's window once (no re-parse per bar).
+        """Fetch each declared feed's window once (no re-parse per bar).
 
         The signal cadence's bars also seed the raw manage frame the execution
         client prices tradable-space fills from.
         """
-        subs = self._resolve_subscriptions()
+        feeds = self._resolve_feeds()
         preload_start = (
             pd.Timestamp(self.start_date) - pd.Timedelta(days=self.config.PRE_LOAD_DAYS)
         ).isoformat()
-        for sub in subs:
-            frame = self._fulfill(sub, preload_start, self.end_date)
-            self._sub_frames.append((sub, frame))
-        # Tradable-space manage frame is the signal subscription's own bars (the
-        # execution client prices raw fills from it). No subscription -> nothing
+        for feed in feeds:
+            frame = self._fulfill(feed, preload_start, self.end_date)
+            self._feed_frames.append((feed, frame))
+        # Tradable-space manage frame is the signal feed's own bars (the
+        # execution client prices raw fills from it). No feed -> nothing
         # to trade -> an empty manage frame.
         self._df_manage = (
-            self.data_handler.get_data(subs[0], preload_start, self.end_date)
-            if subs
+            self.data_handler.get_data(feeds[0], preload_start, self.end_date)
+            if feeds
             else pd.DataFrame()
         )
         if self._df_manage is not None and not self._df_manage.empty:
@@ -192,9 +192,9 @@ class Backtester(BaseBacktester):
         elif self._df_manage is None:
             self._df_manage = pd.DataFrame()
 
-    def _fulfill(self, sub: Subscription, start: str, end: str) -> pd.DataFrame:
-        """Fulfill one subscription over ``[start, end]`` on the injected handler."""
-        frame = self.data_handler.get_data(sub, start, end)
+    def _fulfill(self, feed: Feed, start: str, end: str) -> pd.DataFrame:
+        """Fulfill one feed over ``[start, end]`` on the injected handler."""
+        frame = self.data_handler.get_data(feed, start, end)
         if frame is None:
             return pd.DataFrame()
         return frame.sort_index()
@@ -221,15 +221,15 @@ class Backtester(BaseBacktester):
         return client
 
     def _timeline(self) -> list[pd.Timestamp]:
-        """Sorted union of closed-bar timestamps (>= run start) across subscriptions.
+        """Sorted union of closed-bar timestamps (>= run start) across feeds.
 
-        This is the cadence the per-bar loop iterates; the engine's per-subscription
-        cadence gate then decides which subscriptions are due on each tick, so a
+        This is the cadence the per-bar loop iterates; the engine's per-feed
+        cadence gate then decides which feeds are due on each tick, so a
         manage-resolution tick between signal bars simply skips the signal work.
         """
         start = pd.Timestamp(self.start_date)
         stamps: set[pd.Timestamp] = set()
-        for _sub, frame in self._sub_frames:
+        for _feed, frame in self._feed_frames:
             if frame is None or frame.empty:
                 continue
             for idx in frame.index:
@@ -251,10 +251,10 @@ class Backtester(BaseBacktester):
             signal_interval="",
             manage_interval="",
         )
-        # Replay the pre-fetched subscription buffers (fed once in
+        # Replay the pre-fetched feed buffers (fed once in
         # ``_prefetch_data``) so the engine window reads them with no re-parse.
-        for sub, frame in self._sub_frames:
-            data_handler.seed(sub, frame)
+        for feed, frame in self._feed_frames:
+            data_handler.seed(feed, frame)
         self.engine.data_handler = data_handler
         self._venue.data_source = data_handler
         execution_client = self._build_execution_client()

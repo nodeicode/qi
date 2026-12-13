@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import pandas as pd
 
 if TYPE_CHECKING:
-    from quant.data.subscription import Subscription
+    from quant.data._shapes import Feed
     from quant.order import Order
     from quant.portfolio import Portfolio
     from quant.portfolio.base import Fill
@@ -37,11 +37,11 @@ FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15
 class DataSourceProtocol(Protocol):
     """The single data seam both the venue's source and a strategy's handler share.
 
-    Fulfills a typed ``(instrument, datatype, cadence)`` subscription over
-    ``[start, end]`` with the canonical ``BARS_COLUMNS`` bar shape on both the
-    backtest and live roots. ``adjustment`` selects the equity-bar space
+    Fulfills a ``feed`` (one ``(venue, symbol, datatype, cadence)`` identity)
+    over ``[start, end]`` with the canonical ``BARS_COLUMNS`` bar shape on both
+    the backtest and live roots. ``adjustment`` selects the equity-bar space
     (``"all"`` adjusted / ``"raw"``); handlers for instruments without
-    adjustments accept and ignore it; unsupported datatypes raise. extender
+    adjustments accept and ignore it; unsupported datatypes raise. A source
     implements one method and there is no ticker-based spelling to guess
     between. This is also re-exported by the engine as
     :class:`quant.core.protocols.DataHandlerProtocol`.
@@ -49,7 +49,7 @@ class DataSourceProtocol(Protocol):
 
     def get_data(
         self,
-        subscription: Subscription,
+        feed: Feed,
         start: str | pd.Timestamp,
         end: str | pd.Timestamp,
         *,

@@ -7,14 +7,15 @@ extensibility.md`` (add-a-strategy recipe). It is **not** tuned for
 profitability — it is a harness, not an edge.
 
 It is written against the declarative surface:
-declare the typed instrument, a ``bars`` subscription, and a venue, then
-implement the single author body ``decide(events, portfolio)`` which BOTH
-evaluates the portfolio's open positions for exits and generates entries —
-both roles folded into the one author body. The MA windows stay the legacy 10/30 and the
-entry sizing keeps the ~0.95 buying-power fraction so the entry decision
-sequence reproduces the pre-change reference over the same synthetic fixture —
-now sized on the instrument (lot/price precision) against the injected,
-read-only portfolio, never via ``CAPITAL_PER_TRADE``/``SIZING_STRATEGIES``.
+declare the typed instrument, a ``bars`` feed (one ``(venue, symbol,
+datatype, cadence)`` identity), and a venue, then implement the single author
+body ``decide(events, portfolio)`` which BOTH evaluates the portfolio's open
+positions for exits and generates entries — both roles folded into the one
+author body. The MA windows stay the legacy 10/30 and the entry sizing keeps
+the ~0.95 buying-power fraction so the entry decision sequence reproduces the
+pre-change reference over the same synthetic fixture — now sized on the
+instrument (lot/price precision) against the injected, read-only portfolio,
+never via ``CAPITAL_PER_TRADE``/``SIZING_STRATEGIES``.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from typing import ClassVar
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
@@ -46,21 +47,18 @@ def _equity_instrument() -> EquityInstrument:
     )
 
 
-def _bars_subscription() -> Subscription:
-    """The strategy's single ``(SPY, BARS, "1h")`` bars subscription."""
-    return Subscription(
-        instrument=_equity_instrument(),
-        datatype=Datatype.BARS,
-        cadence="1h",
-    )
+def _bars_feed() -> Feed:
+    """The strategy's single ``(SPY, "bars", "1h")`` bars feed."""
+    inst = _equity_instrument()
+    return Feed(symbol=inst.symbol, venue=inst.venue, cadence="1h")
 
 
 def _default_instruments():
     return [_equity_instrument()]
 
 
-def _default_subscriptions():
-    return [_bars_subscription()]
+def _default_feeds():
+    return [_bars_feed()]
 
 
 @dataclass
@@ -89,7 +87,7 @@ class ExampleEquityConfig(BaseStrategyConfig):
 
     # --- Declarative declarations (config is the source of truth) ---
     instruments: list = field(default_factory=_default_instruments)
-    subscriptions: list = field(default_factory=_default_subscriptions)
+    feeds: list = field(default_factory=_default_feeds)
     venue: str = "backtest"
 
     # --- Author windows / sizing ---
@@ -107,9 +105,9 @@ class ExampleEquityStrategy(Strategy):
     def __init__(self, config: ExampleEquityConfig | None = None) -> None:
         self.config = config or ExampleEquityConfig()
         # Mirror the declared config onto the instance/class surface the engine
-        # and data port read (instruments / subscriptions / venue).
+        # and data port read (instruments / feeds / venue).
         self.instruments: list = list(self.config.instruments)
-        self.subscriptions: list = list(self.config.subscriptions)
+        self.feeds: list = list(self.config.feeds)
         self.venue: str = self.config.venue or "backtest"
         super().__init__()  # validates the declared venue id at construction
 
@@ -118,11 +116,11 @@ class ExampleEquityStrategy(Strategy):
         """Single decision body: exits for open positions, then entries.
 
         ``events.bars(_SYMBOL)`` is the closed adjusted Close series for the
-        1h subscription (an empty frame when the symbol is not due this tick —
-        never ``None``); ``portfolio`` is the injected read-only portfolio
-        holding this strategy's open positions. Returns a list of typed
-        ``Order`` objects only — an exit/reduce is an opposite-side ``Order``
-        sized by the author from the open position, with the reason on ``tag``.
+        1h feed (an empty frame when the symbol is not due this tick — never
+        ``None``); ``portfolio`` is the injected read-only portfolio holding
+        this strategy's open positions. Returns a list of typed ``Order``
+        objects only — an exit/reduce is an opposite-side ``Order`` sized by
+        the author from the open position, with the reason on ``tag``.
         """
         bars = events.bars(_SYMBOL)
         if bars.empty:

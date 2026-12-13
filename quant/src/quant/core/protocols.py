@@ -27,18 +27,18 @@ __all__ = [
 class StrategyProtocol(Protocol):
     """Declarative strategy surface.
 
-    A strategy declares its typed instruments, data subscriptions, and venue,
-    then implements a single author body ``decide(events, portfolio)`` that
-    BOTH generates entries and evaluates the portfolio's existing open
-    positions for exits. It returns typed ``Order`` items only — no signal
-    strings or 3-method contracted ``calculate_indicators`` /
+    A strategy declares its typed instruments, data feeds (bars at a cadence),
+    and venue, then implements a single author body ``decide(events,
+    portfolio)`` that BOTH generates entries and evaluates the portfolio's
+    existing open positions for exits. It returns typed ``Order`` items only —
+    no signal strings or 3-method contracted ``calculate_indicators`` /
     ``generate_signals`` / ``manage_trade`` surface appears here.
     """
 
     name: str
     config: BaseStrategyConfig
     instruments: list[Any]
-    subscriptions: list[Any]
+    feeds: list[Any]
     venue: str
 
     # ``events`` and ``portfolio`` are the engine-injected author surfaces; a
@@ -48,8 +48,8 @@ class StrategyProtocol(Protocol):
         raise NotImplementedError
 
 
-# The strategy-facing ``DataHandlerProtocol`` is the same get_data(subscription,
-# ...) surface as the venue's ``DataSourceProtocol``. It is defined once in the
+# The strategy-facing ``DataHandlerProtocol`` is the same get_data(feed, ...)
+# surface as the venue's ``DataSourceProtocol``. It is defined once in the
 # venue primitive (the engine already depends on venue, never the reverse); this
 # re-export keeps the core name for existing consumers with one definition.
 

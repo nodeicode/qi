@@ -17,18 +17,12 @@ from quant.data._registry import (
     get_datasource,
     register_datasource,
 )
-from quant.data.subscription import (
-    BARS_COLUMNS,
-    Datatype,
-    Subscription,
-    normalize_bars_frame,
-)
+from quant.data._shapes import BARS_COLUMNS, Feed, normalize_bars_frame
 from quant.data.synthetic_data_handler import SyntheticDataHandler
 
 __all__ = [
     "BARS_COLUMNS",
-    "Datatype",
-    "Subscription",
+    "Feed",
     "SyntheticDataHandler",
     "datasource_offers",
     "find_sources",

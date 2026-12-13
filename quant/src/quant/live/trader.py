@@ -44,7 +44,7 @@ from quant.data.data_handler import AlpacaDataHandler
 # Imports
 # -----------------------------------------------------------------------------
 from quant.live.protocols import LiveStrategyProtocol
-from quant.live.strategy_loader import declared_subscriptions, load_strategies
+from quant.live.strategy_loader import declared_feeds, load_strategies
 from quant.live.utils import resolve_env, setup_logging
 from quant.observability import Span, SpanName
 from quant.venue import AlpacaVenue, venue_by_name
@@ -290,13 +290,13 @@ class UnifiedTrader:
         }
         return venues, venue_for, grouped
 
-    def _venue_subscriptions(self, venue) -> list:
-        """Union of subscriptions for the strategies served by *venue*."""
+    def _venue_feeds(self, venue) -> list:
+        """Union of feeds for the strategies served by *venue*."""
         return [
-            sub
+            feed
             for s in self.strategies
             if _strategy_venue_id(s) == getattr(venue, "id", venue)
-            for sub in declared_subscriptions(s)
+            for feed in declared_feeds(s)
         ]
 
     def _reconcile_streams(self) -> None:
@@ -307,7 +307,7 @@ class UnifiedTrader:
             if not callable(reconcile):
                 continue
             try:
-                reconcile(subscriptions=self._venue_subscriptions(venue))
+                reconcile(feeds=self._venue_feeds(venue))
             except Exception as e:  # pragma: no cover - defensive
                 self.logger.warning(
                     "bar stream reconcile failed for %s: %s", venue.id, e

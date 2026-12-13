@@ -19,7 +19,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
-from quant.data.subscription import Datatype, Subscription
+from quant.data._shapes import Feed
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
 from quant.utils.time import (
     _ET,
@@ -149,9 +149,10 @@ class AlpacaDataHandler:
         self.rate_limit_per_min = rate_limit_per_min
         self.request_timestamps = deque()
 
-        # In-memory live bar store (read fast path). Keyed by (ticker, interval, adjustment).
-        # Sole writer: BarWorker's thread when a stream is running, else the caller in
-        # tests — readers only snapshot-slice (GIL-atomic), never mutate.
+        # In-memory live bar store (read fast path): a bounded ring per feed
+        # (see ``MemBarsAggregator``). Sole writer: BarWorker's thread when a
+        # stream is running, else the caller in tests — readers only
+        # snapshot-slice settled rows, never mutate.
         self._bars = MemBarsAggregator()
         self._bar_worker: BarWorker | None = None
         self._bar_source: BarSource | None = None
@@ -164,15 +165,17 @@ class AlpacaDataHandler:
         # target for `reconcile_streams`, so an unchanged basket is a no-op.
         self._active_bar_stream: tuple[tuple[str, ...], str | None] | None = None
 
-    def seed_mem_bars(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
-        """Seed one adjustment key from a REST frame (warmup hook). Off the decision
-        path. Applied by the worker thread when a stream is running (single writer),
-        synchronously otherwise (tests)."""
+    def seed_mem_bars(
+        self, feed: Feed, frame, seed_end=None, *, adjustment="all"
+    ) -> None:
+        """Seed one feed's store from a REST frame (warmup/backfill hook). Off the
+        decision path. Applied by the worker thread when a stream is running
+        (single writer), synchronously otherwise (tests)."""
         frame = frame.copy()
         if self._bar_worker is not None:
-            self._bar_worker.request_seed(ticker, interval, adjustment, frame, seed_end)
+            self._bar_worker.request_seed(feed, frame, seed_end, adjustment=adjustment)
         else:
-            self._bars.seed(ticker, interval, adjustment, frame, seed_end)
+            self._bars.seed(feed, frame, seed_end, adjustment=adjustment)
 
     def start_bar_stream(
         self,
@@ -262,6 +265,7 @@ class AlpacaDataHandler:
         if s0 >= cov0:
             return cov0
         key = (ticker, interval, adjustment)
+        feed = Feed(symbol=ticker, cadence=interval)
         with self._mem_head_lock:
             seen, healed = self._mem_head_cache.get(key, (None, False))
             if seen == cov0 and healed:
@@ -285,16 +289,16 @@ class AlpacaDataHandler:
             if self._bar_worker is not None and hasattr(
                 self._bar_worker, "request_merge"
             ):
-                self._bar_worker.request_merge(ticker, interval, adjustment, disk_head)
+                self._bar_worker.request_merge(feed, disk_head, adjustment=adjustment)
                 deadline = time.perf_counter() + self._MEM_HEAD_MERGE_WAIT_S
                 while time.perf_counter() < deadline:
                     time.sleep(0.001)
-                    _cov0b, _ = self._bars.coverage(key)
+                    _cov0b, _ = self._bars.coverage(feed, adjustment)
                     if _cov0b is not None and _cov0b <= s0:
                         break
             else:
-                self._bars.merge(ticker, interval, adjustment, disk_head)
-        cov0b, _ = self._bars.coverage(key)
+                self._bars.merge(feed, disk_head, adjustment=adjustment)
+        cov0b, _ = self._bars.coverage(feed, adjustment)
         with self._mem_head_lock:
             self._mem_head_cache[key] = (cov0b if cov0b is not None else cov0, True)
         if disk_had_head and (cov0b is None or cov0b == cov0):
@@ -312,19 +316,20 @@ class AlpacaDataHandler:
             self._bar_worker.stop()
             self._bar_worker = None
 
-    def reconcile_streams(self, subscriptions: list[Subscription]) -> None:
-        """Keep the live delayed-SIP stream aligned with the declared subscription union.
+    def reconcile_streams(self, feeds: list[Feed]) -> None:
+        """Keep the live delayed-SIP stream aligned with the declared feed union.
 
         The data source owns its stream lifecycle: it derives the
-        ``(tickers, interval)`` basket from the subscription union, diffs it
-        against the active stream, and restarts only when the basket actually
-        changed — so N strategies on the same symbol+cadence share one stream
-        and an unchanged basket is a no-op. Best-effort: a failed start leaves
-        the REST/cache path authoritative; new-ticker seeds land at the next
-        warmup.
+        ``(tickers, interval)`` basket from the strategy feed declarations,
+        diffs it against the active stream, and restarts only when the basket
+        actually changed — so N strategies on the same symbol+cadence share one
+        stream and an unchanged basket is a no-op. Best-effort: a failed start
+        leaves the REST/cache path authoritative; new-ticker seeds land at the
+        next warmup. Streams are warm/backfill producers into the bounded
+        per-feed store only; they never fulfill decision reads directly.
         """
-        tickers = sorted({str(sub.instrument.symbol).upper() for sub in subscriptions})
-        intervals = sorted({str(sub.cadence).lower() for sub in subscriptions})
+        tickers = sorted({str(f.symbol).upper() for f in feeds})
+        intervals = sorted({str(f.cadence).lower() for f in feeds})
         supported = [i for i in intervals if i in self._STREAM_INTERVALS]
         interval = supported[0] if supported else None
         desired = (tuple(tickers), interval)
@@ -713,9 +718,9 @@ class AlpacaDataHandler:
             and adjustment in ("all", "raw")
             and interval in self._INTRADAY_INTERVALS
         ):
-            _key = (ticker, interval, adjustment)
-            if self._bars.has(_key):
-                _cov0, _cov1 = self._bars.coverage(_key)
+            _feed = Feed(symbol=ticker, cadence=interval)
+            if self._bars.has(_feed, adjustment):
+                _cov0, _cov1 = self._bars.coverage(_feed, adjustment)
                 assert _cov0 is not None and _cov1 is not None  # has() above
                 s0 = start_dt.tz_localize(None) if start_dt.tz is not None else start_dt
                 s1 = end_dt.tz_localize(None) if end_dt.tz is not None else end_dt
@@ -734,7 +739,7 @@ class AlpacaDataHandler:
                         ticker, interval, adjustment, s0, _cov0
                     )
                     if _head is not None and _head <= s1:
-                        _out = self._bars.window(_key, _head, s1)
+                        _out = self._bars.window(_feed, _head, s1, adjustment)
                         if _out is not None and not _out.empty:
                             self.logger.debug(
                                 "MemBars hit %s (%s, %s): %d rows in [%s, %s]",
@@ -759,7 +764,7 @@ class AlpacaDataHandler:
                         else None
                     )
                     while time.perf_counter() < _deadline:
-                        _cov0, _cov1 = self._bars.coverage(_key)
+                        _cov0, _cov1 = self._bars.coverage(_feed, adjustment)
                         if _cov0 is None or _cov1 is None:
                             break
                         if _needed <= _cov1 and s0 <= _cov1:
@@ -767,7 +772,7 @@ class AlpacaDataHandler:
                                 ticker, interval, adjustment, s0, _cov0
                             )
                             if _head is not None and _head <= s1:
-                                _out = self._bars.window(_key, _head, s1)
+                                _out = self._bars.window(_feed, _head, s1, adjustment)
                                 if _out is not None and not _out.empty:
                                     self.logger.debug(
                                         "MemBars hit (edge wait) %s (%s, %s): %d rows",
@@ -990,29 +995,28 @@ class AlpacaDataHandler:
 
     def get_data(
         self,
-        subscription: Subscription,
+        feed: Feed,
         start,
         end,
         *,
         use_cache: bool = True,
         adjustment: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription for ``[start, end]``.
+        """Fulfill a feed's ``[start, end]`` window — the lean port read.
 
-        Routes the subscription's instrument symbol and cadence into the
-        existing live fetch/cache path so a ``bars`` subscription and the
-        engine's ``get_historical_data`` path share one source of truth with
-        the same canonical column shape.
+        The port re-keys the deleted subscription surface on a ``feed``
+        identity: the feed's symbol and cadence route into the existing live
+        ``get_historical_data`` cache/REST engine, which serves the window
+        from the bounded per-feed in-memory store when the store covers it and
+        falls back to cache/REST (logging the miss) when it does not.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"AlpacaDataHandler ships bars only, got {subscription.datatype}"
-            )
+        if feed.datatype != "bars":
+            raise ValueError(f"AlpacaDataHandler ships bars only, got {feed.datatype}")
         return self.get_historical_data(
-            ticker=subscription.instrument.symbol,
+            ticker=feed.symbol,
             start=start,
             end=end,
-            interval=subscription.cadence,
+            interval=feed.cadence,
             use_cache=use_cache,
             adjustment=adjustment or "all",
         )

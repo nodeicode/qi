@@ -49,13 +49,13 @@ class BarWorker:
         """Called by a provider's socket thread; never runs aggregator code."""
         self._q.put(("minute", (bar, interval)))
 
-    def request_seed(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
+    def request_seed(self, feed, frame, seed_end=None, *, adjustment="all") -> None:
         """Thread-safe seed request (warmup); applied by the worker thread."""
-        self._q.put(("seed", (ticker, interval, adjustment, frame, seed_end)))
+        self._q.put(("seed", (feed, frame, seed_end, adjustment)))
 
-    def request_merge(self, ticker, interval, adjustment, frame) -> None:
+    def request_merge(self, feed, frame, *, adjustment="all") -> None:
         """Thread-safe extend request (head/interior heal); applied by the worker."""
-        self._q.put(("merge", (ticker, interval, adjustment, frame)))
+        self._q.put(("merge", (feed, frame, adjustment)))
 
     def start(self) -> None:
         if self._thread is not None:
@@ -81,9 +81,11 @@ class BarWorker:
                 if kind == "minute":
                     self._sink.on_minute(*payload)
                 elif kind == "seed":
-                    self._sink.seed(*payload)
+                    self._sink.seed(
+                        payload[0], payload[1], payload[2], adjustment=payload[3]
+                    )
                 elif kind == "merge":
-                    self._sink.merge(*payload)
+                    self._sink.merge(payload[0], payload[1], adjustment=payload[2])
             except Exception:
                 _LOGGER.exception("bar worker error")
                 with self._counts_lock:

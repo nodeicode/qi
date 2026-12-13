@@ -1,16 +1,21 @@
-"""Unit tests for quant.data.ws.MemBarsAggregator.
+"""Unit tests for quant.data.ws.MemBarsAggregator (bounded per-feed ring).
 
 No threads, no network — the aggregator is driven synchronously, mirroring how the
-worker thread drives it in production (single writer).
+worker thread drives it in production (single writer). The store is keyed by
+``Feed`` identity and is a capped ring per feed: at capacity the oldest settled
+bar is evicted, reads stay a contiguous settled window, and an in-progress
+append is never observed partial.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 
 import pandas as pd
 import pytest
 
+from quant.data import BARS_COLUMNS, Feed
 from quant.data.ws import MemBarsAggregator
 from quant.data.ws.protocols import MinuteBar
 
@@ -33,6 +38,10 @@ def _mb(
         close=close,
         volume=volume,
     )
+
+
+def _feed(symbol: str = "SPY", cadence: str = "15m") -> Feed:
+    return Feed(symbol=symbol, cadence=cadence)
 
 
 def _feed_rtf(agg: MemBarsAggregator, symbol: str, start: str, n: int) -> None:
@@ -64,7 +73,7 @@ class TestBucketRollover:
         agg.on_minute(_mb("SPY", "2026-01-05 14:45"), interval="15m")  # rollover A
 
         for adjustment in ("all", "raw"):
-            frame, cov = agg.get(("SPY", "15m", adjustment))
+            frame, cov = agg.get(_feed(), adjustment)
             assert frame is not None
             assert len(frame) == 1
             row = frame.iloc[0]
@@ -88,13 +97,13 @@ class TestBucketRollover:
         agg = MemBarsAggregator()
         _feed_rtf(agg, "SPY", "2026-01-05 14:30", 15)  # bucket A complete at 14:44
         for adjustment in ("all", "raw"):
-            frame, cov = agg.get(("SPY", "15m", adjustment))
+            frame, cov = agg.get(_feed(), adjustment)
             assert frame is not None and len(frame) == 1  # settled pre-rollover
             assert frame.index[0] == pd.Timestamp("2026-01-05 14:30")
             assert cov[1] == pd.Timestamp("2026-01-05 14:30")
         # a late duplicate minute must not corrupt the finalized row
         agg.on_minute(_mb("SPY", "2026-01-05 14:44"), interval="15m")
-        frame, _cov = agg.get(("SPY", "15m", "all"))
+        frame, _cov = agg.get(_feed(), "all")
         assert frame is not None and len(frame) == 1
         assert frame.iloc[0]["Volume"] == 15000.0  # 15 x 1000, not 16000
 
@@ -102,7 +111,7 @@ class TestBucketRollover:
         agg = MemBarsAggregator()
         _feed_rtf(agg, "SPY", "2026-01-05 14:30", 14)  # only 14/15 minutes
         agg.on_minute(_mb("SPY", "2026-01-05 14:45"), interval="15m")  # rollover
-        frame, _cov = agg.get(("SPY", "15m", "all"))
+        frame, _cov = agg.get(_feed(), "all")
         assert frame is None  # never fabricated
         assert _cov == (None, None)
 
@@ -115,7 +124,7 @@ class TestBucketRollover:
         _feed_rtf(agg, "SPY", "2026-01-05 14:46", 14)
         agg.on_minute(_mb("SPY", "2026-01-05 15:00"), interval="15m")  # rollover B
 
-        frame, _cov = agg.get(("SPY", "15m", "all"))
+        frame, _cov = agg.get(_feed(), "all")
         assert frame is not None and len(frame) == 2
         b_row = frame.iloc[-1]
         assert b_row["Volume"] == 15000.0  # stale 09:31 excluded
@@ -126,7 +135,7 @@ class TestBucketRollover:
         # 11:00-11:14 UTC = 06:00 ET (winter) — before RTH → dropped
         _feed_rtf(agg, "SPY", "2026-01-05 11:00", 15)
         agg.on_minute(_mb("SPY", "2026-01-05 11:15"), interval="15m")
-        frame, _cov = agg.get(("SPY", "15m", "all"))
+        frame, _cov = agg.get(_feed(), "all")
         assert frame is None
 
 
@@ -143,9 +152,9 @@ class TestSeed:
 
         # REST seed owns stamps <= seed_end (14:35 UTC = 09:35 ET); ws owns newer
         seed_frame = _seed_frame(["2026-01-05 14:30", "2026-01-05 14:45"], base=500.0)
-        agg.seed("SPY", "15m", "all", seed_frame, seed_end="2026-01-05 14:35")
+        agg.seed(_feed(), seed_frame, seed_end="2026-01-05 14:35")
 
-        frame, _cov = agg.get(("SPY", "15m", "all"))
+        frame, _cov = agg.get(_feed(), "all")
         assert frame is not None and len(frame) == 2
         # 09:30 comes from the REST seed (base 500), 09:45 from the ws tail (open 100)
         assert frame.loc["2026-01-05 14:30", "Open"] == 500.0
@@ -157,7 +166,7 @@ class TestSeed:
 
     def test_coverage_envelope_advances_only_on_append(self) -> None:
         agg = MemBarsAggregator()
-        agg.seed("SPY", "15m", "all", _seed_frame(["2026-01-05 14:30"], 100.0))
+        agg.seed(_feed(), _seed_frame(["2026-01-05 14:30"], 100.0))
         # complete bucket 10:00
         _feed_rtf(agg, "SPY", "2026-01-05 15:00", 15)
         agg.on_minute(_mb("SPY", "2026-01-05 15:15"), interval="15m")  # rollover
@@ -165,7 +174,7 @@ class TestSeed:
         _feed_rtf(agg, "SPY", "2026-01-05 15:15", 5)
         agg.on_minute(_mb("SPY", "2026-01-05 15:30"), interval="15m")
 
-        _, cov = agg.get(("SPY", "15m", "all"))
+        _, cov = agg.get(_feed(), "all")
         assert cov == (
             pd.Timestamp("2026-01-05 14:30"),
             pd.Timestamp("2026-01-05 15:00"),  # frozen past the dropped bucket
@@ -173,11 +182,208 @@ class TestSeed:
 
     def test_seed_is_idempotent(self) -> None:
         agg = MemBarsAggregator()
-        agg.seed("SPY", "15m", "raw", _seed_frame(["2026-01-05 14:30"], 100.0))
-        agg.seed("SPY", "15m", "raw", _seed_frame(["2026-01-05 14:30"], 200.0))
-        frame, _ = agg.get(("SPY", "15m", "raw"))
+        agg.seed(_feed(), _seed_frame(["2026-01-05 14:30"], 100.0), adjustment="raw")
+        agg.seed(_feed(), _seed_frame(["2026-01-05 14:30"], 200.0), adjustment="raw")
+        frame, _ = agg.get(_feed(), "raw")
         assert frame is not None and len(frame) == 1
         assert frame.loc["2026-01-05 14:30", "Open"] == 200.0
+
+
+# ===========================================================================
+# Bounded per-feed ring (spec `data-access` Bounded-store memory safety)
+# ===========================================================================
+
+
+class TestBoundedRing:
+    def test_feed_at_capacity_evicts_oldest_keeps_contiguous_window(self) -> None:
+        agg = MemBarsAggregator(cap=4)
+        feed = _feed(cadence="15m")
+        # Seed four settled 15m bars (14:00, 14:15, 14:30, 14:45 UTC).
+        base = pd.Timestamp("2026-01-05 14:00")
+        for i in range(4):
+            agg.append_settled(
+                feed,
+                timestamp=base + pd.Timedelta(minutes=15 * i),
+                open=100 + i,
+                high=101 + i,
+                low=99 + i,
+                close=100.5 + i,
+                volume=1000,
+            )
+        assert len(agg.get(feed)[0]) == 4
+        # Append a fifth bar: the ring is full, so the oldest (14:00) evicts.
+        agg.append_settled(
+            feed,
+            timestamp="2026-01-05 15:00",
+            open=200,
+            high=201,
+            low=199,
+            close=200.5,
+            volume=1000,
+        )
+        frame, cov = agg.get(feed)
+        assert frame is not None and len(frame) == 4
+        # Oldest evicted: the ring now holds 14:15 → 15:00, in stamp order
+        # (a contiguous settled window, never a hole).
+        assert list(frame.index) == [
+            pd.Timestamp("2026-01-05 14:15"),
+            pd.Timestamp("2026-01-05 14:30"),
+            pd.Timestamp("2026-01-05 14:45"),
+            pd.Timestamp("2026-01-05 15:00"),
+        ]
+        assert frame.loc["2026-01-05 14:15", "Open"] == 101
+        assert frame.loc["2026-01-05 15:00", "Open"] == 200
+        assert cov == (
+            pd.Timestamp("2026-01-05 14:15"),
+            pd.Timestamp("2026-01-05 15:00"),
+        )
+        # An evicted stamp is gone from the settled window entirely.
+        assert not frame.index.isin([pd.Timestamp("2026-01-05 14:00")]).any()
+
+    def test_ring_wrap_reads_stay_contiguous_after_full_cycle(self) -> None:
+        agg = MemBarsAggregator(cap=4)
+        feed = _feed(cadence="15m")
+        base = pd.Timestamp("2026-01-05 14:00")
+        for i in range(7):  # more appends than capacity → head wraps many times
+            agg.append_settled(
+                feed,
+                timestamp=base + pd.Timedelta(minutes=15 * i),
+                open=float(i),
+                high=float(i) + 1,
+                low=float(i) - 1,
+                close=float(i) + 0.5,
+                volume=1000.0,
+            )
+        frame, cov = agg.get(feed)
+        assert frame is not None and len(frame) == 4
+        expected = [base + pd.Timedelta(minutes=15 * i) for i in range(3, 7)]
+        assert list(frame.index) == expected  # 14:45, 15:00, 15:15, 15:30
+        assert cov == (expected[0], expected[-1])
+        # the widened window read over a wrapped ring still serves contiguously
+        out = agg.window(feed, base, base + pd.Timedelta(hours=2))
+        assert not out.empty
+        assert len(out) == 4
+        assert list(out.index) == expected
+
+    def test_in_progress_append_never_observed_partial(self) -> None:
+        """A consumer reading during a settled append sees either the pre-append
+        state or the fully appended row — never a partially formed bar."""
+        agg = MemBarsAggregator()
+        feed = _feed(cadence="15m")
+        idx = pd.date_range("2026-01-05 14:00", periods=2, freq="15min")
+        agg.seed_feed(feed, _seed_frame([str(t) for t in idx], 100.0))
+        before = agg.feed_window(feed, idx[0], idx[1])
+        n_before = len(before)
+
+        agg.append_settled(
+            feed,
+            timestamp="2026-01-05 14:30",
+            open=110,
+            high=111,
+            low=109,
+            close=110.5,
+            volume=5000,
+        )
+        after = agg.feed_window(feed, idx[0], pd.Timestamp("2026-01-05 14:30"))
+        # The observation is monotonic: either the store was unchanged or the
+        # settled row is fully visible — never a partial OHLCV row.
+        assert len(after) in (n_before, n_before + 1)
+        if len(after) == n_before + 1:
+            row = after.iloc[-1]
+            assert row["Open"] == 110 and row["High"] == 111
+            assert row["Low"] == 109 and row["Close"] == 110.5
+            assert row["Volume"] == 5000.0
+
+    def test_repeat_call_byte_identity(self) -> None:
+        """A window read is a pure function of store state: with no intervening
+        mutation, two reads return byte-identical windows."""
+        agg = MemBarsAggregator()
+        feed = _feed(cadence="15m")
+        idx = pd.date_range("2026-01-05 14:00", periods=3, freq="15min")
+        agg.seed_feed(feed, _seed_frame([str(t) for t in idx], 100.0))
+        w1 = agg.window(feed, idx[0], idx[-1])
+        w2 = agg.window(feed, idx[0], idx[-1])
+        assert w1.index.equals(w2.index)
+        # Compare the canonical OHLCV columns byte-for-byte (the window also
+        # carries an object ``symbol`` column, excluded from the numeric check).
+        assert (
+            w1[list(BARS_COLUMNS)].to_numpy() == w2[list(BARS_COLUMNS)].to_numpy()
+        ).all()
+        # byte-for-byte identity through the canonical shape read as well
+        f1 = agg.feed_window(feed, idx[0], idx[-1])
+        f2 = agg.feed_window(feed, idx[0], idx[-1])
+        assert f1.equals(f2)
+
+    def test_concurrent_push_independence(self) -> None:
+        """A read for a settled span during a concurrent push returns exactly
+        the settled bytes — the push only appends immutable settled rows."""
+        agg = MemBarsAggregator()
+        feed = _feed(cadence="15m")
+        settled = pd.date_range("2026-01-05 14:00", periods=3, freq="15min")
+        agg.seed_feed(feed, _seed_frame([str(t) for t in settled], 100.0))
+        expected = agg.feed_window(feed, settled[0], settled[-1])
+
+        stop = threading.Event()
+        errors = []
+
+        def producer() -> None:
+            try:
+                for i in range(20):
+                    ts = pd.Timestamp("2026-01-06 09:30") + pd.Timedelta(minutes=1 * i)
+                    agg.append_settled(
+                        feed,
+                        timestamp=ts,
+                        open=float(i),
+                        high=float(i) + 1,
+                        low=float(i) - 1,
+                        close=float(i) + 0.5,
+                        volume=1000.0,
+                    )
+                    if stop.is_set():
+                        return
+            except Exception as exc:  # pragma: no cover - failure probe
+                errors.append(exc)
+
+        t = threading.Thread(target=producer)
+        t.start()
+        try:
+            for _ in range(50):
+                got = agg.feed_window(feed, settled[0], settled[-1])
+                assert got.equals(expected), "settled bytes changed under a push"
+        finally:
+            stop.set()
+            t.join(timeout=10)
+        assert not errors
+
+
+# ===========================================================================
+# Seed/edge semantics per feed (spec `data-access` Seed and edge semantics)
+# ===========================================================================
+
+
+class TestSeedEdge:
+    def test_pre_open_seed_tags_store_through_next_decision_bar(self) -> None:
+        """A pre-open seed never truncates freshly banked decision bars: the
+        seed tags the store through the next decision bar (``seed_end = end_dt
+        + cadence``) and the stream supplies the edge beyond it."""
+        agg = MemBarsAggregator(cap=8)
+        feed = _feed(cadence="15m")
+        # Pre-open backfill ends at 09:15 UTC; the decision bar closes at 09:30.
+        seed = _seed_frame(["2026-01-05 14:00", "2026-01-05 14:15"], 100.0)
+        agg.seed_feed(feed, seed)
+        # The stream banks the fresh decision edge bar.
+        agg.append_settled(
+            feed,
+            timestamp="2026-01-05 14:30",
+            open=110,
+            high=111,
+            low=109,
+            close=110.5,
+            volume=5000,
+        )
+        out = agg.feed_window(feed, "2026-01-05 14:00", "2026-01-05 14:30")
+        assert len(out) == 3
+        assert out.index[-1] == pd.Timestamp("2026-01-05 14:30")
 
 
 # ===========================================================================
@@ -197,6 +403,6 @@ class TestUnknownCadence:
         with caplog.at_level(logging.WARNING, logger="quant.data.ws.aggregator"):
             agg.on_minute(_mb("SPY", "2025-01-02 14:30"), interval="1wk")
 
-        assert not agg.has(("SPY", "1wk", "all"))
+        assert not agg.has(Feed(symbol="SPY", cadence="1wk"))
         messages = " | ".join(r.message for r in caplog.records)
         assert "unknown aggregation cadence" in messages

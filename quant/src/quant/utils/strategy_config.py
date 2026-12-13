@@ -5,13 +5,13 @@
 * the **framework risk/execution fields** the author body reads (initial
   capital, position caps, stop/take/max-hold, confidence, slippage, pre-load
   days, data-delay), and
-* the **declarative declarations** ``instruments`` / ``subscriptions`` /
-  ``venue`` that name what the strategy trades and where its orders route.
+* the **declarative declarations** ``instruments`` / ``feeds`` / ``venue``
+  that name what the strategy trades and where its orders route.
 
 The engine-driven knobs the author no longer controls are gone: ``INTERVAL`` /
 ``MANAGE_INTERVAL`` / ``CAPITAL_PER_TRADE`` / ``TICKERS`` and the option-strike
-set are removed. Cadence is per-subscription (the engine serves closed bars at
-the declared cadence), sizing is the author body's own job from the instrument
+set are removed. Cadence is per-feed (the engine serves closed bars at the
+declared cadence), sizing is the author body's own job from the instrument
 contract facts + the injected portfolio, and instrument selection is declared
 directly. Validation below rejects an obviously-invalid config at construction,
 naming the offending field, rather than surfacing a confusing error deep inside
@@ -28,11 +28,11 @@ class BaseStrategyConfig:
     """Base configuration for all strategies.
 
     Strategies override the framework risk/execution fields with concrete
-    values and fill in the declarative declarations (``instruments``,
-    ``subscriptions``, ``venue``). The declaration fields default to empty so a
-    config that only sets risk/execution still constructs; the venue id is
-    registry-checked at the strategy/engine boundary (this module is a leaf and
-    may not import ``quant.venue``).
+    values and fill in the declarative declarations (``instruments``, ``feeds``,
+    ``venue``). The declaration fields default to empty so a config that only
+    sets risk/execution still constructs; the venue id is registry-checked at
+    the strategy/engine boundary (this module is a leaf and may not import
+    ``quant.venue``).
     """
 
     # --- Data & Timeframe ---
@@ -71,8 +71,9 @@ class BaseStrategyConfig:
     # --- Declarative declarations ---
     #: Typed instruments the strategy trades (contract facts live on each).
     instruments: list = field(default_factory=list)
-    #: ``(instrument, datatype, cadence)`` subscriptions the engine serves closed bars for.
-    subscriptions: list = field(default_factory=list)
+    #: Bars feeds (one ``(venue, symbol, datatype, cadence)`` identity each)
+    #: the strategy declares for closed-bar delivery.
+    feeds: list = field(default_factory=list)
     #: Registered venue id the strategy's orders route to (e.g. ``"backtest"``).
     venue: str = ""
 
@@ -133,8 +134,8 @@ class BaseStrategyConfig:
             "instruments must be a list of Instrument declarations",
         )
         _require(
-            isinstance(self.subscriptions, list),
-            "subscriptions must be a list of Subscription declarations",
+            isinstance(self.feeds, list),
+            "feeds must be a list of Feed declarations (bars at a cadence)",
         )
         _require(
             isinstance(self.venue, str),

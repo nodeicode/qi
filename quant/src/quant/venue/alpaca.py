@@ -134,7 +134,7 @@ def _symbol_owners(strategies: list) -> dict[str, str]:
     A broker account can hold positions from several strategies on one venue;
     attribution lets an author body scope ``portfolio.open_positions(name)``
     to its own positions. The venue's ``strategies`` provide the declared
-    instruments/subscriptions; the first strategy declaring a symbol wins.
+    instruments/feeds; the first strategy declaring a symbol wins.
     """
     owners: dict[str, str] = {}
     for s in strategies:
@@ -143,10 +143,10 @@ def _symbol_owners(strategies: list) -> dict[str, str]:
             sym = getattr(instr, "symbol", None)
             if sym:
                 owners.setdefault(str(sym), name)
-        for sub in list(getattr(s, "subscriptions", None) or []):
-            instr = getattr(sub, "instrument", None)
-            if instr is not None and getattr(instr, "symbol", None):
-                owners.setdefault(str(instr.symbol), name)
+        for feed in list(getattr(s, "feeds", None) or []):
+            sym = getattr(feed, "symbol", None)
+            if sym:
+                owners.setdefault(str(sym), name)
     return owners
 
 

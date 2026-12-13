@@ -1,10 +1,11 @@
-"""Typed subscription surface (spec `data-access` Data source protocol).
+"""Feed-keyed data port shape (spec `data-access` Data source protocol).
 
-Verifies that a ``(instrument, datatype, cadence)`` bars subscription resolves
-on both the backtest root (``BacktestDataHandler``, replay of a pre-loaded
-frame) and the live root (``SyntheticDataHandler``, live-looking source) with
-an identical typed shape: the same canonical columns and the same (naive-UTC)
-timestamp normalization.
+Verifies that a ``Feed`` (one ``(venue, symbol, datatype, cadence)``
+identity) resolves on both the backtest root (``BacktestDataHandler``,
+replay of a pre-loaded frame) and the live root (``SyntheticDataHandler``,
+live-looking source) with an identical typed shape: the same canonical
+columns and the same (naive-UTC) timestamp normalization. ``Feed`` replaces
+the deleted ``Subscription`` surface as the stable key identity.
 """
 
 from __future__ import annotations
@@ -12,9 +13,8 @@ from __future__ import annotations
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
-from quant.data import BARS_COLUMNS, Datatype, Subscription
+from quant.data import BARS_COLUMNS, Feed
 from quant.data.synthetic_data_handler import SyntheticDataHandler
-from quant.instruments import EquityInstrument
 
 
 def _bars(df: pd.DatetimeIndex) -> pd.DataFrame:
@@ -30,21 +30,26 @@ def _bars(df: pd.DatetimeIndex) -> pd.DataFrame:
     )
 
 
-def test_bars_subscription_resolves_identical_shape_on_both_roots() -> None:
-    instrument = EquityInstrument(symbol="SPY", venue="paper")
-    sub = Subscription(instrument=instrument, datatype="bars", cadence="1d")
-    assert sub.datatype is Datatype.BARS
-    assert sub.key() == ("paper", "SPY", Datatype.BARS, "1d")
+def _feed(cadence: str = "1d") -> Feed:
+    return Feed(symbol="SPY", venue="paper", cadence=cadence)
+
+
+def test_feed_resolves_identical_shape_on_both_roots() -> None:
+    feed = _feed()
+    assert feed.datatype == "bars"
+    assert feed.key() == ("paper", "SPY", "bars", "1d")
+    # The identity normalizes the symbol so one ticker maps to one feed.
+    assert Feed(symbol="spy", venue="paper", cadence="1d") == feed
 
     start, end = "2023-06-01", "2023-07-01"
 
     # live root: the synthetic source answers from its generated series.
-    live = SyntheticDataHandler(days=300).get_data(sub, start, end)
+    live = SyntheticDataHandler(days=300).get_data(feed, start, end)
 
     # backtest root: replay of a pre-loaded daily frame for the same cadence.
     idx = pd.date_range("2023-06-01", periods=300, freq="B")
     backtest = BacktestDataHandler(_bars(idx), _bars(idx), "1d", "1d").get_data(
-        sub, start, end
+        feed, start, end
     )
 
     assert not live.empty
@@ -60,40 +65,39 @@ def test_bars_subscription_resolves_identical_shape_on_both_roots() -> None:
     assert isinstance(backtest.index, pd.DatetimeIndex)
 
 
-def test_backtest_out_of_range_subscription_returns_empty() -> None:
+def test_backtest_out_of_range_feed_returns_empty() -> None:
     idx = pd.date_range("2023-06-01", periods=30, freq="B")
     h = BacktestDataHandler(_bars(idx), _bars(idx), "1d", "1d")
-    instrument = EquityInstrument(symbol="SPY", venue="paper")
-    sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
-    out = h.get_data(sub, "2025-01-01", "2025-02-01")  # beyond pre-loaded window
+    out = h.get_data(_feed(), "2025-01-01", "2025-02-01")  # beyond pre-loaded window
     assert out.empty
 
 
-def test_subscription_rejects_non_bars_datatype() -> None:
-    instrument = EquityInstrument(symbol="SPY", venue="paper")
-    sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
+def test_feed_rejects_non_bars_datatype() -> None:
     synth = SyntheticDataHandler()
-    assert synth.get_data(sub, "2023-06-01", "2023-07-01").columns.equals(
+    assert synth.get_data(_feed(), "2023-06-01", "2023-07-01").columns.equals(
         pd.Index(BARS_COLUMNS)
     )
+    import pytest
+
+    with pytest.raises(ValueError):
+        Feed(symbol="SPY", venue="paper", datatype="quotes", cadence="1h")
 
 
 def test_seeded_buffer_replays_without_reparse() -> None:
-    # A seeded subscription buffer is replayed by index window (no re-parse of
-    # source data), and an out-of-range window returns empty without raising.
+    # A seeded feed buffer is replayed by index window (no re-parse of source
+    # data), and an out-of-range window returns empty without raising.
     idx = pd.date_range("2023-06-01", periods=60, freq="B")
     df = _bars(idx)
     h = BacktestDataHandler(pd.DataFrame(), pd.DataFrame(), "unused", "1d")
-    instrument = EquityInstrument(symbol="SPY", venue="paper")
-    sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
-    h.seed(sub, df)
+    feed = _feed()
+    h.seed(feed, df)
 
-    win = h.get_data(sub, "2023-06-05", "2023-06-15")
+    win = h.get_data(feed, "2023-06-05", "2023-06-15")
     assert not win.empty
     assert list(win.columns) == list(BARS_COLUMNS)
 
     # Beyond the seeded window the replay returns an empty stream, no raise.
-    out_of_range = h.get_data(sub, "2025-01-01", "2025-02-01")
+    out_of_range = h.get_data(feed, "2025-01-01", "2025-02-01")
     assert out_of_range.empty
 
 
@@ -101,9 +105,7 @@ def test_unseeded_cadence_still_resolves_from_preloaded_frame() -> None:
     idx = pd.date_range("2023-06-01", periods=60, freq="B")
     df = _bars(idx)
     h = BacktestDataHandler(df, df, "1d", "1d")
-    instrument = EquityInstrument(symbol="SPY", venue="paper")
-    sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
-    out = h.get_data(sub, "2023-06-01", "2023-06-10")
+    out = h.get_data(_feed(), "2023-06-01", "2023-06-10")
     assert not out.empty
     assert list(out.columns) == list(BARS_COLUMNS)
 
@@ -117,13 +119,12 @@ def test_synthetic_bounds_accept_tz_aware_callers() -> None:
     """``SyntheticDataHandler.get_data`` canonicalizes caller bounds via
     ``parse_naive_utc`` — a tz-aware (UTC) range must slice the naive index
     instead of raising or mis-slicing (the live handler's convention)."""
-    instrument = EquityInstrument(symbol="SPY", venue="paper")
-    sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
+    feed = _feed()
     h = SyntheticDataHandler(days=60)
 
     start = pd.Timestamp("2023-06-01", tz="UTC")
     end = pd.Timestamp("2023-06-15", tz="UTC")
-    win = h.get_data(sub, start, end)
+    win = h.get_data(feed, start, end)
 
     assert not win.empty
     assert list(win.columns) == list(BARS_COLUMNS)

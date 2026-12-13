@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 from alpaca.data.enums import DataFeed
 
+from quant.data import Feed
 from quant.data.ws import MemBarsAggregator, build_bar_source
 from quant.data.ws.streams.alpaca import AlpacaDelayedSipStream
 from quant.data.ws.worker import BarWorker
@@ -123,8 +124,9 @@ class TestAlpacaStream:
                 minute = pd.Timestamp("2026-01-05 14:30") + pd.Timedelta(minutes=i)
                 _drive_handler(fake_stream, minute.isoformat())
             _drive_handler(fake_stream, "2026-01-05 14:45")
-            _wait_for(lambda: agg.get(("SPY", "15m", "all"))[0] is not None)
-            frame, _ = agg.get(("SPY", "15m", "all"))
+            feed = Feed(symbol="SPY", cadence="15m")
+            _wait_for(lambda: agg.get(feed, "all")[0] is not None)
+            frame, _ = agg.get(feed, "all")
             assert frame is not None and len(frame) == 1
             assert frame.loc["2026-01-05 14:30", "Volume"] == 15000.0
         finally:
@@ -169,9 +171,10 @@ class TestBarWorker:
                 },
                 index=idx,
             )
-            worker.request_seed("SPY", "15m", "all", frame, seed_end=None)
-            _wait_for(lambda: agg.get(("SPY", "15m", "all"))[0] is not None)
-            frame_out, cov = agg.get(("SPY", "15m", "all"))
+            worker.request_seed(Feed(symbol="SPY", cadence="15m"), frame, seed_end=None)
+            feed = Feed(symbol="SPY", cadence="15m")
+            _wait_for(lambda: agg.get(feed, "all")[0] is not None)
+            frame_out, cov = agg.get(feed, "all")
             assert frame_out is not None and len(frame_out) == 1
             assert cov[0] == pd.Timestamp("2026-01-05 09:30")
         finally:

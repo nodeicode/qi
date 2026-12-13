@@ -17,28 +17,28 @@ from collections.abc import Callable, Iterable
 from importlib.metadata import entry_points
 from typing import Any
 
-from quant.data.subscription import Subscription
+from quant.data._shapes import Feed
 
 # Entry-point group under which plugin distributions register data sources.
 DATASOURCE_ENTRY_POINT_GROUP = "quant.datasources"
 
 _REGISTRY: dict[str, Callable[..., Any]] = {}
-# Declared subscription offers per registered source (name -> set of keys).
+# Declared feed offers per registered source (name -> set of feed keys).
 # Offer keys are the canonical ``(venue, symbol, datatype, cadence)`` tuples.
 _OFFERS: dict[str, set[tuple]] = {}
 
 
 def _offer_keys(offers: Iterable[Any]) -> set[tuple]:
-    """Normalize declared offers into canonical subscription keys."""
+    """Normalize declared offers into canonical feed keys."""
     keys: set[tuple] = set()
     for offer in offers:
-        if isinstance(offer, Subscription):
+        if isinstance(offer, Feed):
             keys.add(offer.key())
         elif isinstance(offer, tuple) and len(offer) == 4:
             keys.add(tuple(offer))
         else:
             raise ValueError(
-                "offers must be Subscription objects or (venue, symbol, datatype, cadence) tuples"
+                "offers must be Feed objects or (venue, symbol, datatype, cadence) tuples"
             )
     return keys
 
@@ -48,10 +48,9 @@ def register_datasource(
 ) -> None:
     """Register (or override) a named data source factory.
 
-    ``offers`` declares the ``(instrument, datatype, cadence)`` subscriptions
-    this source can fulfill, enabling discovery by capability via
-    :func:`find_sources`. Empty offers leaves the source resolvable by name
-    but not discoverable by subscription.
+    ``offers`` declares the feeds this source can fulfill, enabling discovery
+    by capability via :func:`find_sources`. Empty offers leaves the source
+    resolvable by name but not discoverable by feed.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("data-source name must be a non-empty string")
@@ -60,11 +59,11 @@ def register_datasource(
 
 
 def datasource_offers(handler: Any) -> set[tuple]:
-    """Read a handler instance's declared subscription offers.
+    """Read a handler instance's declared feed offers.
 
     A source declares its capabilities either as a callable ``offers()``
-    returning an iterable of ``Subscription``/keys, or as an ``offers``
-    attribute. A handler without offers exposes nothing (empty set).
+    returning an iterable of ``Feed``/keys, or as an ``offers`` attribute. A
+    handler without offers exposes nothing (empty set).
     """
     declared = getattr(handler, "offers", None)
     if declared is None:
@@ -74,14 +73,14 @@ def datasource_offers(handler: Any) -> set[tuple]:
     return _offer_keys(declared)
 
 
-def find_sources(subscription: Subscription) -> list[str]:
-    """Return registered source names whose offers include *subscription*.
+def find_sources(feed: Feed) -> list[str]:
+    """Return registered source names whose offers include *feed*.
 
-    Built-ins (``backtest`` / ``alpaca``) ship every ``bars`` subscription and
-    are resolvable by name directly; capability discovery applies to custom
+    Built-ins (``backtest`` / ``alpaca``) ship every ``bars`` feed and are
+    resolvable by name directly; capability discovery applies to custom
     sources that declare typed offers.
     """
-    key = subscription.key()
+    key = feed.key()
     return sorted(name for name, offers in _OFFERS.items() if key in offers)
 
 

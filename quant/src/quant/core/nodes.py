@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import pandas as pd
 
-from quant.data.subscription import Subscription
+from quant.data._shapes import Feed
 from quant.observability import MonitorEmit, Span, SpanName
 from quant.order import Order
 from quant.portfolio import Portfolio as _Portfolio
@@ -71,7 +71,7 @@ NODE_ORDER: tuple[str, ...] = (
 #: construction (the venue-session gate is pinned / the topology is frozen).
 REPLACEABLE_NODES: frozenset[str] = frozenset({"DetermineDue"})
 
-#: Max per-subscription buffers kept (bounded map keyed by subscription).
+#: Max per-feed buffers kept (bounded map keyed by feed identity).
 BUFFER_MAXLEN: int = 64
 
 
@@ -111,14 +111,14 @@ class Events:
     """Typed event stream delivered to the author body on one processing tick.
 
     Due-only by design: the stream carries the closed-bar frames of the
-    subscriptions whose cadence advanced on this tick (``process_strategy``
-    serves exactly the due subscriptions). A subscription that closed no new
-    bar since the previous tick is absent, and ``events.bars(symbol)``
-    returns an **empty frame** for it — never ``None`` — so the author body
-    must check ``.empty`` rather than ``is None``. ``events.bars()`` with no
-    argument returns the lone due frame, or a dict keyed by symbol when
-    several subscriptions advanced. Strategy-declared data adapters add
-    typed non-subscription frames readable through ``events.data(feed)``.
+    feeds whose cadence advanced on this tick (``process_strategy`` serves
+    exactly the due feeds). A feed that closed no new bar since the previous
+    tick is absent, and ``events.bars(symbol)`` returns an **empty frame**
+    for it — never ``None`` — so the author body must check ``.empty``
+    rather than ``is None``. ``events.bars()`` with no argument returns the
+    lone due frame, or a dict keyed by symbol when several feeds advanced.
+    Strategy-declared data adapters add typed non-subscription frames
+    readable through ``events.data(feed)``.
     """
 
     def __init__(
@@ -126,7 +126,7 @@ class Events:
         buffers: dict[str, pd.DataFrame],
         feeds: dict[str, pd.DataFrame] | None = None,
     ) -> None:
-        # ``buffers`` is the due subscription frames keyed by symbol (built by
+        # ``buffers`` is the due feed frames keyed by symbol (built by
         # the ShapeEvents node), not the engine's full per-key cache.
         self._buffers = buffers
         self._feeds = feeds or {}
@@ -161,39 +161,39 @@ class ResolveSubscriptionsInput:
 
 @dataclass(frozen=True)
 class ResolveSubscriptionsOutput:
-    subscriptions: list[Subscription]
+    feeds: list[Feed]
 
 
 @dataclass(frozen=True)
 class DetermineDueInput:
-    subscriptions: list[Subscription]
+    feeds: list[Feed]
     now: pd.Timestamp
     venue: Venue
-    #: Bar-open last served per subscription key — the engine-owned cache
+    #: Bar-open last served per feed key — the engine-owned cache
     #: threaded into the node so a scheduling rule is a pure function of it.
     last_delivered: dict[tuple, pd.Timestamp]
 
 
 @dataclass(frozen=True)
 class DetermineDueOutput:
-    due: list[Subscription]
+    due: list[Feed]
 
 
 @dataclass(frozen=True)
 class GateInput:
-    due: list[Subscription]
+    due: list[Feed]
     now: pd.Timestamp
     venue: Venue
 
 
 @dataclass(frozen=True)
 class GateOutput:
-    due: list[Subscription]
+    due: list[Feed]
 
 
 @dataclass(frozen=True)
 class ServeDataInput:
-    subscriptions: list[Subscription]  # the due subscriptions to serve
+    feeds: list[Feed]  # the due feeds to serve
     now: pd.Timestamp
     venue: Venue
     buffers: dict[tuple, pd.DataFrame]
@@ -275,27 +275,26 @@ class TranscriptOutput:
 class SchedulingRule(Protocol):
     """A strategy-declared ``DetermineDue`` body (custom scheduling rule).
 
-    A pure function of (declared subscriptions, now, venue calendar,
-    last-delivered state) that decides *which* subscriptions are candidates
-    on this tick. A custom rule may implement an uneven/non-calendar
-    cadence (e.g. session-open plus fixed marks), but the engine still
-    converges its candidates onto the closed-bar grid: a subscription only
-    fires the author body when a bar of its declared cadence actually closed
-    since the last delivery (same bar-driven invariant as the default — see
-    `TradingEngine.process_strategy`). So a rule cannot be *finer* than the
-    subscription's cadence; choose the subscription cadence to match the
-    marks you want (a 30-minute rule needs a 30-minute subscription, not an
-    hourly one). Stays bar-driven: no data fetches, no wall-clock reads, no
-    ad-hoc clocks on the decision path.
+    A pure function of (declared feeds, now, venue calendar, last-delivered
+    state) that decides *which* feeds are candidates on this tick. A custom
+    rule may implement an uneven/non-calendar cadence (e.g. session-open
+    plus fixed marks), but the engine still converges its candidates onto the
+    closed-bar grid: a feed only fires the author body when a bar of its
+    declared cadence actually closed since the last delivery (same closed-bar
+    invariant as the default — see `TradingEngine.process_strategy`). So a
+    rule cannot be *finer* than the feed's cadence; choose the feed cadence
+    to match the marks you want (a 30-minute rule needs a 30-minute feed,
+    not an hourly one). Stays closed-bar driven: no data fetches, no
+    wall-clock reads, no ad-hoc clocks on the decision path.
     """
 
     def due(
         self,
-        subscriptions: list[Subscription],
+        feeds: list[Feed],
         now: pd.Timestamp,
         venue: Venue,
         last_delivered: dict[tuple, pd.Timestamp],
-    ) -> list[Subscription]:
+    ) -> list[Feed]:
         raise NotImplementedError
 
 
@@ -320,7 +319,8 @@ class DataAdapter(Protocol):
 
 
 class ResolveSubscriptionsNode:
-    """Default body: the strategy's declared ``(instrument, datatype, cadence)`` list.
+    """Default body: the strategy's declared feed list (one ``(venue, symbol,
+    datatype, cadence)`` identity per data request).
 
     Config is the source of truth, falling back to the strategy class/all
     instance attributes (the declarative ``Strategy`` base surface).
@@ -330,30 +330,30 @@ class ResolveSubscriptionsNode:
 
     def run(self, inputs: ResolveSubscriptionsInput) -> ResolveSubscriptionsOutput:
         config = getattr(inputs.strategy, "config", None)
-        subs = list(getattr(config, "subscriptions", None) or [])
-        if not subs:
-            subs = list(getattr(inputs.strategy, "subscriptions", None) or [])
-        return ResolveSubscriptionsOutput(subscriptions=subs)
+        feeds = list(getattr(config, "feeds", None) or [])
+        if not feeds:
+            feeds = list(getattr(inputs.strategy, "feeds", None) or [])
+        return ResolveSubscriptionsOutput(feeds=feeds)
 
 
 class DetermineDueNode:
-    """Default body: subscriptions whose cadence advanced past the last served bar.
+    """Default body: feeds whose cadence advanced past the last served bar.
 
-    A subscription is due when ``closed_bar_asof(now, cadence)`` is newer
-    than the last bar-open already delivered, or it has never delivered — so
-    manage-only ticks naturally skip subscriptions that have not closed a new
-    bar (no signal fetches).
+    A feed is due when ``closed_bar_asof(now, cadence)`` is newer than the
+    last bar-open already delivered, or it has never delivered — so
+    manage-only ticks naturally skip feeds that have not closed a new bar (no
+    signal fetches).
     """
 
     name = "DetermineDue"
 
     def run(self, inputs: DetermineDueInput) -> DetermineDueOutput:
-        due: list[Subscription] = []
-        for sub in inputs.subscriptions:
-            last_closed = closed_bar_asof(inputs.now, sub.cadence)
-            prev = inputs.last_delivered.get(sub.key())
+        due: list[Feed] = []
+        for feed in inputs.feeds:
+            last_closed = closed_bar_asof(inputs.now, feed.cadence)
+            prev = inputs.last_delivered.get(feed.key())
             if prev is None or last_closed > prev:
-                due.append(sub)
+                due.append(feed)
         return DetermineDueOutput(due=due)
 
 
@@ -371,23 +371,22 @@ class GateBySessionNode:
 
     def run(self, inputs: GateInput) -> GateOutput:
         due = inputs.due
-        intraday_due = [s for s in due if not is_daily_cadence(s.cadence)]
+        intraday_due = [f for f in due if not is_daily_cadence(f.cadence)]
         is_open = getattr(inputs.venue, "is_open_at", None)
         if intraday_due and callable(is_open) and not is_open(inputs.now):
-            due = [s for s in due if is_daily_cadence(s.cadence)]
+            due = [f for f in due if is_daily_cadence(f.cadence)]
         return GateOutput(due=due)
 
 
 class ServeDataNode:
-    """Default body: serve each due subscription's data window.
+    """Default body: serve each due feed's data window.
 
-    "Data" is the generic port term — a subscription is
-    ``(instrument, datatype, cadence)`` and ``bars`` is only today's shipped
-    datatype (option quotes and other feeds slot in without renaming this
-    node). Reads through the venue's wired data source (or the engine's
-    handler) ``get_data(subscription, start, end)``; out-of-range/empty
-    windows return an empty frame without raising. Returns the updated
-    per-subscription buffers, the advanced last-delivered map, and the due
+    "Data" is the generic port term — a feed is ``bars`` at a cadence and
+    ``bars`` is only today's shipped datatype (option quotes and other feeds
+    slot in without renaming this node). Reads through the venue's wired data
+    source (or the engine's handler) ``get_data(feed, start, end)``;
+    out-of-range/empty windows return an empty frame without raising. Returns
+    the updated per-feed buffers, the advanced last-delivered map, and the due
     frames keyed by symbol for the author surface.
     """
 
@@ -398,10 +397,10 @@ class ServeDataNode:
         last_delivered = dict(inputs.last_delivered)
         by_symbol: dict[str, pd.DataFrame] = {}
         due_keys: list[tuple] = []
-        for sub in inputs.subscriptions:
-            key = sub.key()
+        for feed in inputs.feeds:
+            key = feed.key()
             frame = self._serve_window(
-                sub,
+                feed,
                 inputs.now,
                 inputs.venue,
                 inputs.lookback_days,
@@ -409,9 +408,9 @@ class ServeDataNode:
                 inputs.log,
             )
             buffers[key] = frame
-            last_delivered[key] = closed_bar_asof(inputs.now, sub.cadence)
+            last_delivered[key] = closed_bar_asof(inputs.now, feed.cadence)
             due_keys.append(key)
-            by_symbol[sub.instrument.symbol] = frame
+            by_symbol[feed.symbol] = frame
         return ServeDataOutput(
             buffers=buffers,
             last_delivered=last_delivered,
@@ -421,20 +420,20 @@ class ServeDataNode:
 
     def _serve_window(
         self,
-        sub: Subscription,
+        feed: Feed,
         now: pd.Timestamp,
         venue: Venue,
         lookback_days: int,
         data_handler: DataSourceProtocol | None,
         log: logging.Logger,
     ) -> pd.DataFrame:
-        """Serve *sub*'s closed adjusted bars through ``closed_bar_asof(now)``.
+        """Serve *feed*'s closed adjusted bars through ``closed_bar_asof(now)``.
 
         Reads through the venue's wired data source (or the engine's handler)
-        get_data(subscription, start, end); out-of-range/empty windows return
-        an empty frame without raising.
+        get_data(feed, start, end); out-of-range/empty windows return an
+        empty frame without raising.
         """
-        end = closed_bar_asof(now, sub.cadence)
+        end = closed_bar_asof(now, feed.cadence)
         start = end - pd.Timedelta(days=lookback_days)
         source = getattr(venue, "data_source", None) or data_handler
         get_data = getattr(source, "get_data", None)
@@ -443,10 +442,10 @@ class ServeDataNode:
         if get_data is None:
             return pd.DataFrame()
         try:
-            window = get_data(sub, start, end)
+            window = get_data(feed, start, end)
         except Exception as e:  # pragma: no cover - defensive boundary
             log.exception(
-                "[%s] data source error serving %s: %s", venue.id, sub.key(), e
+                "[%s] data source error serving %s: %s", venue.id, feed.key(), e
             )
             return pd.DataFrame()
         if window is None:
@@ -648,7 +647,7 @@ class SchedulingRuleNode(DetermineDueNode):
     def run(self, inputs: DetermineDueInput) -> DetermineDueOutput:
         return DetermineDueOutput(
             due=self._rule.due(
-                subscriptions=inputs.subscriptions,
+                feeds=inputs.feeds,
                 now=inputs.now,
                 venue=inputs.venue,
                 last_delivered=inputs.last_delivered,
@@ -676,7 +675,7 @@ def resolve_default_nodes(node_bodies: dict[str, Any]) -> PipelineNodes:
             if not isinstance(body, SchedulingRule):
                 raise TypeError(
                     "DetermineDue override must be a SchedulingRule (a pure "
-                    "function of subscriptions, now, venue, last_delivered); "
+                    "function of feeds, now, venue, last_delivered); "
                     f"got {type(body).__name__}"
                 )
             body = SchedulingRuleNode(body)

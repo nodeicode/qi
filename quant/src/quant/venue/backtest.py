@@ -66,8 +66,8 @@ class BacktestExecutionClient:
     fills only when the limit is crossed (BUY: market <= limit; SELL: market
     >= limit); an order with no resolvable positive price (or an unfilled
     limit) reports ``None``. Entry-window/direction gating lives on the
-    engine's shared entry gate; session gating arrives with subscription
-    cadence scheduling.
+    engine's shared entry gate; session gating arrives with feed cadence
+    scheduling.
     """
 
     def __init__(

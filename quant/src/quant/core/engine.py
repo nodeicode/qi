@@ -147,10 +147,10 @@ class TradingEngine:
             f"{__name__}.{getattr(strategy, 'name', 'engine')}"
         )
 
-        # Per-subscription closed-bar cache keyed by ``Subscription.key()``
-        # (bounded): feeds the author body's reads (backtest replay / live
-        # source). ``_last_delivered`` tracks the bar-open served per key so a
-        # subscription is driven only when its cadence advances.
+        # Per-feed closed-bar cache keyed by feed identity (bounded): feeds the
+        # author body's reads (backtest replay / live source). ``_last_delivered``
+        # tracks the bar-open served per key so a feed is driven only when its
+        # cadence advances.
         self._buffers: dict[tuple, pd.DataFrame] = {}
         self._last_delivered: dict[tuple, pd.Timestamp] = {}
 
@@ -168,32 +168,32 @@ class TradingEngine:
             dict(getattr(config, "node_bodies", None) or {})
         )
         self._adapters = self._validated_adapters(config)
-        self._validate_distinct_subscriptions()
+        self._validate_distinct_feeds()
 
     # ─ declarative-config fingerprint + re-resolution (live config reload) ─
 
     def _fingerprint_config(self, config: BaseStrategyConfig | None) -> tuple[Any, ...]:
         """A stable key for the declarative fields the engine caches.
 
-        ``node_bodies`` / ``data_adapters`` / ``instruments`` /
-        ``subscriptions`` are the fields that decide the node topology, the
-        adapter bodies, and the declared instrument set. The live trader's
-        config sync mutates a strategy's config in place; comparing a
-        fingerprint of just these fields detects that change so the engine can
-        re-resolve its caches atomically (a config change invalidates the
-        signal cache and warm start).
+        ``node_bodies`` / ``data_adapters`` / ``instruments`` / ``feeds`` are
+        the fields that decide the node topology, the adapter bodies, and the
+        declared instrument set. The live trader's config sync mutates a
+        strategy's config in place; comparing a fingerprint of just these
+        fields detects that change so the engine can re-resolve its caches
+        atomically (a config change invalidates the signal cache and warm
+        start).
 
         ``node_bodies`` values and ``data_adapters`` entries are arbitrary
         bodies, compared by identity (a reload creates fresh bodies); declared
-        instruments/subscriptions compare by their canonical ``key()`` so a
-        re-ordered or edited declaration is still caught.
+        instruments/feeds compare by their canonical ``key()`` so a re-ordered
+        or edited declaration is still caught.
         """
 
         def _subkeys(field: str) -> tuple:
             items = getattr(config, field, None) or []
 
             def _key(item: object) -> object:
-                # Declared instruments/subscriptions carry a canonical ``key()``;
+                # Declared instruments/feeds carry a canonical ``key()``;
                 # a foreign item falls back to its identity so it still
                 # fingerprints (and a reload with a fresh object is caught).
                 return getattr(item, "key", lambda: id(item))()
@@ -204,7 +204,7 @@ class TradingEngine:
             tuple(sorted(getattr(config, "node_bodies", None) or [])),
             tuple(id(a) for a in (getattr(config, "data_adapters", None) or [])),
             _subkeys("instruments"),
-            _subkeys("subscriptions"),
+            _subkeys("feeds"),
             getattr(config, "venue", None),
             # BARS_LOOKBACK_DAYS controls the served window; changing it must
             # re-resolve so the author reads the new lookback, not a stale one.
@@ -230,30 +230,30 @@ class TradingEngine:
                 )
         return [a for a in adapters if callable(getattr(a, "adapt", None))]
 
-    def _validate_distinct_subscriptions(self) -> None:
-        """Reject two declared subscriptions on the same symbol.
+    def _validate_distinct_feeds(self) -> None:
+        """Reject two declared feeds on the same symbol.
 
         The author surface reads bars by symbol (``Events.bars(symbol)``), so
         two different cadences on one symbol would silently collapse into a
         single frame and the author body could never see both (typed decision
-        seam / bar-driven scheduling). A clear
+        seam / closed-bar scheduling). A clear
         construction-time error beats silently dropping one cadence's data.
         """
         by_symbol: dict[str, str] = {}
-        for sub in self._nodes.resolve_subscriptions.run(
+        for feed in self._nodes.resolve_subscriptions.run(
             ResolveSubscriptionsInput(self.strategy)
-        ).subscriptions:
-            symbol = sub.instrument.symbol
+        ).feeds:
+            symbol = feed.symbol
             prev = by_symbol.get(symbol)
-            if prev is not None and prev != sub.cadence:
+            if prev is not None and prev != feed.cadence:
                 raise ValueError(
                     f"Strategy {getattr(self.strategy, 'name', '?')!r} declares "
-                    f"two subscriptions on symbol {symbol!r} ({prev} and "
-                    f"{sub.cadence}) — the author surface keys bars by symbol "
+                    f"two feeds on symbol {symbol!r} ({prev} and "
+                    f"{feed.cadence}) — the author surface keys bars by symbol "
                     "and could never read both cadences; use one cadence per "
                     "symbol."
                 )
-            by_symbol[symbol] = sub.cadence
+            by_symbol[symbol] = feed.cadence
 
     def _reload_declarations(self) -> None:
         """Re-resolve node topology, adapters, and instruments after config change.
@@ -272,12 +272,12 @@ class TradingEngine:
             dict(getattr(config, "node_bodies", None) or {})
         )
         self._adapters = self._validated_adapters(config)
-        self._validate_distinct_subscriptions()
+        self._validate_distinct_feeds()
         declared_keys = {
-            sub.key()
-            for sub in self._nodes.resolve_subscriptions.run(
+            feed.key()
+            for feed in self._nodes.resolve_subscriptions.run(
                 ResolveSubscriptionsInput(self.strategy)
-            ).subscriptions
+            ).feeds
         }
         for key in list(self._buffers):
             if key not in declared_keys:
@@ -289,14 +289,14 @@ class TradingEngine:
     # ─────────────────────────────────────────────────────────────────
 
     def warmup(self, now: datetime.datetime, venue: Venue | None = None) -> bool:
-        """Best-effort, off-path pre-warm of the per-subscription buffers.
+        """Best-effort, off-path pre-warm of the per-feed buffers.
 
-        Seeds each declared subscription's window (the same lookback ``decide``
-        would read) so the first live bar after market open is served from the
+        Seeds each declared feed's window (the same lookback ``decide`` would
+        read) so the first live bar after market open is served from the
         warmed buffer. Data is read from the venue's ``data_source`` when the
         engine has no handler of its own (venue-owned data). Runs off the
         decision path and emits no monitor events; a failure just means the
-        first tick runs cold. Returns True if any subscription warmed.
+        first tick runs cold. Returns True if any feed warmed.
         """
         data_source = (
             getattr(venue, "data_source", None) or self.data_handler
@@ -310,20 +310,20 @@ class TradingEngine:
             return False
         end = pd.Timestamp(now)
         warmed = False
-        for sub in self._nodes.resolve_subscriptions.run(
+        for feed in self._nodes.resolve_subscriptions.run(
             ResolveSubscriptionsInput(self.strategy)
-        ).subscriptions:
+        ).feeds:
             start = end - pd.Timedelta(days=self._lookback_days)
             try:
-                window = get_data(sub, start, end)
+                window = get_data(feed, start, end)
             except Exception as e:  # warm is best-effort
-                self._log.exception("warmup failed for %s: %s", sub.key(), e)
+                self._log.exception("warmup failed for %s: %s", feed.key(), e)
                 continue
             if window is not None and not window.empty:
-                self._buffers[sub.key()] = window
+                self._buffers[feed.key()] = window
                 warmed = True
                 self._last_delivered.setdefault(
-                    sub.key(), closed_bar_asof(end, sub.cadence)
+                    feed.key(), closed_bar_asof(end, feed.cadence)
                 )
         self._prune_buffers()
         return warmed
@@ -360,19 +360,19 @@ class TradingEngine:
             self._reload_declarations()
             self._config_fingerprint = self._fingerprint_config(config)
 
-        # 1. ResolveSubscriptions — the declared (instrument, datatype, cadence) list.
-        subs = self._nodes.resolve_subscriptions.run(
+        # 1. ResolveSubscriptions — the declared feed list (bars at a cadence).
+        feeds = self._nodes.resolve_subscriptions.run(
             ResolveSubscriptionsInput(strategy)
-        ).subscriptions
-        if not subs:
-            self._log.warning("[%s] No subscriptions declared — skipping.", s_name)
+        ).feeds
+        if not feeds:
+            self._log.warning("[%s] No feeds declared — skipping.", s_name)
             return
 
-        # 2. DetermineDue — the due subscriptions for this tick (custom
+        # 2. DetermineDue — the due feeds for this tick (custom
         # scheduling rule or the cadence default).
         due = self._nodes.determine_due.run(
             DetermineDueInput(
-                subscriptions=subs,
+                feeds=feeds,
                 now=now_ts,
                 venue=venue,
                 last_delivered=self._last_delivered,
@@ -381,19 +381,19 @@ class TradingEngine:
         if not due:
             return
 
-        # Bar-advance convergence — a custom scheduling rule may return *more*
-        # due subscriptions than a closed bar actually advanced (e.g. a 30-min
-        # rule on hourly bars). Backtest ticks at subscription bar stamps while
-        # live ticks every minute, so a rule that fires between bars would
-        # diverge the two environments. Keep the decision grid bar-driven: a
-        # due subscription only fires the body when its closed bar-open at
-        # *now* advanced past the last delivered one (a custom scheduling node
-        # body remains bar-driven).
+        # Closed-bar convergence — a custom scheduling rule may return *more*
+        # due feeds than a closed bar actually advanced (e.g. a 30-min rule on
+        # hourly bars). Backtest ticks at feed bar stamps while live ticks
+        # every minute, so a rule that fires between bars would diverge the two
+        # environments. Keep the decision grid closed-bar driven: a due feed
+        # only fires the body when its closed bar-open at *now* advanced past
+        # the last delivered one (a custom scheduling node body remains
+        # closed-bar driven).
         due = [
-            s
-            for s in due
-            if self._last_delivered.get(s.key()) is None
-            or closed_bar_asof(now_ts, s.cadence) > self._last_delivered[s.key()]
+            f
+            for f in due
+            if self._last_delivered.get(f.key()) is None
+            or closed_bar_asof(now_ts, f.cadence) > self._last_delivered[f.key()]
         ]
         if not due:
             return
@@ -407,13 +407,12 @@ class TradingEngine:
         if not due:
             return
 
-        # 4. ServeData — serve the due subscriptions' data windows (bars
-        # today; any datatype on the subscription port) into the
-        # per-subscription buffers; non-due subscriptions keep their last
-        # served frame.
+        # 4. ServeData — serve the due feeds' data windows (bars today; any
+        # datatype on the port) into the per-feed buffers; non-due feeds keep
+        # their last served frame.
         served = self._nodes.serve_data.run(
             ServeDataInput(
-                subscriptions=due,
+                feeds=due,
                 now=now_ts,
                 venue=venue,
                 buffers=self._buffers,
@@ -482,7 +481,7 @@ class TradingEngine:
         record = {
             "now": _iso(now_ts),
             "strategy": s_name,
-            "due_subscriptions": [tuple(k) for k in due_keys],
+            "due_feeds": [tuple(k) for k in due_keys],
             "decisions": [_item_record(d) for d in decisions],
             "fills": [None if f is None else _fill_record(f) for f in fills],
         }

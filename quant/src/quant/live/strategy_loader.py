@@ -5,17 +5,18 @@ from quant.live.protocols import LiveStrategyProtocol
 from quant.strategies import get_strategy  # layering-ok  (single dynamic-load line)
 
 
-# Subscription-union reader: config is the source of truth (the declarative
+# Feed-declaration reader: config is the source of truth (the declarative
 # surface), falling back to the strategy instance/class attributes for stubs
 # and legacy test doubles. Lives beside the loading logic that consumes a
 # strategy's declarations.
-def declared_subscriptions(strategy) -> list[Any]:
-    """The strategy's declared ``(instrument, datatype, cadence)`` list."""
+def declared_feeds(strategy) -> list[Any]:
+    """The strategy's declared bars feeds (one ``(venue, symbol, datatype,
+    cadence)`` identity each)."""
     config = getattr(strategy, "config", None)
-    subs = list(getattr(config, "subscriptions", None) or [])
-    if not subs:
-        subs = list(getattr(strategy, "subscriptions", None) or [])
-    return subs
+    feeds = list(getattr(config, "feeds", None) or [])
+    if not feeds:
+        feeds = list(getattr(strategy, "feeds", None) or [])
+    return feeds
 
 
 # Client names that imply a live/production environment.

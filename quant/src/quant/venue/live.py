@@ -18,8 +18,8 @@ The shared ``TradingEngine.process_strategy`` loop drives ordering solely
 through :meth:`submit` (the typed-order seam); the legacy scheduling/gating
 duck surface (``should_run`` / ``data_end_dt`` / ``get_precomputed_signal`` /
 ``active_positions`` / ``enter`` / ``exit`` / lifecycle hooks / ``record_run``)
-is deleted with the engine phasing it served — the engine gates by
-per-subscription cadence plus the venue's session calendar.
+is deleted with the engine phasing it served — the engine gates by per-feed
+cadence plus the venue's session calendar.
 
 Failures surface as errors: a broker or reconciliation failure raises rather
 than being silently swallowed; only a *gated/rejected* order returns ``None``.

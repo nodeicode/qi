@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from quant.data import Feed
 from quant.data.ws.protocols import MinuteBar
 from quant.utils.time import EquitySessionClock, closed_bar_asof
 
@@ -328,6 +329,19 @@ class TestGetHistoricalDataCacheHit:
         assert result.index.tz is None
         # Seeded at 15:00 UTC → wall clock preserved after strip
         assert result.index[0].hour >= 14
+
+    def test_feed_port_routes_symbol_and_cadence(self, handler: Any) -> None:
+        """The feed port (``get_data(feed, ...)``) routes the feed's symbol and
+        cadence into the cache/REST engine and returns the canonical bars shape
+        with a naive-UTC index — the same window read the backtest root serves.
+        """
+        self._seed_cache(handler, "SPY", "1m")
+        feed = Feed(symbol="SPY", venue="paper", cadence="1m")
+        result = handler.get_data(feed, "2025-01-02 15:01", "2025-01-02 15:10")
+        assert not result.empty
+        assert "Open" in result.columns and "Close" in result.columns
+        assert isinstance(result.index, pd.DatetimeIndex)
+        assert result.index.tz is None
 
 
 class TestFinalizeEquityIndex:
@@ -717,10 +731,14 @@ class TestMemBarsFastPath:
             "2026-01-05 10:15",
         ]
         handler.seed_mem_bars(
-            "SPY", "15m", "all", TestMemBarsFastPath._seed_frame(stamps, 100)
+            Feed(symbol="SPY", cadence="15m"),
+            TestMemBarsFastPath._seed_frame(stamps, 100),
+            adjustment="all",
         )
         handler.seed_mem_bars(
-            "SPY", "15m", "raw", TestMemBarsFastPath._seed_frame(stamps, 200)
+            Feed(symbol="SPY", cadence="15m"),
+            TestMemBarsFastPath._seed_frame(stamps, 200),
+            adjustment="raw",
         )
 
     def test_covered_window_served_from_memory_without_cache(
@@ -808,7 +826,12 @@ class TestMemBarsFastPath:
                 },
                 index=_stamps,
             )
-            handler.seed_mem_bars("SPY", "15m", adj, _f, seed_end="2026-01-05 14:15")
+            handler.seed_mem_bars(
+                Feed(symbol="SPY", cadence="15m"),
+                _f,
+                seed_end="2026-01-05 14:15",
+                adjustment=adj,
+            )
         monkeypatch.setattr(
             handler,
             "_fetch_api_data",
@@ -1037,7 +1060,12 @@ class TestMemBarsFastPath:
                 },
                 index=_stamps,
             )
-            handler.seed_mem_bars("SPY", "15m", adj, _f, seed_end="2026-01-05 20:45")
+            handler.seed_mem_bars(
+                Feed(symbol="SPY", cadence="15m"),
+                _f,
+                seed_end="2026-01-05 20:45",
+                adjustment=adj,
+            )
 
         # Disk has no head rows; REST must never be hit.
         monkeypatch.setattr(handler._cache, "get", lambda *a, **k: None)
@@ -1125,7 +1153,12 @@ class TestMemBarsFastPath:
                 },
                 index=_stamps,
             )
-            handler.seed_mem_bars("SPY", "15m", adj, _f, seed_end="2026-01-05 20:45")
+            handler.seed_mem_bars(
+                Feed(symbol="SPY", cadence="15m"),
+                _f,
+                seed_end="2026-01-05 20:45",
+                adjustment=adj,
+            )
 
         # Only the banked prior-day tail must answer — never disk or REST.
         monkeypatch.setattr(handler._cache, "get", lambda *a, **k: None)
@@ -1183,16 +1216,9 @@ class _FakeBarSource:
         self.stops += 1
 
 
-def _subscription(symbol: str, cadence: str = "15m"):
-    """One bars Subscription for *symbol* at *cadence* (offline instrument)."""
-    from quant.data import Datatype, Subscription
-    from quant.instruments import EquityInstrument
-
-    return Subscription(
-        instrument=EquityInstrument(symbol=symbol, venue="backtest"),
-        datatype=Datatype.BARS,
-        cadence=cadence,
-    )
+def _feed(symbol: str, cadence: str = "15m") -> Feed:
+    """One bars Feed for *symbol* at *cadence* (offline identity)."""
+    return Feed(symbol=symbol, venue="paper", cadence=cadence)
 
 
 def test_reconcile_streams_derives_union_and_dedups_symbols(
@@ -1207,9 +1233,7 @@ def test_reconcile_streams_derives_union_and_dedups_symbols(
     monkeypatch.setattr(handler, "start_bar_stream", fake.start)
     monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
 
-    handler.reconcile_streams(
-        [_subscription("SPY", "15m"), _subscription("SPY", "15m")]
-    )
+    handler.reconcile_streams([_feed("SPY", "15m"), _feed("SPY", "15m")])
 
     assert fake.starts == [(("SPY",), "15m")]  # one stream, dedup'd symbols
 
@@ -1222,8 +1246,8 @@ def test_reconcile_streams_noop_when_basket_unchanged(
     monkeypatch.setattr(handler, "start_bar_stream", fake.start)
     monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
 
-    handler.reconcile_streams([_subscription("SPY", "15m")])
-    handler.reconcile_streams([_subscription("SPY", "15m")])  # same basket
+    handler.reconcile_streams([_feed("SPY", "15m")])
+    handler.reconcile_streams([_feed("SPY", "15m")])  # same basket
 
     assert len(fake.starts) == 1  # no restart on the no-op diff
     assert fake.stops == 1  # the fresh first reconcile's pre-start stop is the only one
@@ -1237,10 +1261,8 @@ def test_reconcile_streams_restarts_when_symbol_added(
     monkeypatch.setattr(handler, "start_bar_stream", fake.start)
     monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
 
-    handler.reconcile_streams([_subscription("SPY", "15m")])
-    handler.reconcile_streams(
-        [_subscription("SPY", "15m"), _subscription("QQQ", "15m")]
-    )
+    handler.reconcile_streams([_feed("SPY", "15m")])
+    handler.reconcile_streams([_feed("SPY", "15m"), _feed("QQQ", "15m")])
 
     # The changed diff stopped the old stream. Reconcile always stops before
     # starting, so the fresh first reconcile is one no-op stop + one real stop.
@@ -1260,7 +1282,7 @@ def test_reconcile_streams_skips_unsupported_interval(
     monkeypatch.setattr(handler, "start_bar_stream", fake.start)
     monkeypatch.setattr(handler, "stop_bar_stream", fake.stop)
 
-    handler.reconcile_streams([_subscription("SPY", "1d")])
+    handler.reconcile_streams([_feed("SPY", "1d")])
 
     assert fake.starts == []  # 1d is not bucketable from a minute stream
 

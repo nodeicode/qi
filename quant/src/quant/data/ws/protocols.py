@@ -44,10 +44,10 @@ class BarSink(Protocol):
     def on_minute(self, bar: MinuteBar, interval: str = "15m") -> None:
         raise NotImplementedError
 
-    def seed(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
+    def seed(self, feed, frame, seed_end=None, *, adjustment="all") -> None:
         raise NotImplementedError
 
-    def merge(self, ticker, interval, adjustment, frame) -> None:
+    def merge(self, feed, frame, *, adjustment="all") -> None:
         raise NotImplementedError
 
 

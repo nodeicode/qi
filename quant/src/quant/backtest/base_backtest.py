@@ -5,9 +5,8 @@ import numpy as np
 import pandas as pd
 
 from quant.backtest.utils import calculate_metrics
+from quant.data._shapes import Feed
 from quant.data._times import parse_naive_utc, to_naive_index, to_naive_utc
-from quant.data.subscription import Datatype, Subscription
-from quant.instruments import EquityInstrument
 from quant.utils.strategy_config import BaseStrategyConfig
 
 
@@ -67,13 +66,11 @@ class BaseBacktester:
             self.logger.addHandler(handler)
         self.logger.propagate = False
 
-    def _daily_subscription(self, ticker: str) -> Subscription:
-        """A daily equity bars subscription for *ticker* (metric/benchmark reads)."""
-        return Subscription(
-            instrument=EquityInstrument(
-                symbol=ticker, venue=getattr(self, "venue", "backtest")
-            ),
-            datatype=Datatype.BARS,
+    def _daily_feed(self, ticker: str) -> Feed:
+        """A daily equity bars feed for *ticker* (metric/benchmark reads)."""
+        return Feed(
+            symbol=ticker,
+            venue=getattr(self, "venue", "backtest"),
             cadence="1d",
         )
 
@@ -90,7 +87,7 @@ class BaseBacktester:
         # 1. Fetch Daily Data for MTM Calculation (typed single data surface)
         try:
             df_daily = self.data_handler.get_data(
-                self._daily_subscription(self.ticker),
+                self._daily_feed(self.ticker),
                 self.start_date,
                 self.end_date,
             )
@@ -238,7 +235,7 @@ class BaseBacktester:
 
         # Fetch Benchmark Data (1d) through the typed single data surface.
         bench_df = self.data_handler.get_data(
-            self._daily_subscription(target_benchmark),
+            self._daily_feed(target_benchmark),
             self.start_date,
             self.end_date,
         )
