@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time as _time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -59,12 +60,16 @@ class Delivered:
     ``feed`` is the feed identity the frame belongs to (its cadence drives the
     session gate), ``data`` is the settled data the author body reads, and
     ``now`` is the delivery instant (tz-naive UTC) — the deterministic time
-    budget the run gates and records against.
+    budget the run gates and records against. ``emit_ns`` is the producer's
+    monotonic perf-counter stamp at publish time (``0`` when a host builds the
+    frame directly and stamps nothing); it feeds the telemetry-only
+    emit-to-process latency observation and never enters the decision record.
     """
 
     feed: Feed
     data: object
     now: pd.Timestamp
+    emit_ns: int = 0
 
 
 def _iso(value: datetime | pd.Timestamp) -> str:
@@ -199,6 +204,10 @@ class StrategyBase:
         # transcript as the replay/golden artifact).
         self._records: list[dict[str, Any]] = []
         self._monitor_emit = monitor_emit
+        # Accumulator for the telemetry-only emit-to-process latency samples;
+        # drained into one aggregate observation at the end of each run cycle
+        # and never into the decision record.
+        self._emit_process_samples: list[int] = []
         self._log = logging.getLogger(
             f"{__name__}.{getattr(self, 'name', None) or type(self).__name__}"
         )
@@ -242,9 +251,18 @@ class StrategyBase:
 
         *now* is the delivery instant (naive-UTC); the session gate and the
         decision record use it. The queue is per-strategy, so concurrent
-        producers (the live cadence driver, streams) fan in order.
+        producers (the live cadence driver, streams) fan in order. Each
+        published frame is stamped with the current perf-counter instant so
+        its emit-to-process wait can be observed (telemetry-only).
         """
-        self._queue.put_nowait(Delivered(feed, data, _canonical_now(now)))
+        self._queue.put_nowait(
+            Delivered(
+                feed,
+                data,
+                _canonical_now(now),
+                emit_ns=_time.perf_counter_ns(),
+            )
+        )
 
     def next_closed(self, feed: Feed, now: object) -> pd.Timestamp | None:
         """The newest closed bar-open for *feed* as of *now* not yet published.
@@ -334,8 +352,11 @@ class StrategyBase:
 
         The deterministic replay feeds frames via :meth:`publish` and calls
         this inside the same task — no yield, no event-loop interleaving, so
-        backtest frame order is exactly the published order. Returns the
-        records of the drained frames.
+        backtest frame order is exactly the published order. ``run`` drains
+        via this same seam, so each due run also emits one aggregate
+        emit-to-process latency observation at the end of the drain (skipped
+        with no stamped frames or no monitor hook; telemetry-only). Returns
+        the records of the drained frames.
         """
         records: list[dict[str, Any]] = []
         while True:
@@ -346,6 +367,7 @@ class StrategyBase:
             record = self._process(item, venue)
             if record is not None:
                 records.append(record)
+        self._emit_process_latency()
         return records
 
     def run_sync(
@@ -355,21 +377,89 @@ class StrategyBase:
 
         Equivalent to publishing + pumping for each frame in order; provided
         for hosts (e.g. the backtester) that build the frame sequence
-        themselves. Gated frames produce no record.
+        themselves. Gated frames produce no record. Emits one aggregate
+        emit-to-process latency observation after the batch (when stamped
+        frames were processed and a monitor hook is wired; telemetry-only).
         """
-        return [
-            record
-            for record in (self._process(item, venue) for item in frames)
-            if record is not None
-        ]
+        records: list[dict[str, Any]] = []
+        for item in frames:
+            record = self._process(item, venue)
+            if record is not None:
+                records.append(record)
+        self._emit_process_latency()
+        return records
 
     def run_tick(
         self, feed: Feed, data: object, *, now: object, venue: Venue
     ) -> dict[str, Any] | None:
-        """Process one published frame in isolation; returns its record."""
-        return self._process(Delivered(feed, data, _canonical_now(now)), venue)
+        """Process one published frame in isolation; returns its record.
+
+        The frame is stamped with the current perf-counter instant as its
+        emit-to-process latency seed and one aggregate observation is emitted
+        afterwards (skip when no monitor hook; never into the record).
+        """
+        record = self._process(
+            Delivered(
+                feed,
+                data,
+                _canonical_now(now),
+                emit_ns=_time.perf_counter_ns(),
+            ),
+            venue,
+        )
+        self._emit_process_latency()
+        return record
 
     # ── internals ─────────────────────────────────────────────────────────
+    def _record_wake_latency(self, item: Delivered) -> None:
+        """Accumulate one emit-to-process latency sample for *item*.
+
+        The sample is the monotonic elapsed time between the producer's
+        ``emit_ns`` stamp and this dispatch, later capped into a per-run
+        aggregate observation. Only a stamped frame (``emit_ns > 0``)
+        contributes; a host-built frame without a stamp is skipped. With no
+        monitor hook wired the read is skipped entirely so a telemetry-free
+        run pays nothing extra.
+        """
+        if self._monitor_emit is None or item.emit_ns <= 0:
+            return
+        self._emit_process_samples.append(_time.perf_counter_ns() - item.emit_ns)
+
+    def _emit_process_latency(self) -> None:
+        """Emit ONE aggregate emit-to-process latency observation this cycle.
+
+        Caps the samples drained since the last emission with ``min`` / ``p50``
+        / ``p95`` / ``max`` in milliseconds (monotonic:
+        ``min <= p50 <= p95 <= max``). Skips entirely when no stamped frame
+        was processed or no monitor hook is wired. The accumulator is always
+        drained so ``pump`` / ``run_sync`` / ``run_tick`` emit at most one
+        observation each; the payload is telemetry-only and never enters the
+        decision record.
+        """
+        samples = sorted(self._emit_process_samples)
+        self._emit_process_samples = []
+        if not samples or self._monitor_emit is None:
+            return
+
+        def _pct(p: float) -> float:
+            # Linear interpolation of the percentile rank over the sorted
+            # samples (a single sample yields its own value for every pct).
+            rank = p * (len(samples) - 1)
+            lo = int(rank)
+            hi = min(lo + 1, len(samples) - 1)
+            return samples[lo] * (1 - (rank - lo)) + samples[hi] * (rank - lo)
+
+        self._monitor_emit(
+            {
+                "kind": "emit_to_process",
+                "strategy": self._log.name,
+                "min_ms": round(samples[0] / 1_000_000, 6),
+                "p50_ms": round(_pct(0.50) / 1_000_000, 6),
+                "p95_ms": round(_pct(0.95) / 1_000_000, 6),
+                "max_ms": round(samples[-1] / 1_000_000, 6),
+            }
+        )
+
     def _process(self, item: Delivered, venue: Venue) -> dict[str, Any] | None:
         """One deterministic dispatch unit: gate → decide → submit → record.
 
@@ -384,6 +474,7 @@ class StrategyBase:
         if not self._session_allows(feed, now, venue):
             self._log.debug("skipping %s frame at %s: venue session closed", feed, now)
             return None
+        self._record_wake_latency(item)
 
         portfolio = self._portfolio_view(now, venue)
         with Span(

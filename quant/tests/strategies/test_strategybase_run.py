@@ -12,6 +12,7 @@ decision-record entries.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 
 import pandas as pd
@@ -101,6 +102,22 @@ class _Minimal(StrategyBase):
 
 def _minimal() -> _Minimal:
     return _Minimal(_config())
+
+
+def _monitored() -> tuple[_Minimal, list]:
+    """A minimal strategy whose emit hook is stamped post-construction (the
+    live trader stamps loaded strategies the same way); returns the strategy
+    and the list every emitted telemetry event lands in."""
+    events: list = []
+    strategy = _Minimal(_config())
+    strategy._monitor_emit = events.append
+    return strategy, events
+
+
+def _assert_emit_to_process(obs: dict) -> None:
+    """One aggregate latency observation with monotonic percentiles (ms)."""
+    assert obs.get("kind") == "emit_to_process"
+    assert obs["min_ms"] <= obs["p50_ms"] <= obs["p95_ms"] <= obs["max_ms"]
 
 
 class TestRunPipeline:
@@ -214,3 +231,102 @@ class TestPubSubSeam:
         assert len(strategy.seen) == 1 and strategy.seen[0].equals(f1)
         assert len(records) == 1
         assert len(client.submitted) == 1
+
+
+class TestEmitToProcessLatency:
+    """Telemetry-only emit-to-process latency: exactly one aggregate
+    observation per pump/run/run_sync/run_tick drain (min<=p50<=p95<=max),
+    and ``emit_ns`` never appears in the decision record."""
+
+    def test_pump_emits_one_observation_records_carry_no_emit_ns(self) -> None:
+        strategy, events = _monitored()
+        venue, _client = _venue()
+        strategy.publish(_INTRADAY, _frame(100.0, 102.0), now=_OPEN_NOW)
+        strategy.publish(_INTRADAY, _frame(102.0, 104.0), now=_OPEN_NOW)
+        records = strategy.pump(venue)
+
+        assert len(records) == 2
+        assert all("emit_ns" not in r for r in records)
+        obs = [e for e in events if e.get("kind") == "emit_to_process"]
+        assert len(obs) == 1
+        _assert_emit_to_process(obs[0])
+
+    def test_run_sync_stamped_frames_emit_one_observation(self) -> None:
+        strategy, events = _monitored()
+        venue, _client = _venue()
+        # A host can stamp frames too; unstamped (emit_ns=0) frames are the
+        # skip case below.
+        stamped = Delivered(
+            _INTRADAY,
+            _frame(1.0, 2.0),
+            _OPEN_NOW,
+            emit_ns=time.perf_counter_ns(),
+        )
+        records = strategy.run_sync(venue, [stamped])
+
+        assert len(records) == 1
+        assert "emit_ns" not in records[0]
+        obs = [e for e in events if e.get("kind") == "emit_to_process"]
+        assert len(obs) == 1
+        _assert_emit_to_process(obs[0])
+
+    def test_run_sync_unstamped_host_frames_emit_nothing(self) -> None:
+        """Host-built frames without an ``emit_ns`` stamp (the backtest case)
+        produce no observation."""
+        strategy, events = _monitored()
+        venue, _client = _venue()
+        records = strategy.run_sync(
+            venue, [Delivered(_INTRADAY, _frame(1.0, 2.0), _OPEN_NOW)]
+        )
+
+        assert len(records) == 1
+        assert all("emit_ns" not in r for r in records)
+        assert "emit_to_process" not in {e.get("kind") for e in events}
+
+    def test_run_emits_one_observation_per_due_drain(self) -> None:
+        class _PublishingMinimal(StrategyBase):
+            name = "publishing_minimal"
+
+            def fetch(self, now: object, venue: Venue) -> None:
+                # One due run publishes one frame for its declared feed.
+                self.publish(_DAILY, _frame(1.0, 2.0), now=now)
+
+            def decide(self, data: object, portfolio: object) -> list[Order]:
+                return []
+
+        events: list = []
+        strategy = _PublishingMinimal(_config())
+        strategy._monitor_emit = events.append
+        venue, _client = _venue()
+
+        asyncio.run(strategy.run(venue, source=[_OPEN_NOW]))
+
+        obs = [e for e in events if e.get("kind") == "emit_to_process"]
+        assert len(obs) == 1
+        _assert_emit_to_process(obs[0])
+        assert all("emit_ns" not in r for r in strategy.records)
+
+    def test_run_tick_emits_one_observation(self) -> None:
+        strategy, events = _monitored()
+        venue, _client = _venue()
+        record = strategy.run_tick(
+            _INTRADAY, _frame(1.0, 2.0), now=_OPEN_NOW, venue=venue
+        )
+
+        assert record is not None
+        assert "emit_ns" not in record
+        obs = [e for e in events if e.get("kind") == "emit_to_process"]
+        assert len(obs) == 1
+        _assert_emit_to_process(obs[0])
+
+    def test_no_hook_skips_everything(self) -> None:
+        """Without a monitor hook no samples accumulate and no observation is
+        emitted; records stay clean and the decision path is unchanged."""
+        strategy = _minimal()
+        venue, _client = _venue()
+        strategy.publish(_INTRADAY, _frame(1.0, 2.0), now=_OPEN_NOW)
+        records = strategy.pump(venue)
+
+        assert len(records) == 1
+        assert "emit_ns" not in records[0]
+        assert strategy._emit_process_samples == []
