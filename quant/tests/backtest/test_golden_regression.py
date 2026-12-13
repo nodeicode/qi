@@ -98,11 +98,12 @@ def test_final_equity_matches_golden(golden_expected):
     )
 
 
-def test_transcript_is_recorded_and_deterministic():
+def test_transcript_is_recorded_and_deterministic(golden_expected):
     """The reshaped engine records a deterministic (event+body+venue) transcript."""
     first = _run_once()
     assert first["transcript"], "the run must record decision-transcript entries"
     assert _run_once()["transcript"] == first["transcript"]
+    assert first["transcript"] == golden_expected["transcript"]
 
 
 def test_realized_fallback_dedupes_same_timestamp_trades() -> None:

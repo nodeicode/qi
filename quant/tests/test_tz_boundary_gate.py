@@ -32,6 +32,7 @@ _ROOT = Path(__file__).resolve().parents[1] / "src" / "quant"
 
 _DISALLOWED_RELS = [
     "core/protocols.py",
+    "core/strategy.py",
     "backtest/backtester.py",
     "backtest/base_backtest.py",
     "backtest/backtest_data_handler.py",

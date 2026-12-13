@@ -243,6 +243,8 @@ def test_threads_run_n_strategies_on_one_venue_independently() -> None:
     import concurrent.futures
     from datetime import timezone as _tz
 
+    import pandas as pd
+
     from quant.order import make_order
     from quant.portfolio import Portfolio, Side
 
@@ -273,28 +275,36 @@ def test_threads_run_n_strategies_on_one_venue_independently() -> None:
             self.advance_closed(self.feeds[0], boundary)
 
         def decide(self, data, portfolio) -> list:
-            bars = data if isinstance(data, object) else []
-            if not hasattr(bars, "empty") or bars.empty:
+            bars = data if hasattr(data, "empty") else None
+            if bars is None or bars.empty:
                 return []
+            close = getattr(bars, "Close", None)
+            if close is None or len(close) == 0:
+                return []
+            # BUY a single share against a freshly served close series.
             return [make_order(self.instruments[0], Side.BUY, 1, strategy=self.name)]
 
     venue = _PubVenue()
     now = datetime.datetime(2024, 1, 2, 9, 30, tzinfo=datetime.UTC)
-    venue.data_source.get_data.return_value = SimpleNamespace(
-        empty=False, columns=["Close"]
+    venue.data_source.get_data.return_value = pd.DataFrame(
+        {"Close": [100.0, 100.5]},
+        index=pd.to_datetime(["2024-01-02 09:30", "2024-01-02 09:31"]),
     )
     stubs = [_PubStrat(f"t{i}_paper") for i in range(4)]
     for s in stubs:
         venue.execution_client.submit.return_value = None
 
     def drive(s) -> int:
-        return len(asyncio.run(s.run(venue, [now])))
+        records = asyncio.run(s.run(venue, [now]))
+        # A submitted frame is recorded even when the author body returns no
+        # orders, so count the actual BUY decisions, not just the record rows.
+        return sum(len(r["decisions"]) for r in records)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         counts = list(ex.map(drive, stubs))
 
-    # Each strategy's loop decided at least one frame independently.
-    assert all(c >= 1 for c in counts), f"all loops must decide: {counts}"
+    # Each strategy's loop made one BUY decision off its own close series.
+    assert all(c >= 1 for c in counts), f"all loops must decide BUY: {counts}"
 
 
 def test_start_registers_each_loop_independently() -> None:
