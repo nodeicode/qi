@@ -1,11 +1,11 @@
 """Venue is the order seam (spec `strategy-authoring` / `execution`).
 
 Verifies the order flow: the author body builds typed ``Order`` objects
-through ``make_order(instrument, …)``, the engine submits them to the declared
-venue's execution client, and the venue's reported fills feed the Portfolio
-the strategy reads. The strategy surface holds only the venue declaration and
-typed seams — no broker SDK is reachable. Covers the backtest execution
-client's market/limit fill semantics and the no-fill (``None``) paths.
+through ``make_order(instrument, …)``, the strategy-owned run path submits them
+to the declared venue's execution client, and the venue's reported fills feed
+the Portfolio the strategy reads. The strategy surface holds only the venue
+declaration and typed seams — no broker SDK is reachable. Covers the backtest
+execution client's market/limit fill semantics and the no-fill (``None``) paths.
 """
 
 from __future__ import annotations
@@ -19,8 +19,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from quant.core.engine import TradingEngine
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Side
@@ -38,9 +37,7 @@ class OrderStrategy(Strategy):
     name = "order_strategy"
     venue = "backtest"
     instruments: ClassVar[list] = [_ES]
-    subscriptions: ClassVar[list] = [
-        Subscription(instrument=_ES, datatype=Datatype.BARS, cadence="1h")
-    ]
+    feeds: ClassVar[list] = [Feed(symbol="ES", venue="backtest", cadence="1h")]
     config = BaseStrategyConfig(
         PRE_LOAD_DAYS=60,
         INITIAL_CAPITAL=100_000.0,
@@ -52,33 +49,59 @@ class OrderStrategy(Strategy):
         MIN_SIGNAL_CONFIDENCE=0.0,
         BASE_SLIPPAGE_FACTOR=0.0,
         instruments=[_ES],
-        subscriptions=[
-            Subscription(instrument=_ES, datatype=Datatype.BARS, cadence="1h")
-        ],
+        feeds=[Feed(symbol="ES", venue="backtest", cadence="1h")],
         venue="backtest",
     )
 
-    def decide(self, events, portfolio) -> list:
-        # No events/portfolio reading here: the body simply decides to act.
+    def fetch(self, now, venue) -> None:
+        # Data entry: publish the just-closed window of each declared feed
+        # (cadence-advanced via ``next_closed``) so decisions run on settled bars.
+        data_source = getattr(venue, "data_source", None)
+        for feed in self.feeds:
+            closed = self.next_closed(feed, now)
+            if closed is None:
+                continue
+            get_data = getattr(data_source, "get_data", None)
+            if get_data is None:
+                continue
+            start = closed - pd.Timedelta(days=60)
+            self.publish(feed, get_data(feed, start, closed), now=now)
+
+    def decide(self, data, portfolio) -> list:
+        # No data/portfolio reading here: the body simply decides to act.
         return [make_order(_ES, "BUY", 8, strategy=self.name)]
 
 
-class _FakeDataHandler:
-    """Enough of the data-handler surface for construction (never fetched)."""
+def _frame() -> pd.DataFrame:
+    """One settled 1h bar the strategy's run dispatches against."""
+    return pd.DataFrame(
+        {
+            "Open": [100.0],
+            "High": [101.0],
+            "Low": [99.0],
+            "Close": [100.5],
+            "Volume": [1000],
+        },
+        index=pd.DatetimeIndex(["2024-01-02 14:00"]),
+    )
 
-    def get_data(self, *args, **kwargs):
-        return None
 
+def _drive(strategy: Strategy, venue, *, now=None) -> None:
+    """Drive one dispatched frame through the strategy-owned run path.
 
-def _engine() -> TradingEngine:
-    return TradingEngine(OrderStrategy(), data_handler=_FakeDataHandler())
+    ``StrategyBase.run_tick`` publishes the frame straight into the delivery
+    queue and processes it through the venue session gate → decide → venue
+    submission — the one pipeline backtest and live share.
+    """
+    now = now if now is not None else pd.Timestamp("2024-01-02 15:00")
+    strategy.run_tick(strategy.feeds[0], _frame(), now=now, venue=venue)
 
 
 def _spy_client(submitted: list[Order]):
     """A minimal execution client that captures submitted orders.
 
-    Accepts (and ignores) the shared-loop ``now``/``cadence`` kwargs the engine
-    passes through the typed-order seam.
+    Accepts (and ignores) the shared-loop ``now``/``cadence`` kwargs the run
+    path passes through the typed-order seam.
     """
     return type(
         "SpyClient",
@@ -95,7 +118,7 @@ def _spy_client(submitted: list[Order]):
 class TestOrderReachesVenue:
     def test_decide_order_submitted_to_venue_execution_client(self) -> None:
         strategy = OrderStrategy()
-        decisions = strategy.decide([], Portfolio(starting_equity=100_000.0))
+        decisions = strategy.decide(_frame(), Portfolio(starting_equity=100_000.0))
         assert len(decisions) == 1
         order = decisions[0]
         assert isinstance(order, Order)
@@ -106,9 +129,7 @@ class TestOrderReachesVenue:
 
         submitted: list[Order] = []
         venue = BacktestVenue(execution_client=_spy_client(submitted))
-        engine = _engine()
-
-        engine.submit_decisions(venue, decisions)
+        _drive(strategy, venue)
 
         assert len(submitted) == 1
         assert submitted[0].side is Side.BUY
@@ -116,19 +137,26 @@ class TestOrderReachesVenue:
         assert submitted[0].instrument is _ES
         assert submitted[0].strategy == "order_strategy"
 
-    def test_engine_reports_one_fill_per_order(self) -> None:
+    def test_run_reports_one_fill_per_order(self) -> None:
+        """A rejected (None) fill still consumes the order's submit slot."""
         strategy = OrderStrategy()
         submissions: list[Order] = []
 
         class _Client:
-            def submit(self, order, **kwargs):
+            def submit(self, order, *, now=None, cadence=None):
+                del now, cadence
                 submissions.append(order)
                 return None  # a rejected order still consumes the submit slot
 
-        fills = _engine().submit_decisions(
-            BacktestVenue(execution_client=_Client()), strategy.decide([], None)
+        venue = BacktestVenue(execution_client=_Client())
+        record = strategy.run_tick(
+            strategy.feeds[0],
+            _frame(),
+            now=pd.Timestamp("2024-01-02 15:00"),
+            venue=venue,
         )
-        assert len(fills) == 1 and fills[0] is None
+        assert record is not None
+        assert len(record["fills"]) == 1 and record["fills"][0] is None
 
 
 # ========================================================================
@@ -145,8 +173,9 @@ class TestFillFeedsPortfolio:
         venue = BacktestVenue(execution_client=client)
         order = make_order(_ES, "BUY", 8, strategy="order_strategy")
 
-        fills = _engine().submit_decisions(venue, [order])
-        assert len(fills) == 1 and fills[0] is not None
+        fills = venue.execution_client.submit(order)
+        assert isinstance(fills, list) is False and fills is not None
+        assert fills.qty == 8
 
         pos = pf.position("backtest", "ES")
         assert pos is not None
@@ -162,7 +191,7 @@ class TestFillFeedsPortfolio:
         )
         order = make_order(_SPY, "SELL", 10, strategy="order_strategy")
 
-        _engine().submit_decisions(BacktestVenue(execution_client=client), [order])
+        BacktestVenue(execution_client=client).execution_client.submit(order)
         pos = pf.position("backtest", "SPY")
         assert pos is not None and pos.direction == -1 and pos.qty == 10
 
@@ -560,7 +589,7 @@ class TestFillLedger:
         venue = BacktestVenue(execution_client=_spy_client(submissions))
         built = make_order(_ES, Side.SELL, 1, strategy="order_strategy", tag="exit")
 
-        _engine().submit_decisions(venue, [built])
+        venue.execution_client.submit(built)
 
         assert len(submissions) == 1
         sub = submissions[0]

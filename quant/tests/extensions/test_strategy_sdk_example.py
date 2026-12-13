@@ -1,11 +1,12 @@
 """Guards the add-a-strategy example in ``agents/strategy-sdk.md``.
 
-The exact strategy / config / registry / engine / backtest steps documented in
-that agent doc are reproduced here so the doc's example is backed by a real
-green test, and the spec `strategy-sdk` scenarios (missing method rejected,
-wrong config-type rejected, valid strategy accepted) hold for it. The example
-strategy is written against the declarative surface: typed instrument +
-``bars`` subscription + a venue, with a single author body ``decide``.
+The exact strategy / config / registry / backtest steps documented in that
+agent doc are reproduced here so the doc's example is backed by a real green
+test, and the spec `strategy-sdk` scenarios (missing method rejected, wrong
+config-type rejected, valid strategy accepted) hold for it. The example
+strategy is written against the strategy-owned surface: typed instrument +
+``Feed`` declaration + a venue, with a data entry ``fetch(now, venue)`` and a
+single author body ``decide(data, portfolio)`` inheriting ``StrategyBase.run``.
 """
 
 from __future__ import annotations
@@ -18,14 +19,14 @@ import pandas as pd
 import pytest
 
 from quant.backtest.backtester import Backtester
-from quant.core.engine import TradingEngine
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.portfolio import Side
 from quant.strategies import STRATEGY_REGISTRY, get_strategy
 from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.venue.base import Venue
 
 
 # ── the doc's example strategy (mirrors agents/strategy-sdk.md) ──────────────
@@ -55,14 +56,8 @@ class DemoMAConfig(BaseStrategyConfig):
 
     # --- Declarative declarations ---
     instruments: list = field(default_factory=lambda: [_demo_instrument()])
-    subscriptions: list = field(
-        default_factory=lambda: [
-            Subscription(
-                instrument=_demo_instrument(),
-                datatype=Datatype.BARS,
-                cadence="1d",
-            )
-        ]
+    feeds: list = field(
+        default_factory=lambda: [Feed(symbol="SPY", venue="backtest", cadence="1d")]
     )
     venue: str = "backtest"
 
@@ -73,23 +68,32 @@ class DemoMAConfig(BaseStrategyConfig):
 
 class DemoMAStrategy(Strategy):
     """Fast>slow → BUY, fast<slow → exit. One registry line; runs identically
-    in backtest and live (the engine + venue are the only seams)."""
+    in backtest and live (the venue is the only seam)."""
 
     name: ClassVar[str] = "demo_ma"
+    venue: ClassVar[str] = "backtest"
 
     def __init__(self, config: DemoMAConfig | None = None) -> None:
         self.config = config or DemoMAConfig()
-        # Mirror the declared config onto the instance surface the engine and
-        # data port read (instruments / subscriptions / venue).
-        self.instruments: list = list(self.config.instruments)
-        self.subscriptions: list = list(self.config.subscriptions)
-        self.venue: str = self.config.venue or "backtest"
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
+    def fetch(self, now: object, venue: Venue) -> None:
+        """Data entry: publish the just-closed daily window (cadence-advanced)."""
+        data_source = getattr(venue, "data_source", None)
+        for feed in self.feeds:
+            closed = self.next_closed(feed, now)
+            if closed is None:
+                continue
+            get_data = getattr(data_source, "get_data", None)
+            if get_data is None:
+                continue
+            start = closed - pd.Timedelta(days=int(self.config.BARS_LOOKBACK_DAYS))
+            self.publish(feed, get_data(feed, start, closed), now=now)
+
+    def decide(self, data: object, portfolio: object) -> list:
         """Author body: exit on fast<slow, enter on fast>slow (no position)."""
-        bars = events.bars("SPY")
-        if bars is None or bars.empty:
+        bars = data if isinstance(data, pd.DataFrame) else pd.DataFrame()
+        if bars.empty:
             return []
         close = bars["Close"]
         fast = close.rolling(self.config.FAST_WINDOW).mean()
@@ -134,8 +138,8 @@ class SynthDataHandler:
             index=idx,
         )
 
-    def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
-        del subscription, use_cache, adjustment
+    def get_data(self, feed, start, end, use_cache=True, adjustment=None):
+        del feed, use_cache, adjustment
         s = pd.Timestamp(start)
         e = pd.Timestamp(end)
         return self._df.loc[(self._df.index >= s) & (self._df.index <= e)].copy()
@@ -144,16 +148,17 @@ class SynthDataHandler:
 # ── spec scenarios ──────────────────────────────────────────────────────────
 def test_valid_strategy_accepted() -> None:
     strategy = DemoMAStrategy()
-    engine = TradingEngine(strategy, SynthDataHandler())
-    assert engine.strategy is strategy
+    assert isinstance(strategy, Strategy)
+    assert isinstance(strategy.config, BaseStrategyConfig)
+    assert strategy.feeds[0].cadence == "1d"
 
 
-def test_engine_drives_decide_and_buys() -> None:
-    """The engine serves closed bars to ``decide`` and submits the BUY order.
+def test_run_drives_decide_and_buys() -> None:
+    """The strategy-owned run serves closed bars to ``decide`` and submits.
 
-    Runs the offline backtest and asserts the decision transcript contains a
-    typed BUY order (the declarative replacement for the legacy
-    indicator-injection ``run_signals`` behavior).
+    Runs the offline backtest and asserts the decision record contains a typed
+    BUY order (the declarative replacement for the legacy indicator-injection
+    behavior).
     """
     cfg = DemoMAConfig()
     bt = Backtester(
@@ -166,36 +171,49 @@ def test_engine_drives_decide_and_buys() -> None:
     )
     trades = bt.run_backtest()
     assert len(trades) >= 1
-    transcript = bt.engine.transcript
     order_sides = [
         item["side"]
-        for entry in transcript
-        for item in entry.get("decisions", [])
+        for record in bt.strategy.records
+        for item in record.get("decisions", [])
         if item.get("kind") == "order"
     ]
     assert any(side.lower() == "buy" for side in order_sides)
 
 
-def test_missing_methods_construct_with_declarative_surface() -> None:
-    """The 3-method contracted rejection is dissolved: a strategy carrying only
-    a config now constructs (the declarative ``decide`` body is engine-driven)."""
+def test_missing_decide_rejected_at_construction() -> None:
+    """A strategy that provides only ``fetch`` is rejected, naming ``decide``."""
 
-    class MissingManage:
-        name = "missing_manage"
+    class NoDecide(Strategy):
+        name = "no_decide"
 
-        def __init__(self) -> None:
-            self.config = DemoMAConfig()
+        def fetch(self, now, venue) -> None:
+            del now, venue
 
-    engine = TradingEngine(MissingManage(), SynthDataHandler())
-    assert engine.strategy.name == "missing_manage"
+    with pytest.raises(TypeError) as exc:
+        NoDecide(DemoMAConfig())
+    assert "decide" in str(exc.value)
 
 
-def test_wrong_config_type_rejected_at_construction() -> None:
-    class BadConfig:
-        name = "bad_config"
+def test_missing_fetch_rejected_at_construction() -> None:
+    """A strategy that provides only ``decide`` is rejected, naming ``fetch``."""
 
-        def __init__(self) -> None:
-            self.config = "not-a-config"
+    class NoFetch(Strategy):
+        name = "no_fetch"
+
+        def decide(self, data, portfolio) -> list:
+            del data, portfolio
+            return []
+
+    with pytest.raises(TypeError) as exc:
+        NoFetch(DemoMAConfig())
+    assert "fetch" in str(exc.value)
+
+
+def test_legacy_three_method_strategy_rejected() -> None:
+    """The 3-method contract (no fetch/decide surface) is rejected, not run."""
+
+    class Legacy(Strategy):
+        name = "legacy"
 
         def calculate_indicators(self, df, **kw):
             return df
@@ -207,7 +225,18 @@ def test_wrong_config_type_rejected_at_construction() -> None:
             return -1
 
     with pytest.raises(TypeError) as exc:
-        TradingEngine(BadConfig(), SynthDataHandler())
+        Legacy(DemoMAConfig())
+    assert "fetch" in str(exc.value)
+    assert "decide" in str(exc.value)
+
+
+def test_wrong_config_type_rejected_at_construction() -> None:
+    class BadConfig(DemoMAStrategy):
+        def __init__(self) -> None:
+            super().__init__(config="not-a-config")  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError) as exc:
+        BadConfig()
     assert "BaseStrategyConfig" in str(exc.value)
 
 

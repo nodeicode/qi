@@ -11,7 +11,9 @@ from datetime import UTC, datetime, timezone
 
 import pytest
 
-from quant.core.engine import _order_record
+# The deterministic order-record builder for the run decision record (its
+# home moved with the strategy-owned pipeline; the record contract is stable).
+from quant.core.strategy import _order_record
 from quant.instruments import (
     EquityInstrument,
     FutureInstrument,
