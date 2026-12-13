@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 import pandas as pd
 import pytest
@@ -354,6 +355,83 @@ class TestBoundedRing:
             stop.set()
             t.join(timeout=10)
         assert not errors
+
+
+class TestRingAtomicityAtCapacity:
+    """At full capacity a concurrent ``window`` never observes a row mixing one
+    bar's timestamp with another bar's OHLCV columns."""
+
+    def test_rows_self_consistent_under_producer_at_capacity(self) -> None:
+        """A producer repeatedly ``append_settled``s at full capacity while a
+        consumer ``window``s: every returned row's timestamp must match its own
+        OHLCV (the producer encodes the bar ordinal into the row)."""
+        cap = 64
+        agg = MemBarsAggregator(cap=cap)
+        feed = _feed(cadence="1m")
+        base = pd.Timestamp("2026-01-05 09:30")
+        stop = threading.Event()
+        errors: list = []
+        state: dict[str, int] = {"i": 0}
+
+        def append_one(i: int) -> None:
+            agg.append_settled(
+                feed,
+                timestamp=base + pd.Timedelta(minutes=i),
+                open=float(i),
+                high=float(i) + 1,
+                low=float(i) - 1,
+                close=float(i) + 0.5,
+                volume=1000.0,
+            )
+
+        # Pre-fill to capacity so every later append evicts the oldest row.
+        for i in range(cap):
+            append_one(i)
+        state["i"] = cap
+
+        def producer() -> None:
+            try:
+                while not stop.is_set():
+                    append_one(state["i"])
+                    state["i"] += 1
+            except Exception as exc:  # pragma: no cover - failure probe
+                errors.append(exc)
+
+        def expected_open(ts: pd.Timestamp) -> int:
+            # The bar ordinal is encoded in the row; a torn row would pair the
+            # wrong timestamp with the OHLCV columns.
+            return int((ts - base).total_seconds() // 60)
+
+        def consumer() -> None:
+            try:
+                while not stop.is_set():
+                    frame = agg.feed_window(
+                        feed,
+                        base,
+                        base + pd.Timedelta(minutes=cap * 8),
+                    )
+                    for ts, row in frame.iterrows():
+                        ordinal = expected_open(ts)
+                        assert row["Open"] == float(ordinal), (
+                            f"ts={ts} open={row['Open']} != ordinal={ordinal}"
+                        )
+                        assert row["High"] == float(ordinal) + 1
+                        assert row["Low"] == float(ordinal) - 1
+                        assert row["Close"] == float(ordinal) + 0.5
+                        assert row["Volume"] == 1000.0
+            except Exception as exc:  # pragma: no cover - failure probe
+                errors.append(exc)
+
+        pt = threading.Thread(target=producer)
+        ct = threading.Thread(target=consumer)
+        pt.start()
+        ct.start()
+        time.sleep(0.4)
+        stop.set()
+        pt.join(timeout=10)
+        ct.join(timeout=10)
+        assert not errors, errors
+        assert state["i"] > cap, "producer must have driven the ring"
 
 
 # ===========================================================================

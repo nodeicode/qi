@@ -78,6 +78,11 @@ class MemBarsAggregator:
         self._head: dict[tuple[str, str, str], int] = {}
         self._ts: dict[tuple[str, str, str], np.ndarray] = {}
         self._cols: dict[tuple[str, str, str], dict[str, np.ndarray]] = {}
+        # per-key lock: serialises one key's row write vs. snapshot copies, so
+        # a concurrent ``window`` never reads a row mixing one bar's timestamp
+        # with another bar's columns (created beside the arrays in
+        # ``_ensure_cap``).
+        self._bar_locks: dict[tuple[str, str, str], threading.Lock] = {}
         # coverage[key] = (first stamp, last appended stamp) as int64 ns, UTC-naive.
         self._coverage: dict[tuple[str, str, str], tuple[int | None, int | None]] = {}
         # in-flight bucket per (symbol, interval): {ts, open, high, low, close,
@@ -178,24 +183,31 @@ class MemBarsAggregator:
         (oldest→newest) order; frames are stamp-sorted because appends are
         monotonic and eviction removes from the head only."""
         cap = self._cap_ring
-        head = self._head.get(key, 0)
-        n = self._n[key]
-        if n == 0:
-            return self._empty()
-        if head + n <= cap:
-            rows = list(range(head, head + n))
-        else:
-            rows = list(range(head, cap)) + list(range(0, head + n - cap))
-        ts = self._ts[key][rows]
-        cols = self._cols[key]
-        symbol = str(key[0]).upper()
-        return pd.DataFrame(
-            {
+        with self._lock_for(key):
+            head = self._head.get(key, 0)
+            n = self._n[key]
+            if n == 0:
+                return self._empty()
+            if head + n <= cap:
+                rows = list(range(head, head + n))
+            else:
+                rows = list(range(head, cap)) + list(range(0, head + n - cap))
+            # Copy ring positions, index and OHLCV in one lock hold so a row
+            # never mixes one bar's timestamp with another bar's columns, and
+            # build the DataFrame from the (copied, consistent) arrays after.
+            ts = self._ts[key][rows]
+            cols = self._cols[key]
+            values = {
                 "Open": cols["Open"][rows],
                 "High": cols["High"][rows],
                 "Low": cols["Low"][rows],
                 "Close": cols["Close"][rows],
                 "Volume": cols["Volume"][rows],
+            }
+        symbol = str(key[0]).upper()
+        return pd.DataFrame(
+            {
+                **values,
                 "symbol": np.full(n, symbol, dtype=object),
             },
             index=pd.DatetimeIndex(ts).as_unit("us"),
@@ -274,24 +286,25 @@ class MemBarsAggregator:
             if n and self._ts[key][(head + n - 1) % cap] >= np.datetime64(ts_ns, "ns"):
                 continue  # stale or duplicate — do not regress the store tail
             self._ensure_cap(key)
-            n_old = self._n.get(key, 0)
-            head_old = self._head.get(key, 0)
-            if n_old == cap:
-                # Full ring: evict the oldest and overwrite its slot.
-                self._head[key] = (head_old + 1) % cap
-                n = n_old
-            else:
-                n = n_old + 1
-            head = self._head.get(key, 0)
-            write = (head + n - 1) % cap
-            self._ts[key][write] = ts_ns
-            cols = self._cols[key]
-            cols["Open"][write] = open
-            cols["High"][write] = high
-            cols["Low"][write] = low
-            cols["Close"][write] = close
-            cols["Volume"][write] = volume
-            self._n[key] = n
+            with self._lock_for(key):
+                n_old = self._n.get(key, 0)
+                head_old = self._head.get(key, 0)
+                if n_old == cap:
+                    # Full ring: evict the oldest and overwrite its slot.
+                    self._head[key] = (head_old + 1) % cap
+                    n = n_old
+                else:
+                    n = n_old + 1
+                head = self._head.get(key, 0)
+                write = (head + n - 1) % cap
+                self._ts[key][write] = ts_ns
+                cols = self._cols[key]
+                cols["Open"][write] = open
+                cols["High"][write] = high
+                cols["Low"][write] = low
+                cols["Close"][write] = close
+                cols["Volume"][write] = volume
+                self._n[key] = n
             self._bump_cov(key, ts_ns)
             self._extend_built(
                 key,
@@ -440,24 +453,25 @@ class MemBarsAggregator:
         for adjustment in ("all", "raw"):
             key = self._store_key(feed, adjustment)
             self._ensure_cap(key)
-            cap = self._cap_ring
-            n_old = self._n.get(key, 0)
-            head_old = self._head.get(key, 0)
-            if n_old == cap:
-                self._head[key] = (head_old + 1) % cap
-                nrows = n_old
-            else:
-                nrows = n_old + 1
-            head = self._head.get(key, 0)
-            write = (head + nrows - 1) % cap
-            self._ts[key][write] = int(ts.value)
-            cols = self._cols[key]
-            cols["Open"][write] = cur["open"]
-            cols["High"][write] = cur["high"]
-            cols["Low"][write] = cur["low"]
-            cols["Close"][write] = cur["close"]
-            cols["Volume"][write] = cur["volume"]
-            self._n[key] = nrows
+            with self._lock_for(key):
+                cap = self._cap_ring
+                n_old = self._n.get(key, 0)
+                head_old = self._head.get(key, 0)
+                if n_old == cap:
+                    self._head[key] = (head_old + 1) % cap
+                    nrows = n_old
+                else:
+                    nrows = n_old + 1
+                head = self._head.get(key, 0)
+                write = (head + nrows - 1) % cap
+                self._ts[key][write] = int(ts.value)
+                cols = self._cols[key]
+                cols["Open"][write] = cur["open"]
+                cols["High"][write] = cur["high"]
+                cols["Low"][write] = cur["low"]
+                cols["Close"][write] = cur["close"]
+                cols["Volume"][write] = cur["volume"]
+                self._n[key] = nrows
             self._bump_cov(key, int(ts.value))
             self._extend_built(key, int(ts.value), cur, n_old, head_old)
 
@@ -467,7 +481,8 @@ class MemBarsAggregator:
         return _RTH_START_MIN <= et.hour * 60 + et.minute < _RTH_END_MIN
 
     def _ensure_cap(self, key: tuple[str, str, str]) -> None:
-        """Allocate the fixed-capacity ring arrays for *key* on first touch."""
+        """Allocate the fixed-capacity ring arrays + per-key lock for *key* on
+        first touch (writers only; a reader never reaches an unknown key)."""
         if key in self._ts:
             return
         cap = self._cap_ring
@@ -475,6 +490,15 @@ class MemBarsAggregator:
         self._cols[key] = {c: np.empty(cap, dtype=np.float64) for c in BARS_COLUMNS}
         self._n[key] = 0
         self._head[key] = 0
+        self._bar_locks.setdefault(key, threading.Lock())
+
+    def _lock_for(self, key: tuple[str, str, str]) -> threading.Lock:
+        """The per-key ring lock guarding row writes vs. snapshot copies.
+
+        Created beside the ring arrays in ``_ensure_cap``; a reader only
+        reaches a key whose arrays already exist, so the lock is present.
+        """
+        return self._bar_locks[key]
 
     def _bump_cov(self, key: tuple[str, str, str], ts_ns: int) -> None:
         """Advance the coverage envelope; on eviction the head stamp becomes the
@@ -509,12 +533,19 @@ class MemBarsAggregator:
         idx = idx[-self._cap_ring :]
         n = len(idx)
         self._ensure_cap(key)
-        self._ts[key][:n] = idx.as_unit("ns").asi8  # int64 ns regardless of frame unit
-        cols = self._cols[key]
-        for col in BARS_COLUMNS:
-            cols[col][:n] = merged[col].to_numpy(dtype=np.float64)[-self._cap_ring :]
-        self._head[key] = 0
-        self._n[key] = n
+        with self._lock_for(key):
+            # Rebuild the ring atomically w.r.t. concurrent snapshot reads: the
+            # index and every column land in the same lock hold.
+            self._ts[key][:n] = idx.as_unit(
+                "ns"
+            ).asi8  # int64 ns regardless of frame unit
+            cols = self._cols[key]
+            for col in BARS_COLUMNS:
+                cols[col][:n] = merged[col].to_numpy(dtype=np.float64)[
+                    -self._cap_ring :
+                ]
+            self._head[key] = 0
+            self._n[key] = n
         self._coverage[key] = (int(idx[0].value), int(idx[-1].value))
         if self.notify is not None:
             self.notify.set()
