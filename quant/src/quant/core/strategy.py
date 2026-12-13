@@ -490,7 +490,7 @@ class StrategyBase:
             return None
         return submit(
             order,
-            now=pd.Timestamp(now) if now is not None else None,
+            now=_canonical_now(now) if now is not None else None,
             cadence=cadence,
         )
 

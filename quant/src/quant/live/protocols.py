@@ -12,6 +12,7 @@ Usage
 
 from __future__ import annotations
 
+from collections.abc import Coroutine
 from typing import Any, Protocol, runtime_checkable
 
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -55,5 +56,7 @@ class LiveStrategyProtocol(Protocol):
     def decide(self, data: object, portfolio: object) -> list[Any]:
         raise NotImplementedError
 
-    def run(self, venue: object, source: object = None) -> object:
+    def run(
+        self, venue: object, source: object = None
+    ) -> Coroutine[Any, Any, list[dict[str, Any]]]:
         raise NotImplementedError

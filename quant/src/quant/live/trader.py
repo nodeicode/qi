@@ -370,8 +370,9 @@ class UnifiedTrader:
             )
             if self._pool is not None:
                 try:
-                    if hasattr(strategy, "backfill"):
-                        strategy.backfill(venue)
+                    backfill = getattr(strategy, "backfill", None)
+                    if callable(backfill):
+                        backfill(venue)
                 except Exception:  # pragma: no cover - defensive
                     self.logger.exception("[%s] backfill failed; will run cold", name)
                 future = self._pool.submit(self._loop_worker, strategy, venue, stop)
@@ -430,6 +431,8 @@ class UnifiedTrader:
         exits (the supervisor records the gone loop).
         """
         try:
+            # The strategy's inherited run is an async coroutine; awaiting it here
+            # drives the whole decision path until the loop's stop event is set.
             asyncio.run(strategy.run(venue, self._live_stamps(strategy, venue, stop)))
         except Exception:  # pragma: no cover - defensive
             self.logger.exception("[%s] strategy loop crashed", strategy.name)
