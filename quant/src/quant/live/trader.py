@@ -453,15 +453,15 @@ class UnifiedTrader:
         """Endless async iterable of delivery stamps until *stop* is set.
 
         Yields a fresh naive-UTC clock each cycle so the strategy's own fetch
-        can advance its cadence; emits the per-strategy heartbeat each cycle;
-        then paces with a bounded sleep. The async generator proxy-wraps so
-        ``StrategyBase.run`` consumes a live clock stream, and returning when
-        *stop* is set lets a worker wind down promptly.
+        can advance its cadence; emits ONE heartbeat for the current strategy
+        each cycle; then paces with a bounded sleep. The async generator
+        proxy-wraps so ``StrategyBase.run`` consumes a live clock stream, and
+        returning when *stop* is set lets a worker wind down promptly.
         """
         while not stop.is_set():
             now = datetime.datetime.now(datetime.UTC)
             yield now
-            self._monitor_heartbeat(now)
+            self._monitor_heartbeat(strategy, now)
             await asyncio.sleep(self._loop_cycle_seconds)
 
     # -------------------------------------------------------------------------
@@ -486,30 +486,30 @@ class UnifiedTrader:
             # live instance directly (``Any`` sidesteps the protocol typing).
             cast("Any", strategy)._monitor_emit = self._monitor_emit
 
-    def _monitor_heartbeat(self, now=None) -> None:
-        """Emit per-strategy cadence-lag + per-feed store-bounds series.
+    def _monitor_heartbeat(self, strategy: LiveStrategyProtocol, now=None) -> None:
+        """Emit ONE cadence-lag + store-bounds heartbeat for *strategy* at
+        *now* — the strategy owning the current loop cycle.
 
-        Replaces the deleted shared per-minute heartbeat: one emission per
-        strategy carrying that strategy's cadence lag (age of its newest
-        closed bar as of *now*) and its feed store-bounds age, so a consumer
-        sees which strategy is starved or stale rather than a global wall-clock
-        pace. Emits nothing when the monitor hook is absent.
+        Each live loop cycle emits a single heartbeat for its own strategy
+        (never one per loaded strategy per cycle, which would inflate the
+        series by the number of running strategies). The series shows which
+        strategy is starved or stale rather than a global wall-clock pace.
+        Emits nothing when the monitor hook is absent.
         """
         if self._monitor_emit is None:
             return
+        venue = self.venue_for.get(strategy.name)
+        if venue is None:
+            return
         now_ts = pd.Timestamp(to_utc_naive(now or datetime.datetime.now(datetime.UTC)))
-        for s in self.strategies:
-            venue = self.venue_for.get(s.name)
-            if venue is None:
-                continue
-            self._monitor_emit(
-                {
-                    "kind": "heartbeat",
-                    "strategy": s.name,
-                    "cadence_lag_ns": self._cadence_lag_ns(s, now_ts),
-                    "store_bounds_ns": self._store_bounds_ns(s, venue),
-                }
-            )
+        self._monitor_emit(
+            {
+                "kind": "heartbeat",
+                "strategy": strategy.name,
+                "cadence_lag_ns": self._cadence_lag_ns(strategy, now_ts),
+                "store_bounds_ns": self._store_bounds_ns(strategy, venue),
+            }
+        )
 
     def _cadence_lag_ns(self, strategy, now: pd.Timestamp) -> int:
         """Nanoseconds since the newest closed bar of *strategy*'s feeds at

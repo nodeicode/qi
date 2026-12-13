@@ -320,7 +320,7 @@ def test_trader_monitor_heartbeat_is_strategy_set(mock_monitor) -> None:
     mock_monitor.reset_mock()
     now = datetime.datetime(2024, 1, 2, 9, 30, tzinfo=datetime.UTC)
 
-    trader._monitor_heartbeat(now)
+    trader._monitor_heartbeat(trader.strategies[0], now)
 
     beats = emitted_events(mock_monitor, kind="heartbeat")
     assert len(beats) == 1
@@ -329,6 +329,36 @@ def test_trader_monitor_heartbeat_is_strategy_set(mock_monitor) -> None:
     assert isinstance(beat["cadence_lag_ns"], int)
     assert isinstance(beat["store_bounds_ns"], int)
     assert "main_loop_lag_ns" not in beat, "shared per-minute lag series is gone"
+
+
+def test_live_stamps_emits_one_heartbeat_per_cycle_for_current_strategy(
+    mock_monitor,
+) -> None:
+    """Each live-loop cycle emits exactly one heartbeat — for the cycle's own
+    strategy only, never one per loaded strategy (the old N-fold inflation)."""
+    import threading
+
+    from tests.live.conftest import emitted_events
+
+    strategies = [_mk("one_paper"), _mk("two_paper")]
+    trader = _make_trader(strategies)
+    trader._loop_cycle_seconds = 0.0
+    mock_monitor.reset_mock()
+    stop = threading.Event()
+
+    async def _first_two_cycles() -> None:
+        stamps = trader._live_stamps(strategies[0], SimpleNamespace(), stop)
+        try:
+            await stamps.__anext__()  # cycle 1 stamp
+            await stamps.__anext__()  # cycle 1 heartbeat + cycle 2 stamp
+        finally:
+            await stamps.aclose()
+
+    asyncio.run(_first_two_cycles())
+
+    beats = emitted_events(mock_monitor, kind="heartbeat")
+    assert len(beats) == 1, "one heartbeat per cycle, never N per strategy"
+    assert beats[0]["strategy"] == "one_paper"
 
 
 # ===========================================================================

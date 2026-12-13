@@ -177,6 +177,15 @@ class AlpacaDataHandler:
         else:
             self._bars.seed(feed, frame, seed_end, adjustment=adjustment)
 
+    def store_bounds(self) -> int:
+        """Age (ns) of the newest settled row across every seeded per-feed
+        ring; 0 when no ring holds rows yet. Feeds the live store-bounds
+        telemetry series (the trader reads it once per heartbeat cycle)."""
+        newest = self._bars.newest_stamp_ns()
+        if newest == 0:
+            return 0
+        return int(time.time_ns() - newest)
+
     def start_bar_stream(
         self,
         tickers,

@@ -110,6 +110,18 @@ class MemBarsAggregator:
             return None, None
         return pd.Timestamp(lo, unit="ns"), pd.Timestamp(hi, unit="ns")
 
+    def newest_stamp_ns(self) -> int:
+        """The newest appended settled-row stamp (naive-UTC ns) across every
+        feed's store; 0 when no store holds rows yet. Best-effort telemetry
+        read, never locking: each coverage write is a single atomic dict
+        write in CPython.
+        """
+        newest = 0
+        for _, hi in self._coverage.values():
+            if hi is not None and hi > newest:
+                newest = hi
+        return newest
+
     def window(self, feed: Feed, start, end, adjustment: str = "all") -> pd.DataFrame:
         """Materialise the [start, end] window of *feed*'s *adjustment* store
         (clamped at the stored head/tail, exactly like a loc slice).  Always

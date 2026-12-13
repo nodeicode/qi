@@ -741,6 +741,15 @@ class TestMemBarsFastPath:
             adjustment="raw",
         )
 
+    def test_store_bounds_reports_newest_settled_row_age(self, handler: Any) -> None:
+        """An empty store reports 0; once any ring holds rows the store
+        bounds report a non-negative ns age of the newest settled row."""
+        assert handler.store_bounds() == 0
+        self._seed(handler)
+        bound = handler.store_bounds()
+        assert isinstance(bound, int)
+        assert bound > 0
+
     def test_covered_window_served_from_memory_without_cache(
         self, handler: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
