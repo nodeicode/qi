@@ -6,8 +6,9 @@ tz-naive-UTC stamps — no ``tz_localize`` / ``tz_convert`` /
 ``replace(tzinfo=...)`` / ``.tzinfo`` branching.
 
 Allowed homes (which legitimately touch tz):
-* ``core/_utils.py``            — pure calendar readers (daily completeness,
-                                 session clocks, ``closed_bar_asof`` / ``bar_close_utc``).
+* ``data/_times.py``            — pure timestamp-boundary helpers (daily-closure
+                                 trims, ``closed_bar_asof`` / ``bar_close_utc``
+                                 routing at the handler boundary).
 * ``utils/fills.py``            — the one sanctioned simulation mutator,
                                  ``calculate_fill_time``.
 * ``backtest/base_backtest.py`` — metrics/reporting display normalization
@@ -30,7 +31,6 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1] / "src" / "quant"
 
 _DISALLOWED_RELS = [
-    "core/engine.py",
     "core/protocols.py",
     "backtest/backtester.py",
     "backtest/base_backtest.py",

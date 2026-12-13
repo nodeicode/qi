@@ -2,21 +2,23 @@
 
 Covers the config-contract reshaped in 3.4: the engine-driven knobs
 (``INTERVAL``/``MANAGE_INTERVAL``/``CAPITAL_PER_TRADE``/``TICKERS``/option
-strikes) are dropped, the declarative ``instruments``/``subscriptions``/``venue``
-fields are added, and an otherwise-invalid config is rejected at construction
-naming the offending field.
+strikes) and the engine-node overrides (``node_bodies``/``data_adapters``)
+are dropped, the declarative ``instruments`` / ``feeds`` / ``venue`` fields
+carry the feed declaration the strategy's ``fetch`` consumes, and an
+otherwise-invalid config is rejected at construction naming the offending
+field.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument
 from quant.utils.strategy_config import BaseStrategyConfig
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
-_SUB = Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h")
+_1H = Feed(symbol="SPY", venue="backtest", cadence="1h")
 
 
 def _kwargs(**overrides) -> dict:
@@ -31,7 +33,7 @@ def _kwargs(**overrides) -> dict:
         "MIN_SIGNAL_CONFIDENCE": 0.5,
         "BASE_SLIPPAGE_FACTOR": 0.002,
         "instruments": [_SPY],
-        "subscriptions": [_SUB],
+        "feeds": [_1H],
         "venue": "backtest",
     }
     base.update(overrides)
@@ -41,7 +43,7 @@ def _kwargs(**overrides) -> dict:
 def test_valid_declarative_config_constructs() -> None:
     cfg = BaseStrategyConfig(**_kwargs())
     assert cfg.instruments == [_SPY]
-    assert cfg.subscriptions == [_SUB]
+    assert cfg.feeds == [_1H]
     assert cfg.venue == "backtest"
 
 
@@ -57,6 +59,10 @@ def test_dropped_engine_knobs_are_no_longer_config_fields() -> None:
         "MIN_OPTION_DTE",
         "MIN_SPREAD_WIDTH",
         "OPTION_STRIKE_METHOD",
+        # engine-node declarations were deleted with the engine
+        "subscriptions",
+        "node_bodies",
+        "data_adapters",
     ):
         assert not hasattr(cfg, knob), f"{knob} should be dropped from the config"
 
@@ -84,7 +90,7 @@ def test_canonical_reference_config_resolves() -> None:
     # strategy rewrite lands; the declarative fields are already lowercase).
     cfg = BaseStrategyConfig(
         instruments=[_SPY],
-        subscriptions=[_SUB],
+        feeds=[_1H],
         venue="backtest",
         INITIAL_CAPITAL=100_000.0,
         MAX_CONCURRENT_POSITIONS=1,
@@ -97,7 +103,7 @@ def test_canonical_reference_config_resolves() -> None:
         BASE_SLIPPAGE_FACTOR=0.001,
     )
     assert cfg.venue == "backtest"
-    assert cfg.subscriptions == [_SUB]
+    assert cfg.feeds == [_1H]
     assert cfg.INITIAL_CAPITAL == 100_000.0
 
 
@@ -115,7 +121,7 @@ def test_canonical_reference_config_resolves() -> None:
         {"DATA_DELAY": -1},
         {"BARS_LOOKBACK_DAYS": 0},
         {"instruments": "not-a-list"},
-        {"subscriptions": "not-a-list"},
+        {"feeds": "not-a-list"},
         {"venue": 123},
     ],
 )

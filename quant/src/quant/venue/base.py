@@ -43,7 +43,7 @@ class DataSourceProtocol(Protocol):
     (``"all"`` adjusted / ``"raw"``); handlers for instruments without
     adjustments accept and ignore it; unsupported datatypes raise. A source
     implements one method and there is no ticker-based spelling to guess
-    between. This is also re-exported by the engine as
+    between. This is also re-exported by the core package as
     :class:`quant.core.protocols.DataHandlerProtocol`.
     """
 

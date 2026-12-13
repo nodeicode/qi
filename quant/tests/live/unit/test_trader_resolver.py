@@ -9,6 +9,7 @@ strategies (per-venue data sourcing + stream reconcile).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -58,13 +59,19 @@ class _Cfg(BaseStrategyConfig):
 
 
 class _Strat(Strategy):
+    instruments: ClassVar[list] = []
+    feeds: ClassVar[list] = []
+
     def __init__(self, name: str, venue: str) -> None:
         self.name = name
         self.venue = venue
         self.config = _Cfg()
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
+    def fetch(self, now, venue) -> None:
+        return None
+
+    def decide(self, data, portfolio) -> list:
         return []
 
 
@@ -98,7 +105,7 @@ def test_unknown_venue_fails_loudly() -> None:
 
 def test_each_venue_data_source_serves_its_own_strategies() -> None:
     """reconcile_streams is driven once per distinct venue data source, over
-    the union of that venue's strategies' subscriptions."""
+    the union of that venue's strategies' declared feeds."""
     a = _Strat("a_paper", "alpaca")
     b = _Strat("b_paper", "stub")
     trader = _make_trader([a, b])
@@ -109,8 +116,8 @@ def test_each_venue_data_source_serves_its_own_strategies() -> None:
 
     assert alpaca_source.reconcile_streams.call_count == 1
     assert stub_source.reconcile_streams.call_count == 1
-    # each source only saw its own venue's strategies (a has no declared subs)
-    alpaca_subs = alpaca_source.reconcile_streams.call_args[1]["subscriptions"]
-    stub_subs = stub_source.reconcile_streams.call_args[1]["subscriptions"]
-    assert alpaca_subs == []
-    assert stub_subs == []
+    # each source only saw its own venue's strategies (a/b have no declared feeds)
+    alpaca_feeds = alpaca_source.reconcile_streams.call_args[1]["feeds"]
+    stub_feeds = stub_source.reconcile_streams.call_args[1]["feeds"]
+    assert alpaca_feeds == []
+    assert stub_feeds == []

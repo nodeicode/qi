@@ -148,6 +148,36 @@ def assert_canonical_index(
     return df
 
 
+def _trim_incomplete_daily_bar(df: pd.DataFrame, end_dt: pd.Timestamp) -> pd.DataFrame:
+    """Drop the trailing daily bar when the query stops before 4 PM ET.
+
+    Alpaca daily bars use the same timestamp every day, so we decide from the
+    query end time, not from the bar timestamp itself: a bar that is still
+    forming at the query cutoff must not be treated as closed.
+    """
+    if df.empty or len(df) < 2:
+        return df
+
+    last_bar_ts = pd.Timestamp(df.index[-1])
+
+    if last_bar_ts.tzinfo is not None:
+        last_bar_date = last_bar_ts.tz_convert("America/New_York").date()
+    else:
+        last_bar_date = last_bar_ts.date()
+
+    end_ts = pd.Timestamp(end_dt)
+    if end_ts.tzinfo is not None:
+        end_et = end_ts.tz_convert("America/New_York")
+    else:
+        end_et = end_ts
+
+    # Before the regular close, the last daily bar may still be changing.
+    if last_bar_date == end_et.date() and end_et.hour < 16:
+        return df.iloc[:-1]
+
+    return df
+
+
 def aligned_at(df: pd.DataFrame, at) -> CanonicalTs | None:
     """Return the canonical stamp of the last index label at-or-before *at*.
 

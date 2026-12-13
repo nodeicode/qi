@@ -1,9 +1,9 @@
 """
-BacktestDataHandler — adapter exposing the engine's data-handler interface
-==========================================================================
+BacktestDataHandler — adapter exposing the feed-based data handler interface
+=========================================================================
 
-The engine's data-handler seam is feed-based: ``process_strategy`` serves each
-declared feed (one ``(venue, symbol, datatype, cadence)`` identity) through
+The data port is feed-based: the strategy-run path serves each declared feed
+(one ``(venue, symbol, datatype, cadence)`` identity) through
 ``get_data(feed, start, end)``. The live trader plugs in the broker's
 ``AlpacaDataHandler``; the backtester plugs in this class, which wraps the
 pre-loaded ``df_signals`` / ``df_manage`` DataFrames and returns
@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import pandas as pd
 
-from quant.core._utils import _trim_incomplete_daily_bar
 from quant.data._shapes import Feed, normalize_bars_frame
-from quant.data._times import assert_canonical_index, parse_naive_utc
+from quant.data._times import (
+    _trim_incomplete_daily_bar,
+    assert_canonical_index,
+    parse_naive_utc,
+)
 from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
 
 

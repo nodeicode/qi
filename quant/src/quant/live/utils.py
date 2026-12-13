@@ -1,5 +1,6 @@
 # Unified Trader Utils
 # Helper functions for the Unified Trader
+import contextvars
 import logging
 import os
 from pathlib import Path
@@ -105,3 +106,25 @@ def setup_logging(
     strat_log.addHandler(fh)
 
     return logger
+
+
+# -----------------------------------------------------------------------------
+# Dispatch-jitter context (strategy loop → worker start)
+# -----------------------------------------------------------------------------
+# The trader's strategy-dispatch wait (loop → pool → worker start), read by the
+# monitor plane. Lives in the live layer next to the trader that sets it; the
+# worker wrapper publishes it so monitor events carry dispatch latency without
+# any trader↔core coupling.
+_tick_dispatch_ctx: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "tick_dispatch_ns", default=0
+)
+
+
+def tick_dispatch_ns() -> int:
+    """Return the current thread's strategy dispatch wait (ns) or 0."""
+    return _tick_dispatch_ctx.get()
+
+
+def set_tick_dispatch_ns(value: int) -> None:
+    """Set the dispatch wait for the calling thread (trader worker wrapper)."""
+    _tick_dispatch_ctx.set(max(0, int(value)))

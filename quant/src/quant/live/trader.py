@@ -1,31 +1,34 @@
 #!/usr/bin/env python
 """
-Unified Trader — thin venue orchestrator over the shared decision engine.
+Unified Trader — thin venue orchestrator over the strategy-owned run loop.
 
 Deploys self-contained modular strategies in a multi-threaded runner. Each
 strategy declares a venue (``config.venue``); the trader resolves **one venue
 per declared id** (the venue itself owns broker auth, data sourcing,
-account/portfolio access, ordering, and its session) and runs the shared
-``TradingEngine`` through it. The trader holds no broker objects, data
-handlers, wallets, or session trackers: the broker account via the venue's
-account access is the source of truth for live state, and no local
-``trader_state.json`` snapshot is read or written.
+account/portfolio access, ordering, and its session) and drives each strategy
+through its own ``StrategyBase.run`` — the strategy owns the whole decision
+pipeline (fetch → session gate → decide → venue submission → decision record).
+The trader holds no broker objects, data handlers, wallets, or session
+trackers: the broker account via the venue's account access is the source of
+truth for live state, and no local ``trader_state.json`` snapshot is read or
+written.
 
 Supported live strategy shape (parity with backtest):
-    declares typed instruments, data subscriptions (instrument, datatype,
+    declares typed instruments and bars feeds (venue, symbol, datatype,
     cadence), and a venue, with a config carrying DATA_DELAY (backtest
     fill-clock delay in minutes, for parity with a delayed live feed) — then
-    overrides the single author body decide(events, portfolio) that generates
+    overrides the single author body decide(data, portfolio) that generates
     entries and evaluates the portfolio's open positions for exits. No internal
-    data fetches inside the author body; data arrives on the engine's
-    bar-driven schedule.
+    data fetches inside the author body; data arrives via the strategy's own
+    fetch at its declared cadence.
 
-Reference strategy: example_equity (1h bar subscription).
+Reference strategy: example_equity (1h bars feed).
 
 Usage:
     python trader.py
 """
 
+import asyncio
 import atexit
 import concurrent.futures
 import datetime
@@ -36,8 +39,6 @@ import time
 from typing import Any
 
 from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
-from quant.core._utils import set_tick_dispatch_ns, tick_dispatch_ns
-from quant.core.engine import TradingEngine
 from quant.data.data_handler import AlpacaDataHandler
 
 # -----------------------------------------------------------------------------
@@ -45,7 +46,12 @@ from quant.data.data_handler import AlpacaDataHandler
 # -----------------------------------------------------------------------------
 from quant.live.protocols import LiveStrategyProtocol
 from quant.live.strategy_loader import declared_feeds, load_strategies
-from quant.live.utils import resolve_env, setup_logging
+from quant.live.utils import (
+    resolve_env,
+    set_tick_dispatch_ns,
+    setup_logging,
+    tick_dispatch_ns,
+)
 from quant.observability import Span, SpanName
 from quant.venue import AlpacaVenue, venue_by_name
 from quant.venue.base import to_utc_naive
@@ -237,13 +243,13 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
-        # One centralized TradingEngine per strategy (shared logic with
-        # backtester). The engine sources account + data from the venue it is
-        # given each tick — no portfolio / data handler is injected here.
-        self.engines: dict[str, TradingEngine] = {
-            s.name: TradingEngine(s, monitor_emit=self._monitor_emit)
-            for s in self.strategies
-        }
+        # The engine-as-orchestrator was deleted: each strategy owns its own
+        # decision pipeline via ``StrategyBase.run`` (the trader supplies the
+        # venue + delivery stamps on the tick). ``self.engines`` is retained
+        # as an empty per-strategy registry so the warm-up / dispatch helpers
+        # iterate harmlessly under the upcoming supervisor rebuild; it holds no
+        # engine objects because there are no engines left to hold.
+        self.engines: dict[str, Any] = {}
 
         # RLock guards shared state accessed from process_strategy worker threads.
         self.lock = threading.RLock()
@@ -331,9 +337,11 @@ class UnifiedTrader:
 
         Called from the main loop only, between strategy fan-outs — no lock
         needed as no worker threads are active at this point. **Added** — new
-        base name: fresh instance + engine + venue binding. **Removed** — base
+        base name: fresh instance + venue binding. **Removed** — base
         name gone from config: instance dropped (positions stay on the broker,
         the source of truth). **Changed** — overrides applied in-place.
+        Added/removed strategies self-drive via their own ``StrategyBase.run``;
+        the trader re-resolves venue bindings for the new basket.
 
         Removal is decided from raw config names, not ``load_strategies``
         success, so a transient import failure cannot silently disable a
@@ -375,15 +383,11 @@ class UnifiedTrader:
 
         for name in removed:
             self.strategies[:] = [s for s in self.strategies if s.name != name]
-            self.engines.pop(name, None)
             self.logger.info(f"[ConfigSync] {name}: removed.")
 
         for name in added:
             instance = new_instances[name]
             self.strategies.append(instance)
-            self.engines[name] = TradingEngine(
-                instance, monitor_emit=self._monitor_emit
-            )
             self.logger.info(f"[ConfigSync] {name}: added.")
 
         for name in kept:
@@ -427,20 +431,22 @@ class UnifiedTrader:
     def process_strategy(
         self, strategy: LiveStrategyProtocol, now: datetime.datetime
     ) -> None:
-        """Delegate to ``engine.process_strategy`` via the strategy's venue.
+        """Drive one due run of *strategy* at *now* through its venue.
 
-        Scheduling, data serving, the author body, account access, and order
-        execution all happen inside this call through the shared engine →
-        venue path (gated submission + broker fill reconciliation). ``now`` is
-        canonicalised to tz-naive UTC (the engine's contract). Exceptions are
-        caught here so one broken strategy cannot prevent others in a tick; the
-        per-future try/except in ``run`` is a secondary safety net.
+        The strategy owns the whole decision path: ``StrategyBase.run`` for a
+        single delivery stamp runs ``fetch`` (publishing the settled frames at
+        the strategy's cadence), then the session gate, the author body
+        ``decide``, venue order submission, and the decision record.
+        ``asyncio.run`` starts a fresh event loop for this worker so the
+        strategy's pub/sub queue runs without sharing a loop across the pool's
+        threads. ``now`` is canonicalised to tz-naive UTC (the venue boundary
+        contract). Exceptions are caught here so one broken strategy cannot
+        prevent others in a tick; the per-future try/except in ``run`` is a
+        secondary safety net.
         """
         now = to_utc_naive(now)
         try:
-            self.engines[strategy.name].process_strategy(
-                strategy, now, self.venue_for[strategy.name]
-            )
+            asyncio.run(strategy.run(self.venue_for[strategy.name], [now]))
         except Exception as e:
             self.logger.exception(
                 f"[{getattr(strategy, 'name', '?')}] Unhandled error in strategy runner: {e}"
@@ -453,8 +459,8 @@ class UnifiedTrader:
 
         ``submit_ns`` is captured by the caller at ``pool.submit`` time; the
         elapsed wall time until this worker actually starts is published via the
-        ``tick_dispatch_ns`` contextvar, which the engine's monitor events pick
-        up without any engine↔trader coupling.
+        ``tick_dispatch_ns`` contextvar, which the strategy-run monitor events
+        pick up without any trader↔core coupling.
         """
         dispatch_ns = time.perf_counter_ns() - submit_ns
         prev = tick_dispatch_ns()
@@ -495,12 +501,15 @@ class UnifiedTrader:
                 )
 
     def _warm_up_all(self, now: datetime.datetime) -> bool:
-        """Best-effort, strategy-agnostic cache warm-up for every engine.
+        """Best-effort, strategy-agnostic backfill for every running strategy.
 
-        Runs ``engine.warmup`` per engine against its venue's data source so
-        each declared subscription's buffer is warmed before the first bar of a
-        session is processed. Off the decision-path SLOs; the monitor tracks it
-        as its own non-SLO series (``kind: warmup``).
+        The old per-engine warm-up went away with the engine; strategies now
+        warm through their own ``StrategyBase`` backfill/data entry against
+        the venue's data source. This method is retained as a no-op hook (the
+        per-strategy backfill spawn lives with the loop supervisor rebuild) and
+        reports ``warmed=False`` until that wiring lands. Off the decision-path
+        SLOs; the monitor tracks warm-up as its own non-SLO series
+        (``kind: warmup``).
         """
         per_strategy_ns: dict[str, int] = {}
         event: dict[str, Any] = {"kind": "warmup", "warmed": False}
