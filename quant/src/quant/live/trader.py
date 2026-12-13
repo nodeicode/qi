@@ -35,7 +35,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -238,6 +238,12 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
+        # The loader constructs strategies before this trader's emit hook
+        # exists, so stamp the live hook onto each loaded strategy now (and
+        # on every later reload) or their run spans would never emit.
+        for s in self.strategies:
+            self._stamp_monitor_emit(s)
+
         # Loop-supervisor state. The trader holds NO engines; each strategy is
         # a self-driving ``StrategyBase.run`` loop with its own queue + cursor
         # (never shared across threads). ``_loops`` maps strategy name → the
@@ -356,6 +362,10 @@ class UnifiedTrader:
         shared across threads. When the supervisor is not started this only
         bookkeeps the loop (''intent'' — ``start()`` later spawns it).
         """
+        # Every strategy entering the supervisor carries the trader's emit
+        # hook (a fresh instance from a config reload was built with
+        # ``_monitor_emit=None``), so its run spans emit in live.
+        self._stamp_monitor_emit(strategy)
         with self._loop_lock:
             name = strategy.name
             venue = self.venue_for.get(name)
@@ -455,8 +465,27 @@ class UnifiedTrader:
             await asyncio.sleep(self._loop_cycle_seconds)
 
     # -------------------------------------------------------------------------
-    # Monitor wiring — strategy-set cadence-lag / store-bounds series
+    # Monitor wiring — emit-hook stamping + strategy-set cadence-lag / store-
+    # bounds series.
     # -------------------------------------------------------------------------
+    def _stamp_monitor_emit(self, strategy: LiveStrategyProtocol) -> None:
+        """Stamp *strategy*'s telemetry hook with the trader's emit function.
+
+        The strategy loader builds instances before this trader resolves its
+        optional emit hook, so a loaded strategy enters the book with
+        ``_monitor_emit=None`` and its run spans (FETCH/DECIDE/
+        DECISION_SUBMIT/WARMUP_TOTAL) would never emit. This runs at boot,
+        after config-update reloads, and at every loop start so each loaded
+        instance shares the trader's hook; stamping ``None`` (telemetry
+        disabled or the otel extra absent) clears the hook so spans then emit
+        nothing. Strategies without the ``_monitor_emit`` attribute (plain
+        test doubles) are left untouched.
+        """
+        if hasattr(strategy, "_monitor_emit"):
+            # The hook is not on the typed protocol surface; stamp it on the
+            # live instance directly (``Any`` sidesteps the protocol typing).
+            cast("Any", strategy)._monitor_emit = self._monitor_emit
+
     def _monitor_heartbeat(self, now=None) -> None:
         """Emit per-strategy cadence-lag + per-feed store-bounds series.
 
@@ -597,6 +626,14 @@ class UnifiedTrader:
                     f"{len(applied)} override(s): {applied}"
                 )
                 changed_strategies.append(strategy)
+
+        # Freshly constructed and kept strategies must all carry the trader's
+        # emit hook (the reload's new instances were built with
+        # ``_monitor_emit=None``); stamp before their loops (re)start so spans
+        # keep emitting after a config update. This also re-stamps any strategy
+        # whose loop was removed and later re-added.
+        for s in self.strategies:
+            self._stamp_monitor_emit(s)
 
         # Strategy basket changed — re-resolve venue bindings and keep the live
         # bar-stream subscription aligned per venue data source.

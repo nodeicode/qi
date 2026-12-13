@@ -331,6 +331,101 @@ def test_trader_monitor_heartbeat_is_strategy_set(mock_monitor) -> None:
 
 
 # ===========================================================================
+# Monitor emit-hook wiring — run spans emit in live
+# ===========================================================================
+
+
+def test_boot_stamps_trader_emit_hook_onto_loaded_strategies(mock_monitor) -> None:
+    """Each strategy loaded at boot carries the trader's emit hook so its run
+    spans (FETCH/DECIDE/DECISION_SUBMIT/WARMUP_TOTAL) emit in live."""
+    strategies = [_mk("CoreStrategy_paper"), _mk("B_paper")]
+    trader = _make_trader(strategies)
+    for s in strategies:
+        assert s._monitor_emit is trader._monitor_emit
+
+
+def test_start_loop_stamps_trader_emit_hook(mock_monitor) -> None:
+    """A strategy entering the supervisor via ``_start_loop`` carries the
+    trader's emit hook even when no venue binding is resolved yet."""
+    trader = _make_trader([])
+    strategy = _mk("CoreStrategy_paper")
+    strategy._monitor_emit = None
+    trader._start_loop(strategy)  # no venue bound: bookkeeps loop intent only
+    assert strategy._monitor_emit is trader._monitor_emit
+
+
+def test_config_update_reload_stamps_trader_emit_hook(mock_monitor) -> None:
+    """Strategies in the basket after a config-update reload (added or kept)
+    all carry the trader's emit hook."""
+    trader = _make_trader([_mk("keep_paper")])
+    added = _mk("add_paper")
+    with patch(
+        "quant.live.trader.load_strategies",
+        return_value=[_mk("keep_paper"), added],
+    ):
+        trader._apply_config_update(
+            {
+                "strategies": [
+                    {"name": "keep", "config": {}},
+                    {"name": "add", "config": {}},
+                ]
+            }
+        )
+    assert added._monitor_emit is trader._monitor_emit
+    for s in trader.strategies:
+        assert s._monitor_emit is trader._monitor_emit
+
+
+def test_run_emits_fetch_and_decide_spans_via_stamped_hook(mock_monitor) -> None:
+    """With the hook stamped, a driven run emits FETCH + DECIDE (+ DECISION_
+    SUBMIT) spans into the monitor; a cleared (None) hook emits nothing on an
+    identical run."""
+    from quant.order import make_order
+    from quant.portfolio import Side
+    from tests.live.conftest import emitted_events
+
+    class _EmittingStrat(_LoopStrat):
+        def fetch(self, now, venue) -> None:
+            closed = self.next_closed(self.feeds[0], now)
+            if closed is None:
+                return
+            start = closed - datetime.timedelta(days=3)
+            bars = venue.data_source.get_data(self.feeds[0], start, closed)
+            self.publish(self.feeds[0], bars, now=now)
+
+        def decide(self, data, portfolio) -> list:
+            return [make_order(self.instruments[0], Side.BUY, 1, strategy=self.name)]
+
+    strategy = _EmittingStrat("CoreStrategy_paper")
+    trader = _make_trader([strategy])
+    assert strategy._monitor_emit is trader._monitor_emit
+
+    venue = _StubVenue()
+    venue.data_source.get_data.return_value = SimpleNamespace(
+        empty=False, columns=["Close"]
+    )
+    venue.execution_client.submit.return_value = None
+
+    mock_monitor.reset_mock()
+    now = datetime.datetime(2024, 1, 2, 9, 30, tzinfo=datetime.UTC)
+    records = asyncio.run(strategy.run(venue, [now]))
+    assert records, "the dispatched frame must produce a decision record"
+
+    kinds = {e.get("kind") for e in emitted_events(mock_monitor)}
+    assert "fetch" in kinds, "FETCH span must emit into the monitor"
+    assert "decide" in kinds, "DECIDE span must emit into the monitor"
+    assert "submit" in kinds, "DECISION_SUBMIT span must emit into the monitor"
+
+    # A cleared hook (telemetry disabled) emits nothing for the same run — the
+    # cursor is reset so the frame publishes and decides identically.
+    strategy._monitor_emit = None
+    strategy._delivered_open = {}
+    mock_monitor.reset_mock()
+    asyncio.run(strategy.run(venue, [now]))
+    assert mock_monitor.call_count == 0, "a None hook must emit nothing"
+
+
+# ===========================================================================
 # Config boot — a failed first poll is loud, never a silent zero-book
 # ===========================================================================
 
