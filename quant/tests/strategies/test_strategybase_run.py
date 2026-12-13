@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pandas as pd
 
@@ -197,6 +198,70 @@ class TestFetchErrorContainment:
         )
         assert strategy.fetches == 2
         assert records == []
+
+
+class TestWarmPathSeedsMemBars:
+    """The warm ``backfill`` read also seeds the venue's live in-memory bar
+    store best-effort, so the store's fast path starts warm."""
+
+    def test_backfill_seeds_mem_bars_with_frame_and_seed_end(self) -> None:
+        frame = _frame(100.0, 102.0)
+        calls: list = []
+
+        class _RecordingSource:
+            def get_data(self, feed, start, end, *, use_cache=True, adjustment=None):
+                return frame
+
+            def seed_mem_bars(
+                self, feed, seeded, seed_end=None, *, adjustment="all"
+            ) -> None:
+                calls.append((feed, seeded, seed_end))
+
+        venue = SimpleNamespace(data_source=_RecordingSource())
+        strategy = _minimal()
+
+        assert strategy.backfill(venue, now=_OPEN_NOW) is True
+        assert len(calls) == 1
+        feed, seeded, seed_end = calls[0]
+        assert feed is strategy.feeds[0]
+        assert seeded.equals(frame)
+        # The REST frame is authoritative through the last closed bar's close
+        # (1h bars: the 14:00 bar closes at 15:00 UTC).
+        assert seed_end == pd.Timestamp("2024-01-02 15:00", tz="UTC")
+
+    def test_raising_seed_is_swallowed_best_effort(self) -> None:
+        """A failing ``seed_mem_bars`` must not abort the warm path: the read
+        already succeeded, so the feed still counts as warmed."""
+
+        class _SeedFailSource:
+            def get_data(self, feed, start, end, *, use_cache=True, adjustment=None):
+                return _frame(100.0, 102.0)
+
+            def seed_mem_bars(
+                self, feed, seeded, seed_end=None, *, adjustment="all"
+            ) -> None:
+                raise RuntimeError("store unavailable")
+
+        venue = SimpleNamespace(data_source=_SeedFailSource())
+        strategy = _minimal()
+        assert strategy.backfill(venue, now=_OPEN_NOW) is True
+
+    def test_empty_frame_skips_seed(self) -> None:
+        calls: list = []
+
+        class _EmptySource:
+            def get_data(self, feed, start, end, *, use_cache=True, adjustment=None):
+                return pd.DataFrame()
+
+            def seed_mem_bars(
+                self, feed, seeded, seed_end=None, *, adjustment="all"
+            ) -> None:
+                calls.append((feed, seeded, seed_end))
+
+        venue = SimpleNamespace(data_source=_EmptySource())
+        strategy = _minimal()
+        assert strategy.backfill(venue, now=_OPEN_NOW) is True
+        assert calls == [], "an empty warm read has nothing to seed"
 
 
 class TestRunPipeline:

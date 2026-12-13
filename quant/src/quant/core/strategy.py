@@ -43,7 +43,7 @@ from quant.portfolio import Portfolio
 from quant.portfolio.base import Fill
 from quant.portfolio.portfolio import _ReadOnlyPortfolio
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.utils.time import closed_bar_asof, is_daily_cadence
+from quant.utils.time import bar_close_utc, closed_bar_asof, is_daily_cadence
 from quant.venue import registered_venues, venue_registered
 from quant.venue.base import Venue, to_utc_naive
 
@@ -287,11 +287,14 @@ class StrategyBase:
         For each declared feed, reads the closed lookback window through the
         venue's data source (``get_data(feed, start, end)``) so the first live
         ``fetch`` after market open serves from the backfilled store instead
-        of running cold. Best-effort: a missing data source or a failed read
+        of running cold. A non-empty warm read is also pushed into the venue's
+        live in-memory bar store via ``seed_mem_bars`` (when the data source
+        exposes one) so that store, not just the read path, starts warm.
+        Best-effort: a missing data source, a failed read, or a failed seed
         leaves the first run cold. Emits a ``WARMUP_TOTAL`` span (when a hook
-        is wired) and returns True if any feed warmed. The per-feed closed-bar
-        cursor is deliberately NOT advanced here, so the first due ``fetch``
-        still publishes its window fresh.
+        is wired) and returns True if any feed's read succeeded. The per-feed
+        closed-bar cursor is deliberately NOT advanced here, so the first due
+        ``fetch`` still publishes its window fresh.
         """
         data_source = getattr(venue, "data_source", None)
         get_data = getattr(data_source, "get_data", None)
@@ -306,10 +309,22 @@ class StrategyBase:
                 end = closed_bar_asof(now_ts, feed.cadence)
                 start = end - pd.Timedelta(days=lookback)
                 try:
-                    get_data(feed, start, end)
+                    frame = get_data(feed, start, end)
                     warmed = True
+                    if frame is not None and not getattr(frame, "empty", True):
+                        # Seed the live in-memory store off the warm read so
+                        # the store's fast path serves the same window; the
+                        # REST frame is authoritative through its last close.
+                        seed_mem_bars = getattr(data_source, "seed_mem_bars", None)
+                        if callable(seed_mem_bars):
+                            seed_mem_bars(
+                                feed,
+                                frame,
+                                seed_end=bar_close_utc(end, feed.cadence),
+                            )
                 except Exception:
-                    # Best-effort: a failed warm read leaves the first run cold.
+                    # Best-effort: a failed warm read or seed leaves the first
+                    # run cold.
                     self._log.exception("backfill failed for %s", feed.key())
             event["warmed"] = warmed
         return warmed
