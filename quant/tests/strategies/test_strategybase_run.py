@@ -376,6 +376,29 @@ class TestPubSubSeam:
         assert len(records) == 1
         assert len(client.submitted) == 1
 
+    def test_queue_full_drops_oldest_publishes_newest(self) -> None:
+        """A producer outrunning its consumer at the queue cap drops the
+        oldest queued frame and publishes the newest — never raising
+        ``QueueFull``."""
+        strategy = _minimal()
+        cap = strategy._queue.maxsize
+        oldest = _frame(1.0, 2.0)
+        strategy.publish(_INTRADAY, oldest, now=_OPEN_NOW)  # oldest at front
+        # Fill the rest of the queue exactly to its cap.
+        for i in range(cap - 1):
+            strategy.publish(_INTRADAY, _frame(100.0 + i, 101.0 + i), now=_OPEN_NOW)
+        # One more publish past the cap must drop the oldest, not raise.
+        newest = _frame(500.0, 501.0)
+        strategy.publish(_INTRADAY, newest, now=_OPEN_NOW)
+
+        drained: list = []
+        while not strategy._queue.empty():
+            drained.append(strategy._queue.get_nowait())
+
+        assert len(drained) == cap
+        assert not any(d.data.equals(oldest) for d in drained)
+        assert any(d.data.equals(newest) for d in drained)
+
 
 class TestEmitToProcessLatency:
     """Telemetry-only emit-to-process latency: exactly one aggregate

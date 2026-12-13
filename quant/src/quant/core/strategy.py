@@ -254,15 +254,32 @@ class StrategyBase:
         producers (the live cadence driver, streams) fan in order. Each
         published frame is stamped with the current perf-counter instant so
         its emit-to-process wait can be observed (telemetry-only).
+
+        When a producer outpaces its consumer and the queue is already at its
+        cap, the oldest queued frame is dropped (``get_nowait``) to make room
+        for the newest — never raised — so the most recent market state always
+        wins and a slow consumer never stalls or loses all fresh frames.
         """
-        self._queue.put_nowait(
-            Delivered(
-                feed,
-                data,
-                _canonical_now(now),
-                emit_ns=_time.perf_counter_ns(),
+        try:
+            self._queue.put_nowait(
+                Delivered(
+                    feed,
+                    data,
+                    _canonical_now(now),
+                    emit_ns=_time.perf_counter_ns(),
+                )
             )
-        )
+        except asyncio.QueueFull:
+            # Drop the oldest queued frame, then publish the new one.
+            self._queue.get_nowait()
+            self._queue.put_nowait(
+                Delivered(
+                    feed,
+                    data,
+                    _canonical_now(now),
+                    emit_ns=_time.perf_counter_ns(),
+                )
+            )
 
     def next_closed(self, feed: Feed, now: object) -> pd.Timestamp | None:
         """The newest closed bar-open for *feed* as of *now* not yet published.
