@@ -331,19 +331,36 @@ class StrategyBase:
         instant. In live a driver supplies the cadence stamps; in backtest the
         host publishes frames directly and uses :meth:`pump` (never real
         event-loop scheduling). Returns the records of this run.
+
+        A raising ``fetch`` is contained: it is logged as a ``fetch_error``
+        span (when a monitor hook is wired) and its stamp skipped, so a live
+        loop survives a bad data read and keeps processing later stamps.
         """
         records: list[dict[str, Any]] = []
         stamps = source if source is not None else (_utcnow(),)
         async for stamp in _aiter_stamps(stamps):
             now = _canonical_now(stamp)
+            fetch_event: dict[str, Any] = {
+                "kind": "fetch",
+                "strategy": self._log.name,
+            }
             with Span(
                 SpanName.FETCH,
                 emit=self._monitor_emit,
-                event={"kind": "fetch", "strategy": self._log.name},
+                event=fetch_event,
             ):
-                produced = self.fetch(now, venue)
-                if isinstance(produced, Awaitable):
-                    await produced
+                try:
+                    produced = self.fetch(now, venue)
+                    if isinstance(produced, Awaitable):
+                        await produced
+                except Exception:
+                    # A data-entry failure is contained: report the span as a
+                    # fetch_error, log it, and move on to the next stamp so a
+                    # live loop survives a bad fetch.
+                    fetch_event["kind"] = "fetch_error"
+                    self._log.exception(
+                        "fetch failed at %s; continuing to next stamp", now
+                    )
             records.extend(self.pump(venue))
         return records
 

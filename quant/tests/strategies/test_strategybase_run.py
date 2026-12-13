@@ -120,6 +120,85 @@ def _assert_emit_to_process(obs: dict) -> None:
     assert obs["min_ms"] <= obs["p50_ms"] <= obs["p95_ms"] <= obs["max_ms"]
 
 
+class TestFetchErrorContainment:
+    """A per-stamp fetch exception is contained: the run completes, later
+    stamps still process, and telemetry records a ``fetch_error`` span."""
+
+    def test_raising_fetch_is_contained_and_later_stamps_processed(self) -> None:
+        class _FlakyFetch(StrategyBase):
+            name = "flaky_fetch"
+
+            def __init__(self, config=None) -> None:
+                self.fetches = 0
+                self.decides = 0
+                super().__init__(config)
+
+            def fetch(self, now: object, venue: Venue) -> None:
+                self.fetches += 1
+                if self.fetches == 1:
+                    raise RuntimeError("data source down")
+                # A healthy fetch publishes one frame for its declared feed.
+                self.publish(
+                    _DAILY,
+                    _frame(float(self.fetches), float(self.fetches) + 1.0),
+                    now=now,
+                )
+
+            def decide(self, data: object, portfolio: object) -> list[Order]:
+                self.decides += 1
+                return []
+
+        events: list = []
+        strategy = _FlakyFetch(_config())
+        strategy._monitor_emit = events.append
+        venue, _client = _venue()
+
+        # Two due stamps: the first fetch fails hard, the second recovers and
+        # publishes a frame the pipeline then dispatches.
+        asyncio.run(
+            strategy.run(
+                venue,
+                source=[_OPEN_NOW, _OPEN_NOW + pd.Timedelta("1h")],
+            )
+        )
+
+        assert strategy.fetches == 2, "the loop must survive the first failure"
+        assert strategy.decides == 1, "the recovered stamp must still dispatch"
+        assert len(strategy.records) == 1
+        kinds = [e.get("kind") for e in events]
+        assert "fetch_error" in kinds, "the failed fetch must emit a fetch_error span"
+        assert kinds.count("fetch") == 1, "only the healthy fetch reports kind fetch"
+
+    def test_no_hook_fetch_failure_still_contained(self) -> None:
+        """Without a monitor hook a raising fetch is still logged and skipped;
+        the run returns and later stamps process."""
+
+        class _RaisingFetch(StrategyBase):
+            name = "raising_fetch"
+
+            def __init__(self, config=None) -> None:
+                self.fetches = 0
+                super().__init__(config)
+
+            def fetch(self, now: object, venue: Venue) -> None:
+                self.fetches += 1
+                raise RuntimeError("always down")
+
+            def decide(self, data: object, portfolio: object) -> list[Order]:
+                return []
+
+        strategy = _RaisingFetch(_config())  # no monitor hook wired
+        venue, _client = _venue()
+        records = asyncio.run(
+            strategy.run(
+                venue,
+                source=[_OPEN_NOW, _OPEN_NOW + pd.Timedelta("1h")],
+            )
+        )
+        assert strategy.fetches == 2
+        assert records == []
+
+
 class TestRunPipeline:
     def test_scripted_frame_feed_preserves_order_and_submits_orders(self) -> None:
         strategy = _minimal()
