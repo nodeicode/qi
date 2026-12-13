@@ -61,7 +61,8 @@ def _run_once() -> dict:
         ],
         "equity_curve": [[_iso(ts), float(val)] for ts, val in bt.equity_curve.items()],
         "final_equity": float(bt.equity_curve.iloc[-1]),
-        "transcript": bt.engine.transcript,
+        # The deterministic decision record of the strategy-owned run path.
+        "transcript": bt.strategy.records,
     }
 
 

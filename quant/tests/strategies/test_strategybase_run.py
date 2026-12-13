@@ -43,7 +43,8 @@ class _RecorderClient:
     def __post_init__(self) -> None:
         self.submitted = list(self.submitted or [])
 
-    def submit(self, order: object):
+    def submit(self, order: object, *, now=None, cadence=None):
+        del now, cadence  # the recorder captures orders, not clock metadata
         self.submitted.append(order)
         return None
 

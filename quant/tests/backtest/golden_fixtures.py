@@ -19,7 +19,7 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 
-from quant.data import Datatype, Subscription
+from quant.data import Feed
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
@@ -27,6 +27,8 @@ from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import closed_bar_asof
+from quant.venue.base import Venue
 
 TICKER = "TEST"
 START_DATE = "2024-01-02"
@@ -35,11 +37,11 @@ PRELOAD = 5  # business days before START_DATE (config PRE_LOAD_DAYS)
 
 
 class FakeDataHandler:
-    """Serves deterministic daily OHLCV bars for any (ticker/start/end/interval).
+    """Serves deterministic daily OHLCV bars for any (feed/start/end/interval).
 
-    ``adjustment`` is accepted for ``DataHandlerProtocol`` parity and ignored
-    (the synthetic series needs no adjustment). Bars are tz-naive UTC-wall
-    midnight, matching the engine's bar-clock contract.
+    ``adjustment`` is accepted for the data-port parity and ignored (the
+    synthetic series needs no adjustment). Bars are tz-naive UTC-wall midnight,
+    matching the strategy-run bar-clock contract.
     """
 
     def __init__(self, days: int = 60):
@@ -57,22 +59,27 @@ class FakeDataHandler:
         )
         self._df = df
 
-    def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
-        del subscription, use_cache, adjustment
+    def get_data(self, feed, start, end, use_cache=True, adjustment=None):
+        del feed, use_cache, adjustment
         s = pd.Timestamp(start)
         e = pd.Timestamp(end)
         return self._df.loc[(self._df.index >= s) & (self._df.index <= e)].copy()
 
 
 class GoldenEquityStrategy(Strategy):
-    """Deterministic declarative equity strategy: BUY every N-th bar, max-hold exit."""
+    """Deterministic strategy-owned equity strategy: BUY every N-th bar, max-hold exit.
+
+    ``fetch`` publishes the just-closed daily window (``next_closed``);
+    ``decide`` sizes entries from the instrument lot + the injected portfolio and
+    evaluates open positions for the max-hold exit. Runs the one
+    ``StrategyBase.run`` path the live and backtest venues both share.
+    """
 
     name: ClassVar[str] = "golden_equity"
     venue: ClassVar[str] = "backtest"
     instruments: ClassVar[list] = [EquityInstrument(symbol=TICKER, venue="backtest")]
-    subscriptions: ClassVar[list] = [
-        Subscription(instrument=instruments[0], datatype=Datatype.BARS, cadence="1d")
-    ]
+    feeds: ClassVar[list] = [Feed(symbol=TICKER, venue="backtest", cadence="1d")]
+    config: BaseStrategyConfig
 
     def __init__(
         self,
@@ -87,17 +94,34 @@ class GoldenEquityStrategy(Strategy):
         self._n = max(1, int(n))
         super().__init__()
 
-    def decide(self, events, portfolio) -> list[Order]:
-        bars = events.bars(TICKER)
-        # Typed decision seam: a non-due symbol reads as an empty frame, never None.
+    # ── data entry: publish the just-closed daily window at the own cadence ──
+    def fetch(self, now: object, venue: Venue) -> None:
+        data_source = getattr(venue, "data_source", None)
+        for feed in self.feeds:
+            closed = self.next_closed(feed, now)
+            if closed is None:
+                continue
+            start = closed - pd.Timedelta(
+                days=int(getattr(self.config, "BARS_LOOKBACK_DAYS", 120))
+            )
+            get_data = getattr(data_source, "get_data", None)
+            if get_data is None:
+                continue
+            window = get_data(feed, start, closed)
+            self.publish(feed, window, now=now)
+
+    # ── author body ────────────────────────────────────────────────────────────
+    def decide(self, data: object, portfolio: object) -> list[Order]:
+        bars = data if isinstance(data, pd.DataFrame) else pd.DataFrame()
+        # Typed decision seam: a non-due window reads as an empty frame, never None.
         if bars.empty:
             return []
         now = bars.index[-1]
         close = float(bars["Close"].iloc[-1])
         out: list[Order] = []
 
-        # Manage pass — the folded exit evaluation (legacy manage_trade role):
-        # an exit is an opposite-side order at the open qty, reason on ``tag``.
+        # Manage pass — the folded exit evaluation: an exit is an opposite-side
+        # order at the open qty, reason on ``tag``.
         for pos in portfolio.open_positions(self.name):
             if not exit_risk_hit(pos, self.config, spot=close, at=now):
                 continue

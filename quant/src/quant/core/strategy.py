@@ -414,7 +414,7 @@ class StrategyBase:
                 emit=self._monitor_emit,
                 event={"kind": "submit", "strategy": self._log.name},
             ):
-                fills.append(self._submit(venue, order))
+                fills.append(self._submit(venue, order, now=now, cadence=feed.cadence))
 
         record: dict[str, Any] = {
             "now": _iso(now),
@@ -461,11 +461,22 @@ class StrategyBase:
             account = Portfolio(starting_equity=starting)
         return account.read_only()
 
-    def _submit(self, venue: Venue, order: Order) -> Fill | None:
+    def _submit(
+        self,
+        venue: Venue,
+        order: Order,
+        *,
+        now: object | None = None,
+        cadence: str | None = None,
+    ) -> Fill | None:
         """Submit one typed order to the venue's execution client.
 
-        The venue is the final order-execution authority; a venue without a
-        client reports ``None`` (the order is logged as unsubmitted, never
+        ``now`` (the delivery instant) and ``cadence`` (the frame's cadence)
+        are forwarded so the venue can clock/pric a fill in tradable space
+        (backtest) or route the order under live session gates — the fill clock
+        is venue-owned, never derived here. The venue is the final
+        order-execution authority; a venue without a client reports ``None``
+        (the order is logged as unsubmitted, never
         silently swallowed into the record as a fill).
         """
         client = getattr(venue, "execution_client", None)
@@ -477,7 +488,11 @@ class StrategyBase:
                 _order_record(order),
             )
             return None
-        return submit(order)
+        return submit(
+            order,
+            now=pd.Timestamp(now) if now is not None else None,
+            cadence=cadence,
+        )
 
 
 def _utcnow() -> pd.Timestamp:

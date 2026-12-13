@@ -7,11 +7,12 @@ Architecture (declarative, strategy-dataflow):
   1. **Data prefetch** — each declared feed (one ``(venue, symbol, datatype,
      cadence)`` identity) is fetched once upfront via ``_prefetch_data`` and
      seeded into a per-run ``BacktestDataHandler`` (replay, no re-parse per bar).
-  2. **Per-bar loop** — the union of the feeds' closed-bar timestamps
-     drives ``engine.process_strategy(strategy, now, venue)`` per tick: the
-     engine serves closed bars from the seeded handler, drives the author body
-     ``decide``, and submits typed orders to the backtest venue's execution
-     client (the fill seam) — the exact same code path the live trader runs.
+  2. **Synchronous producer** — the union of the feeds' closed-bar timestamps
+     (``_timeline``) drives ``StrategyBase.run(venue, [stamp])`` per tick: run
+     calls the strategy's ``fetch`` (its cadence/data entry), then drains the
+     published frames through the author body ``decide`` and venue order
+     submission in the same task — the exact one-pipeline path the live
+     supervisor runs.
   3. **Fill simulation** — ``BacktestExecutionClient.submit`` prices fills in
      tradable space, end-of-run ``force_close_remaining`` closes stragglers,
      and the run ledger (positions, trade log, running equity) feeds
@@ -30,13 +31,13 @@ Usage
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
-from quant.core.engine import TradingEngine
 from quant.data._shapes import Feed
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
@@ -49,7 +50,7 @@ from quant.venue.base import to_utc_naive
 
 
 class Backtester(BaseBacktester):
-    """Unified backtester driving ``engine.process_strategy`` via the backtest venue."""
+    """Unified backtester driving ``StrategyBase.run`` via the backtest venue."""
 
     def __init__(
         self,
@@ -101,7 +102,7 @@ class Backtester(BaseBacktester):
                     "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
                 )
             )
-            for _log_name in ("quant.core.engine", "quant.backtest", "quant.data"):
+            for _log_name in ("quant.core", "quant.backtest", "quant.data"):
                 _lg = logging.getLogger(_log_name)
                 _lg.setLevel(logging.WARNING)
                 if not any(
@@ -125,10 +126,6 @@ class Backtester(BaseBacktester):
         # Simulation state.
         self._running_equity: float = float(self.initial_capital)
 
-        # Per-run data handler: seeded once with the feed replay
-        # buffers, then serves window slices with no re-parse per bar.
-        self.engine = TradingEngine(self.strategy, self.data_handler)
-
         # Raw 1h manage frame the execution client prices fills from (tradable).
         self._df_manage: pd.DataFrame = pd.DataFrame()
         # ``(Feed, frame)`` pairs fed by ``_prefetch_data`` and seeded
@@ -140,11 +137,11 @@ class Backtester(BaseBacktester):
     # ==================================================================
 
     def run_backtest(self) -> pd.DataFrame:
-        """Drive the declarative engine over the subscription timeline.
+        """Drive the strategy-owned run path over the feed timeline.
 
-        1. Prefetch each declared subscription's windows (replay buffers).
+        1. Prefetch each declared feed's window (replay buffers).
         2. Seed the per-run data handler + wire the venue.
-        3. Per bar: ``engine.process_strategy`` → the venue simulates fills.
+        3. Per closed-bar stamp: ``StrategyBase.run`` → the venue simulates fills.
         """
         self._prefetch_data()
         self._simulate()
@@ -200,7 +197,7 @@ class Backtester(BaseBacktester):
         return frame.sort_index()
 
     # ==================================================================
-    # Core loop — drives engine.process_strategy per bar
+    # Core loop — drives StrategyBase.run per closed-bar stamp
     # ==================================================================
 
     def _build_execution_client(self) -> BacktestExecutionClient:
@@ -239,11 +236,15 @@ class Backtester(BaseBacktester):
         return sorted(stamps)
 
     def _simulate(self) -> None:
-        """Per-bar loop calling ``engine.process_strategy`` — full live parity.
+        """Synchronous producer driving ``StrategyBase.run`` — live parity.
 
-        The engine's orchestration runs identically here and in ``trader.py``;
-        the backtest venue's execution client is the fill seam it submits to,
-        and owns the end-of-run forced-close.
+        The strategy-owned run path executes identically here and in the live
+        supervisor; the backtest venue's execution client is the fill seam it
+        submits to, and owns the end-of-run forced-close. Per closed-bar stamp
+        the strategy's ``run`` calls ``fetch`` (its cadence/data entry) and then
+        drains the published frames through the author body in the same task —
+        no real asyncio interleaving, so deterministic frame order is the
+        published order.
         """
         data_handler = BacktestDataHandler(
             df_signals=pd.DataFrame(),
@@ -252,16 +253,18 @@ class Backtester(BaseBacktester):
             manage_interval="",
         )
         # Replay the pre-fetched feed buffers (fed once in
-        # ``_prefetch_data``) so the engine window reads them with no re-parse.
+        # ``_prefetch_data``) so the strategy's fetch reads them with no re-parse.
         for feed, frame in self._feed_frames:
             data_handler.seed(feed, frame)
-        self.engine.data_handler = data_handler
         self._venue.data_source = data_handler
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 
         for ts in self._timeline():
-            self.engine.process_strategy(self.strategy, ts, self._venue)
+            # ``asyncio.run`` starts a fresh loop per stamp: fetch publishes
+            # into the queue and pump drains decide in one task, so no event-loop
+            # interleaving can reorder the deterministic backtest frames.
+            asyncio.run(self.strategy.run(self._venue, [ts]))
 
         # Close positions still active at end of the backtest window.
         execution_client.force_close_remaining()
