@@ -238,7 +238,14 @@ class Backtester(BaseBacktester):
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 
-        self.records = list(asyncio.run(self.strategy.run(self._venue)))
+        self.records = list(
+            asyncio.run(
+                self.strategy.run(
+                    self._venue,
+                    run_start=pd.Timestamp(self.start_date),
+                )
+            )
+        )
 
         # Close positions still active at end of the backtest window.
         execution_client.force_close_remaining()
