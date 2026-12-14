@@ -1,0 +1,350 @@
+"""StrategyBase — the strategy primitive: one class drives the whole decision loop.
+
+``StrategyBase`` replaces the engine-as-orchestrator model: the strategy IS the
+pipeline. It exposes a data entry ``fetch`` (an async generator the strategy
+writes — it subscribes to the data channels it wants, pulls point reads, and
+yields one ``Delivered`` frame per decision), a single author body ``decide``,
+and a thin inherited ``run`` that consumes ``fetch`` and dispatches: session
+gate → author body → submit typed ``Order`` s to the venue → append a
+deterministic decision record.
+
+The delivery model is event-driven pub/sub owned by the data side:
+
+* **Producer side** — the venue's settle machinery emits a ``Settled*`` item
+  the instant data closes (live) or replays the same settled sequence
+  deterministically (backtest). Producers own timing; there is no clock on the
+  consumer path.
+* **Consumer side** — ``fetch`` is an async generator that awaits the channels
+  it subscribed to and yields frames. The strategy never polls and never reads
+  a clock; it reacts.
+
+The venue is the only object a strategy touches. Data is named naturally —
+``venue.subscribe(instrument, kind="bars", cadence=...)`` and
+``venue.get_data(instrument, start, end, cadence=...)`` — never as a ``Feed``
+identity. The ``Subscription`` key stays a data-layer internal.
+
+Construction validates the declarative surface: callable ``fetch`` and
+``decide`` (naming what is missing), a ``BaseStrategyConfig`` instance, and a
+registered venue id.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import pandas as pd
+
+from quant.observability import MonitorEmit, Span, SpanName
+from quant.order import Order
+from quant.portfolio import Portfolio
+from quant.portfolio.base import Fill
+from quant.portfolio.portfolio import _ReadOnlyPortfolio
+from quant.utils.strategy_config import BaseStrategyConfig
+from quant.venue import registered_venues, venue_registered
+from quant.venue.base import Venue, to_utc_naive
+
+
+@dataclass(frozen=True)
+class Delivered:
+    """One frame the strategy's ``fetch`` yielded for a decision.
+
+    ``data`` is what the author body reads (a window, a quote snapshot, a
+    series point, …); ``now`` is the delivery instant (tz-naive UTC) the run
+    gates and records against; ``cadence`` is the bar cadence the frame
+    belongs to when the strategy subscribes bar channels (used for the
+    venue-session gate and the fill clock — a plain per-subscribe string, not
+    a feed identity, ``None`` for non-bar frames). Minimal by design — no
+    feed object, no emit stamp; it is the strategy's payload plus a time and
+    cadence budget.
+    """
+
+    data: object
+    now: pd.Timestamp
+    cadence: str | None = None
+
+
+def _iso(value: datetime | pd.Timestamp) -> str:
+    """Deterministic ISO string for the decision record (naive-UTC)."""
+    return to_utc_naive(pd.Timestamp(value)).isoformat()
+
+
+def _order_record(order: Order) -> dict[str, Any]:
+    """Deterministic record of one typed order (no wall-clock timestamps)."""
+    return {
+        "kind": "order",
+        "side": order.side.value,
+        "qty": float(order.quantity),
+        "symbol": order.instrument.symbol,
+        "venue": order.venue,
+        "price_type": order.price_type.value,
+        "price": order.price,
+        "tag": order.tag,
+        "strategy": order.strategy,
+    }
+
+
+def _fill_record(fill: Fill | None) -> dict[str, Any] | None:
+    """Deterministic record of one reported fill (``None`` for no fill)."""
+    if fill is None:
+        return None
+    return {
+        "venue": str(getattr(fill, "venue", "")),
+        "symbol": str(getattr(fill, "symbol", "")),
+        "side": str(getattr(fill, "side", "")).lower(),
+        "qty": float(getattr(fill, "qty", 0) or 0),
+        "price": float(getattr(fill, "price", 0) or 0),
+        "strategy": str(getattr(fill, "strategy", "")),
+    }
+
+
+def _canonical_now(value: object) -> pd.Timestamp:
+    """Coerce a delivery instant to the naive-UTC boundary convention."""
+    if isinstance(value, pd.Timestamp):
+        return pd.Timestamp(to_utc_naive(value))
+    if isinstance(value, (datetime, str, int)):
+        return pd.Timestamp(to_utc_naive(pd.Timestamp(value)))
+    return pd.Timestamp(to_utc_naive(pd.Timestamp(str(value))))
+
+
+class StrategyBase:
+    """One class owning the whole decision pipeline.
+
+    Subclasses carry a ``config`` (a ``BaseStrategyConfig`` with declarative
+    ``instruments`` / ``venue`` plus risk/execution fields), implement
+    :meth:`fetch` (the event-driven data entry, an async generator) and
+    :meth:`decide` (the author body returning typed ``Order`` s only), and
+    inherit :meth:`run` plus the dispatch record. Construction rejects a
+    strategy missing ``fetch`` or ``decide``, a non-``BaseStrategyConfig``
+    config, or an unregistered venue id — each error names what is wrong.
+    """
+
+    #: Human-readable strategy name (registry key / log prefix).
+    name: str = ""
+    #: Strategy-owned config carrying risk/execution fields for the author.
+    config: Any = None
+    #: Declared typed instruments the strategy trades (from config).
+    instruments: list[Any]
+    #: Declared venue id the strategy's orders route to.
+    venue: str = ""
+
+    def __init__(
+        self,
+        config: BaseStrategyConfig | None = None,
+        *,
+        monitor_emit: MonitorEmit | None = None,
+    ) -> None:
+        config = config if config is not None else getattr(self, "config", None)
+        if not isinstance(config, BaseStrategyConfig):
+            raise TypeError(
+                f"Strategy {type(self).__name__!r} config must be a "
+                "BaseStrategyConfig instance "
+                f"(got {type(config).__name__ if config is not None else 'None'})"
+            )
+        self.config = config
+
+        missing: list[str] = []
+        if type(self).fetch is StrategyBase.fetch:
+            missing.append("fetch(venue)")
+        if type(self).decide is StrategyBase.decide:
+            missing.append("decide(data, portfolio)")
+        if missing:
+            raise TypeError(
+                f"Strategy {type(self).__name__!r} is missing "
+                f"{', '.join(missing)} — implement the fetch/decide surface"
+            )
+
+        self.instruments = list(getattr(config, "instruments", None) or [])
+        venue = (
+            getattr(config, "venue", None)
+            or getattr(type(self), "venue", None)
+            or getattr(self, "venue", "")
+        )
+        if venue and not venue_registered(venue):
+            raise ValueError(
+                f"Strategy {type(self).__name__!r} declares unknown venue "
+                f"{venue!r}; registered venues: {registered_venues()}"
+            )
+        self.venue = venue or type(self).venue
+
+        self._records: list[dict[str, Any]] = []
+        self._monitor_emit = monitor_emit
+        self._log = logging.getLogger(
+            f"{__name__}.{getattr(self, 'name', None) or type(self).__name__}"
+        )
+
+    # ── records ──────────────────────────────────────────────────────────
+    @property
+    def records(self) -> list[dict[str, Any]]:
+        """The deterministic decision record: one entry per dispatched frame."""
+        return list(self._records)
+
+    # ── author surface ────────────────────────────────────────────────────
+    async def fetch(
+        self, venue: Venue, *, stop: threading.Event | None = None
+    ) -> AsyncIterator[Delivered]:
+        """Data entry: subscribe to the data channels and yield frames.
+
+        The strategy's async generator. It subscribes to whatever the strategy
+        wants via the venue (`venue.subscribe`) plus point reads
+        (`venue.get_data` / `venue.get_quote`), and yields one `Delivered`
+        frame per decision at whatever cadence/schedule the strategy chooses —
+        explicitly NOT bar-driven unless the strategy opts in. A raising body
+        aborts the run (there is no per-frame containment above the loop).
+        Must be overridden; the base yields nothing and construction rejects
+        a subclass that leaves it unimplemented.
+        """
+        for _ in ():
+            yield  # pragma: no cover - marks the base as an async generator
+        raise NotImplementedError(
+            f"Strategy {type(self).__name__!r} must implement fetch(venue)"
+        )
+
+    def decide(self, data: object, portfolio: object) -> list[Order]:
+        """Author body: generate entries and evaluate positions for exits.
+
+        ``data`` is one delivered frame; ``portfolio`` is the injected
+        read-only portfolio holding this strategy's open positions. Returns
+        typed ``Order`` s built through ``make_order``; an exit/reduce is an
+        opposite-side ``Order`` sized by the author from the open position
+        (empty = do nothing). Must be overridden.
+        """
+        raise NotImplementedError(
+            f"Strategy {type(self).__name__!r} must implement decide(data, portfolio)"
+        )
+
+    # ── run: the whole pipeline ───────────────────────────────────────────
+    async def run(
+        self, venue: Venue, *, stop: threading.Event | None = None
+    ) -> list[dict[str, Any]]:
+        """Drive the strategy's own ``fetch`` and dispatch each frame.
+
+        Consumes ``fetch`` serially — one ``Delivered`` frame per decision:
+        session gate, author body, venue submission, record. Returns the
+        records of this run.
+        """
+        records: list[dict[str, Any]] = []
+        async for delivered in self.fetch(venue, stop=stop):
+            record = self._dispatch(delivered, venue)
+            if record is not None:
+                records.append(record)
+        return records
+
+    # ── internals ─────────────────────────────────────────────────────────
+    def _dispatch(self, delivered: Delivered, venue: Venue) -> dict[str, Any] | None:
+        """One deterministic dispatch unit: gate → decide → submit → record.
+
+        The account injected to the author body is sourced from the venue (its
+        simulation ledger live / reconstructed account), never passed in. A
+        raise in ``decide`` fails this dispatch loudly and is contained
+        (later frames continue). The record carries no feed identity.
+        """
+        now = _canonical_now(delivered.now)
+        if not self._session_allows(delivered, now, venue):
+            self._log.debug(
+                "skipping frame at %s (cadence %s): venue session closed",
+                now,
+                delivered.cadence,
+            )
+            return None
+        portfolio = self._portfolio_view(now, venue)
+        with Span(
+            SpanName.DECIDE,
+            emit=self._monitor_emit,
+            event={"kind": "decide", "strategy": self._log.name},
+        ):
+            try:
+                decisions = list(self.decide(delivered.data, portfolio) or [])
+            except Exception:
+                # A strategy bug fails this dispatch loudly and is contained:
+                # it never mutates the venue or portfolio, so later frames run.
+                self._log.exception("decide failed at %s", now)
+                decisions = []
+
+        fills: list[Fill | None] = []
+        for order in decisions:
+            if not isinstance(order, Order):
+                self._log.error(
+                    "strategy returned non-Order decision %r — not submitted", order
+                )
+                fills.append(None)
+                continue
+            fills.append(self._submit(venue, order, now=now, cadence=delivered.cadence))
+
+        record: dict[str, Any] = {
+            "now": _iso(now),
+            "decisions": [_order_record(o) for o in decisions if isinstance(o, Order)],
+            "fills": [None if f is None else _fill_record(f) for f in fills],
+        }
+        self._records.append(record)
+        return record
+
+    def _session_allows(self, delivered: Delivered, now: object, venue: Venue) -> bool:
+        """Venue-session gate (never strategy-replaceable). Daily-or-longer
+        cadences represent a whole trading session and run regardless of the
+        wall-clock state; intraday frames are gated by ``venue.is_open_at``.
+        A frame with no cadence (non-bar) is allowed — its producer decided
+        the timing. A venue without a session answer allows the dispatch.
+        """
+        from quant.utils.time import is_daily_cadence  # noqa: PLC0415
+
+        if delivered.cadence and is_daily_cadence(delivered.cadence):
+            return True
+        is_open = getattr(venue, "is_open_at", None)
+        if callable(is_open):
+            return bool(is_open(now))
+        return True
+
+    def _portfolio_view(self, now: object, venue: Venue) -> _ReadOnlyPortfolio:
+        """The author-body account, sourced from the venue (never a host input)."""
+        reconstruct = getattr(venue, "reconstruct_portfolio", None)
+        if callable(reconstruct):
+            try:
+                account = reconstruct(now=_canonical_now(now))
+            except Exception:
+                account = None
+        else:
+            account = getattr(venue, "portfolio", None)
+        if account is None:
+            starting = float(getattr(self.config, "INITIAL_CAPITAL", 100_000.0))
+            account = Portfolio(starting_equity=starting)
+        return account.read_only()
+
+    def _submit(
+        self,
+        venue: Venue,
+        order: Order,
+        *,
+        now: object | None = None,
+        cadence: str | None = None,
+    ) -> Fill | None:
+        """Submit one typed order to the venue's execution client.
+
+        ``now`` and ``cadence`` are forwarded so the venue can clock/pric a
+        fill in tradable space — the fill clock is venue-owned. The venue is
+        the final order-execution authority; a venue without a client reports
+        ``None`` (logged, never silently recorded as a fill).
+        """
+        client = getattr(venue, "execution_client", None)
+        submit = getattr(client, "submit", None)
+        if submit is None:
+            self._log.warning(
+                "venue %s has no execution client; order %s not submitted",
+                getattr(venue, "id", venue),
+                _order_record(order),
+            )
+            return None
+        return submit(
+            order,
+            now=_canonical_now(now) if now is not None else None,
+            cadence=cadence,
+        )
+
+
+def _utcnow() -> pd.Timestamp:
+    """The current instant as a naive-UTC stamp (default one-shot due run)."""
+    return pd.Timestamp(datetime.now(UTC))
