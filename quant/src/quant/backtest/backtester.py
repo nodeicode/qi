@@ -234,7 +234,7 @@ class Backtester(BaseBacktester):
         # The handler serves the subscription-keyed ``get_data`` surface the
         # strategy's fetch reads; it is not itself a full data-source
         # (no subscribe), so the assignment is narrowed explicitly.
-        self._venue.data_source = data_handler  # type: ignore[assignment]
+        self._venue.data_source = data_handler
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 

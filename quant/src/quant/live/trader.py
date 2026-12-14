@@ -95,7 +95,7 @@ def _build_one_venue(vid, group, *, clients=None, logger=None) -> Any:
                 # ``get_data`` surface the venue wraps; the full protocol
                 # (with the optional settle ``subscribe`` seam) is matched
                 # structurally, so the assignment is narrowed explicitly.
-                data_source=AlpacaDataHandler(clients=clients),  # type: ignore[arg-type]
+                data_source=AlpacaDataHandler(clients=clients),
                 logger=log,
             )
         return venue_by_name(vid, strategies=group, clients=clients, logger=log)

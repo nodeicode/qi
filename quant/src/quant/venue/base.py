@@ -10,11 +10,15 @@ owns NY→UTC conversion); the decision boundary is always **UTC-naive**, which
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import pandas as pd
+
+from quant.instruments.base import Instrument
 
 if TYPE_CHECKING:
     from quant.data.subscription import Subscription
@@ -72,9 +76,9 @@ class NaturalDataSurface(Protocol):
 
     def get_window(
         self,
-        instrument,
-        start,
-        end,
+        instrument: Instrument,
+        start: str | pd.Timestamp,
+        end: str | pd.Timestamp,
         *,
         cadence: str | None = None,
         use_cache: bool = True,
@@ -86,12 +90,12 @@ class NaturalDataSurface(Protocol):
 
     def subscribe(
         self,
-        instrument,
+        instrument: Instrument,
         *,
         kind: str = "bars",
         cadence: str | None = None,
-        stop=None,
-    ):
+        stop: threading.Event | None = None,
+    ) -> AsyncIterator[Any]:
         """Event-driven settled-item channel: yields a ``Settled*`` item per
         closed bar/quote as it settles (live) or as the replay produces it
         (backtest). Optional — strategies may read via ``get_window`` only."""
@@ -261,9 +265,9 @@ class BaseVenue:
     # ── data surface (strategies read bars through the venue) ───────────
     def get_data(
         self,
-        subscription,
-        start,
-        end,
+        subscription: Subscription,
+        start: str | pd.Timestamp,
+        end: str | pd.Timestamp,
         *,
         use_cache: bool = True,
         adjustment: str | None = None,

@@ -22,7 +22,8 @@ from quant.data import Datatype, Subscription
 from quant.portfolio import Portfolio
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.venue import BacktestExecutionClient, BacktestVenue
-from tests.backtest.example_equity_fixtures import (
+
+from ..backtest.example_equity_fixtures import (
     END_DATE,
     GOLDEN_JSON,
     START_DATE,

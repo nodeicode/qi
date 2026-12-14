@@ -102,7 +102,9 @@ class SettledBar:
 
     @property
     def time_closed(self) -> pd.Timestamp:
-        from quant.utils.time import bar_close_utc  # local import keeps leaf
+        from quant.utils.time import (  # noqa: PLC0415  # leaf stays import-light
+            bar_close_utc,
+        )
 
         return bar_close_utc(self.timestamp, self.cadence)
 
