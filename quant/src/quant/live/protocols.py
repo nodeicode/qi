@@ -47,10 +47,14 @@ class LiveStrategyProtocol(Protocol):
     instruments: list[Any]
     venue: str
 
-    async def fetch(self, venue: Any, *, stop: Any | None = None) -> Any:
+    async def fetch(
+        self, venue: Any, *, stop: Any | None = None, run_start: Any | None = None
+    ) -> Any:
         raise NotImplementedError
 
-    async def run(self, venue: Any, *, stop: Any | None = None) -> list[dict[str, Any]]:
+    async def run(
+        self, venue: Any, *, stop: Any | None = None, run_start: Any | None = None
+    ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
     def decide(self, data: object, portfolio: object) -> list[Any]:

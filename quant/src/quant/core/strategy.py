@@ -185,7 +185,11 @@ class StrategyBase:
 
     # ── author surface ────────────────────────────────────────────────────
     async def fetch(
-        self, venue: Venue, *, stop: threading.Event | None = None
+        self,
+        venue: Venue,
+        *,
+        stop: threading.Event | None = None,
+        run_start: pd.Timestamp | None = None,
     ) -> AsyncIterator[Delivered]:
         """Data entry: subscribe to the data channels and yield frames.
 
@@ -219,16 +223,22 @@ class StrategyBase:
 
     # ── run: the whole pipeline ───────────────────────────────────────────
     async def run(
-        self, venue: Venue, *, stop: threading.Event | None = None
+        self,
+        venue: Venue,
+        *,
+        stop: threading.Event | None = None,
+        run_start: pd.Timestamp | None = None,
     ) -> list[dict[str, Any]]:
         """Drive the strategy's own ``fetch`` and dispatch each frame.
 
         Consumes ``fetch`` serially — one ``Delivered`` frame per decision:
-        session gate, author body, venue submission, record. Returns the
-        records of this run.
+        session gate, author body, venue submission, record. ``run_start`` is
+        the earliest delivery instant the run considers (a backtest bounds its
+        timeline at the run start; live leaves it ``None`` for full lookback).
+        Returns the records of this run.
         """
         records: list[dict[str, Any]] = []
-        async for delivered in self.fetch(venue, stop=stop):
+        async for delivered in self.fetch(venue, stop=stop, run_start=run_start):
             record = self._dispatch(delivered, venue)
             if record is not None:
                 records.append(record)

@@ -81,7 +81,7 @@ class DemoMAStrategy(Strategy):
     def __init__(self, config: DemoMAConfig | None = None) -> None:
         super().__init__(config or DemoMAConfig())
 
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         """Pull the declared daily window through the venue and yield one
         frame per bar: the lookback window ending at that bar's close."""
         sub = Subscription(
@@ -220,7 +220,7 @@ def test_wrong_config_type_rejected_at_construction() -> None:
             self.config = "not-a-config"
             super().__init__()
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1d")
 
         def decide(self, data: object, portfolio: object) -> list:

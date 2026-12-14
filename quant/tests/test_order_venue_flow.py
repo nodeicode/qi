@@ -58,7 +58,7 @@ class OrderStrategy(Strategy):
         venue="backtest",
     )
 
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         """No data-driven loop in this file: yields nothing (async generator)."""
         return
         yield  # pragma: no cover - marks this as a generator

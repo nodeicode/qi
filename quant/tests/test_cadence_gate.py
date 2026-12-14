@@ -81,7 +81,7 @@ class _DecideStrategy(Strategy):
         super().__init__(_gate_config(cadence))
         self._frames = frames
 
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         """Yield one hand-built frame per (instant, cadence) the test drives."""
         for now, cadence in self._frames:
             yield Delivered(pd.DataFrame(), now, cadence)

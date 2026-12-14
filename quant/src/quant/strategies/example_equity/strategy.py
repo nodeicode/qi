@@ -110,25 +110,29 @@ class ExampleEquityStrategy(Strategy):
         ]
 
     # ── data entry ─────────────────────────────────────────────────────────
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         """One decision per closed 1h bar, read through the venue.
 
         Reads the venue's served ``(SPY, bars, 1h)`` bar-open stamps once (the
-        deterministic probe window — the venue trims it to the bars it holds),
-        then for each bar-open stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing
-        window as of that tick and yields one ``Delivered`` frame. ``now`` is
-        the bar-open stamp: the session gate, the fill clock, and every
-        decision record key on that same deterministic instant. Windows are
-        always served (an empty one reflects a tick with no closed bars yet),
-        so the author body sees empty windows explicitly instead of skipped
-        ticks.
+        probe window — the venue trims it to the bars it holds), then for each
+        bar-open stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of
+        that tick and yields one ``Delivered`` frame. ``now`` is the bar-open
+        stamp: the session gate, the fill clock, and every decision record key
+        on that same deterministic instant. A backtest bounds the probe at
+        ``run_start`` (pre-run bars exist only to serve lookback); live passes
+        no bound and reacts to bars as they close.
         """
         sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
         grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
+        at_least = (
+            pd.Timestamp(run_start) if run_start is not None else grid.index.min()
+        )
         for ts in grid.sort_index().index:
+            if ts < at_least:
+                continue
             # Serve the window the tick's last closed bar ends at, so the
             # handler's closed-bar trim lands on the identical shape the
             # deterministic backtest served per bar.

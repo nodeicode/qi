@@ -152,7 +152,7 @@ class DummyStrategy(Strategy, LiveStrategyProtocol):
         self.exit_on = False
         super().__init__()
 
-    async def fetch(self, venue: Any, *, stop=None):
+    async def fetch(self, venue: Any, *, stop=None, run_start=None):
         """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
         get_data-driven walk the backtest fetch uses, so live and backtest
         read identically."""

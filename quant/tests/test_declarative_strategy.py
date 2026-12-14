@@ -51,7 +51,7 @@ class MaCross(Strategy):
     def __init__(self) -> None:
         super().__init__(_config())
 
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         """One empty frame per call — no data reads in these tests."""
         yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
@@ -67,7 +67,7 @@ class ExitAware(Strategy):
     def __init__(self) -> None:
         super().__init__(_config())
 
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
     def decide(self, data: object, portfolio: object) -> list:
@@ -91,7 +91,7 @@ def test_decide_is_single_decision_body() -> None:
         def __init__(self) -> None:
             super().__init__(_config())
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
         def decide(self, data: object, portfolio: object) -> list:
@@ -116,7 +116,7 @@ def test_fetch_yields_frames_driven_by_run() -> None:
         def __init__(self) -> None:
             super().__init__(_config())
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             for ts in stamps:
                 yield Delivered(pd.DataFrame(), ts, "1h")
 
@@ -140,7 +140,7 @@ def test_registered_venue_accepted_at_construction() -> None:
             def __init__(self) -> None:
                 super().__init__(_config(venue=venue_id))
 
-            async def fetch(self, venue, *, stop=None):
+            async def fetch(self, venue, *, stop=None, run_start=None):
                 yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
             def decide(self, data: object, portfolio: object) -> list:
@@ -159,7 +159,7 @@ def test_unknown_venue_rejected_at_construction() -> None:
         def __init__(self) -> None:
             super().__init__(_config(venue="not_a_registered_venue"))
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
         def decide(self, data: object, portfolio: object) -> list:
@@ -178,7 +178,7 @@ def test_unknown_venue_via_config_rejected_at_construction() -> None:
         def __init__(self) -> None:
             super().__init__(_config(venue="bogus_venue"))
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
         def decide(self, data: object, portfolio: object) -> list:
@@ -198,7 +198,7 @@ def test_wrong_config_type_rejected_at_construction() -> None:
             self.config = "not-a-config"
             super().__init__()
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
         def decide(self, data: object, portfolio: object) -> list:
@@ -231,7 +231,7 @@ def test_missing_decide_rejected_at_construction() -> None:
         def __init__(self) -> None:
             super().__init__(_config())
 
-        async def fetch(self, venue, *, stop=None):
+        async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
 
     with pytest.raises(TypeError) as exc:

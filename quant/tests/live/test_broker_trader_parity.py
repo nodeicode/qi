@@ -115,7 +115,7 @@ class _Strat(Strategy, LiveStrategyProtocol):
         self.client_name = "paper"
         super().__init__()
 
-    async def fetch(self, venue: Any, *, stop=None):
+    async def fetch(self, venue: Any, *, stop=None, run_start=None):
         """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
         get_data-driven walk the backtest fetch uses."""
         sub = Subscription(self.config.instruments[0], Datatype.BARS, "1m")

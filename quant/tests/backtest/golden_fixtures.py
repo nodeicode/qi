@@ -95,20 +95,26 @@ class GoldenEquityStrategy(Strategy):
             Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
         ]
 
-    async def fetch(self, venue, *, stop=None):
+    async def fetch(self, venue, *, stop=None, run_start=None):
         """Yield one ``Delivered`` per closed daily bar, read via the venue.
 
         The served ``(TEST, bars, 1d)`` bar-open grid is walked in order and
         each tick pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
         tick, exactly the closed-bar shape the deterministic backtest served
-        per bar.
+        per bar. A backtest bounds the grid at ``run_start``; live reacts to
+        bars as they close.
         """
         sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
         grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
+        at_least = (
+            pd.Timestamp(run_start) if run_start is not None else grid.index.min()
+        )
         for ts in grid.sort_index().index:
+            if ts < at_least:
+                continue
             closed = closed_bar_asof(ts, _CADENCE)
             window = venue.get_data(sub, closed - lookback, closed)
             yield Delivered(window, ts, _CADENCE)
