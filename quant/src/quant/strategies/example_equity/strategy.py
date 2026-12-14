@@ -1,20 +1,19 @@
-"""example_equity — the public reference strategy (declarative, strategy-dataflow).
+"""example_equity — the public reference strategy (strategy-driven).
 
 A deliberately simple moving-average crossover on the equity close. It exists
-to (a) make the engine/backtest/live pipeline runnable out-of-the-box without
-any private alpha, and (b) act as the canonical example for ``docs/
-extensibility.md`` (add-a-strategy recipe). It is **not** tuned for
-profitability — it is a harness, not an edge.
+to (a) make the runnable pipeline work out-of-the-box without any private
+alpha, and (b) act as the canonical example for ``docs/extensibility.md`` (the
+add-a-strategy recipe). It is **not** tuned for profitability — it is a
+harness, not an edge.
 
-It is written against the declarative surface:
-declare the typed instrument, a ``bars`` subscription, and a venue, then
-implement the single author body ``decide(events, portfolio)`` which BOTH
-evaluates the portfolio's open positions for exits and generates entries —
-both roles folded into the one author body. The MA windows stay the legacy 10/30 and the
+It is written against the strategy-driven surface: ``fetch`` is the strategy's
+own data entry (a ``1h`` bar subscription read through ``venue.get_data``,
+yielding one ``Delivered`` frame per closed bar) and ``decide(data, portfolio)``
+is the single author body, which BOTH evaluates the portfolio's open positions
+for exits and generates entries. The MA windows stay the legacy 10/30 and the
 entry sizing keeps the ~0.95 buying-power fraction so the entry decision
-sequence reproduces the pre-change reference over the same synthetic fixture —
-now sized on the instrument (lot/price precision) against the injected,
-read-only portfolio, never via ``CAPITAL_PER_TRADE``/``SIZING_STRATEGIES``.
+sequence is stable over the shipped synthetic fixture — sized on the instrument
+(lot/price precision) against the injected, read-only portfolio.
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ from typing import ClassVar
 
 import pandas as pd
 
+from quant.core import Delivered
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
@@ -32,8 +32,17 @@ from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import closed_bar_asof
 
 _SYMBOL = "SPY"
+_CADENCE = "1h"
+
+# Discovery window for the deterministic decision grid: the venue trims every
+# read to the bars it actually holds (backtest: the seeded run window; live: the
+# stream tail), so a fixed wide probe returns exactly the bars a strategy walks
+# — the same bar-open stamps in both environments, anchored nowhere near today.
+_PROBE_START = pd.Timestamp("2000-01-01")
+_PROBE_END = pd.Timestamp("2030-12-31")
 
 
 def _equity_instrument() -> EquityInstrument:
@@ -46,21 +55,8 @@ def _equity_instrument() -> EquityInstrument:
     )
 
 
-def _bars_subscription() -> Subscription:
-    """The strategy's single ``(SPY, BARS, "1h")`` bars subscription."""
-    return Subscription(
-        instrument=_equity_instrument(),
-        datatype=Datatype.BARS,
-        cadence="1h",
-    )
-
-
 def _default_instruments():
     return [_equity_instrument()]
-
-
-def _default_subscriptions():
-    return [_bars_subscription()]
 
 
 @dataclass
@@ -89,7 +85,6 @@ class ExampleEquityConfig(BaseStrategyConfig):
 
     # --- Declarative declarations (config is the source of truth) ---
     instruments: list = field(default_factory=_default_instruments)
-    subscriptions: list = field(default_factory=_default_subscriptions)
     venue: str = "backtest"
 
     # --- Author windows / sizing ---
@@ -99,32 +94,54 @@ class ExampleEquityConfig(BaseStrategyConfig):
 
 
 class ExampleEquityStrategy(Strategy):
-    """Moving-average crossover on the equity close (declarative reference)."""
+    """Moving-average crossover on the equity close (reference strategy)."""
 
     name: ClassVar[str] = "example_equity"
     venue: ClassVar[str] = "backtest"
 
     def __init__(self, config: ExampleEquityConfig | None = None) -> None:
         self.config = config or ExampleEquityConfig()
-        # Mirror the declared config onto the instance/class surface the engine
-        # and data port read (instruments / subscriptions / venue).
-        self.instruments: list = list(self.config.instruments)
-        self.subscriptions: list = list(self.config.subscriptions)
-        self.venue: str = self.config.venue or "backtest"
         super().__init__()  # validates the declared venue id at construction
 
+    # ── data entry ─────────────────────────────────────────────────────────
+    async def fetch(self, venue, *, stop=None):
+        """One decision per closed 1h bar, read through the venue.
+
+        Reads the venue's served ``(SPY, bars, 1h)`` bar-open stamps once (the
+        deterministic probe window — the venue trims it to the bars it holds),
+        then for each bar-open stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing
+        window as of that tick and yields one ``Delivered`` frame. ``now`` is
+        the bar-open stamp: the session gate, the fill clock, and every
+        decision record key on that same deterministic instant. Windows are
+        always served (an empty one reflects a tick with no closed bars yet),
+        so the author body sees empty windows explicitly instead of skipped
+        ticks.
+        """
+        sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
+        grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
+        if grid is None or grid.empty:
+            return
+        lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
+        for ts in grid.sort_index().index:
+            # Serve the window the tick's last closed bar ends at, so the
+            # handler's closed-bar trim lands on the identical shape the
+            # deterministic backtest served per bar.
+            closed = closed_bar_asof(ts, _CADENCE)
+            window = venue.get_data(sub, closed - lookback, closed)
+            yield Delivered(window, ts, _CADENCE)
+
     # ── author body ────────────────────────────────────────────────────────
-    def decide(self, events, portfolio) -> list[Order]:
+    def decide(self, data, portfolio) -> list[Order]:
         """Single decision body: exits for open positions, then entries.
 
-        ``events.bars(_SYMBOL)`` is the closed adjusted Close series for the
-        1h subscription (an empty frame when the symbol is not due this tick —
-        never ``None``); ``portfolio`` is the injected read-only portfolio
-        holding this strategy's open positions. Returns a list of typed
-        ``Order`` objects only — an exit/reduce is an opposite-side ``Order``
-        sized by the author from the open position, with the reason on ``tag``.
+        ``data`` is one delivered window — the closed adjusted Close series for
+        the ``1h`` subscription (an empty frame when the tick closed no bars);
+        ``portfolio`` is the injected read-only portfolio holding this
+        strategy's open positions. Returns a list of typed ``Order`` objects
+        only — an exit/reduce is an opposite-side ``Order`` sized by the author
+        from the open position, with the reason on ``tag``.
         """
-        bars = events.bars(_SYMBOL)
+        bars = data
         if bars.empty:
             return []
         close = bars["Close"]
