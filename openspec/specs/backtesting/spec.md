@@ -8,17 +8,24 @@ The backtest driver: prefetch the lookback data once, then replay bars through t
 
 ### Requirement: Driver loop
 
-A single backtest driver MUST run the shared engine per bar over the configured range: prefetch signal/manage bars upfront, iterate bars in time order, invoke `process_strategy` with the backtest executor, and record each decision/fill into a trades ledger. The driver MUST be strategy-agnostic (driven by config + strategy protocol, no strategy-specific code).
+`Backtester.run_backtest()` MUST drive the strategy's own pipeline: prefetch
+each declared subscription's windows, seed a per-run handler into the backtest
+venue, and execute one `asyncio.run(strategy.run(venue, run_start=...))`. The
+venue's execution client MUST simulate fills for the orders the strategy
+submits; positions still open at the end of the window MUST be forced-closed;
+equity curve and metrics are computed after the run.
 
 #### Scenario: Strategy-agnostic run
-GIVEN any strategy implementing the strategy protocol
-WHEN the driver runs over a range
-THEN it executes without importing or referencing strategy internals
+- **GIVEN** any strategy on the `StrategyBase` surface
+- **WHEN** `run_backtest()` executes over its declared venue
+- **THEN** the same `strategy.run` drives it — the backtester adds no strategy
+  type knowledge
 
 #### Scenario: Ledger records every trade
-GIVEN a completed backtest
-WHEN the trades ledger is inspected
-THEN it contains one row per entry/exit decision with fill prices, quantities, and timestamps
+- **GIVEN** a completed backtest run
+- **WHEN** its trade log is inspected
+- **THEN** every simulated fill (entries and the end-of-run forced close)
+  appears in the ledger
 
 ### Requirement: Equity curve and metrics
 
@@ -36,17 +43,20 @@ THEN exit reasons are aggregated (counts, returns per reason)
 
 ### Requirement: Reproducibility
 
-A backtest MUST be reproducible from the same inputs: strategy version + config + data source + date range MUST deterministically produce the same trades and metrics (no dependence on wall-clock, iteration order, or environment). A golden-regression fixture MUST exist for the example strategy and MUST fail CI on any drift in the decision path.
+A backtest MUST be deterministic: same strategy, config, window, seeded bars,
+and venue behavior → identical `records` and identical equity curve, on any
+machine. `run_start` MUST trim delivery to the run window so pre-load bars
+serve lookback only and never pollute records.
 
 #### Scenario: Identical rerun
-GIVEN the same strategy, config, data, and range
-WHEN run twice in different processes
-THEN trades and metrics are identical
+- **GIVEN** two machines running the same synthetic backtest
+- **WHEN** both finish
+- **THEN** records, trade log, and equity curve are byte-identical
 
 #### Scenario: Golden regression guard
-GIVEN a golden fixture for `example_equity`
-WHEN the backtest suite runs
-THEN the example's trades/metrics match the golden within tolerance, and a decision-path change that moves them fails CI
+- **GIVEN** the shipped golden fixtures
+- **WHEN** the reference strategy backtests
+- **THEN** the golden records and equity are reproduced exactly
 
 ### Requirement: Research-to-live reckoning
 
