@@ -56,7 +56,7 @@ schedule around a closed market.
 
 ## Add a strategy (recipe)
 
-1. Subclass `quant.strategies.base.Strategy` and declare `name`, `config`,
+1. Subclass `quant.core.StrategyBase` and declare `name`, `config`,
    `instruments`, `venue`.
 2. Implement `fetch(venue, *, stop=None)` — an async generator that pulls
    windows via `venue.get_data(subscription, start, end)` and yields one

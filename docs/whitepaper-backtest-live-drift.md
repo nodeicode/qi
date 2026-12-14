@@ -13,9 +13,10 @@ Most algorithmic strategies die not for lack of alpha but for **backtest–live
 drift**: the live system is a separate, sloppier reimplementation of the idea
 that was backtested, so the thing that was validated on paper never really
 runs in production. This paper describes a concrete, working alternative: a
-production trading engine in which the **exact same decision pipeline** executes
-in backtest and live, differing only in the **executor** (which turns a signal
-into a fill). The invariant is maintained by construction, not by convention, and
+production strategy surface in which the **exact same decision pipeline**
+executes in backtest and live, differing only in the **venue** (whose execution
+client turns a decision into a fill). The invariant is maintained by
+construction, not by convention, and
 is enforced operationally by a sidecar that re-runs the backtest's decision
 logic live and diffs it against actual decisions.
 
@@ -38,28 +39,29 @@ week can be rationalized away. The result is that the strategy you validated is
 not the strategy you run, and nobody has a single artifact that says what it
 *actually* does in both worlds.
 
-## 2. The core design: one pipeline, swap the executor
+## 2. The core design: one pipeline, swap the venue
 
-The engine centralizes the decision in one function
-(`process_strategy`), and both environments call it:
+The strategy base centralizes the decision in one function
+(`StrategyBase.run`), and both environments call it:
 
 ```
-production:  trader → engine.process_strategy(tick, executor=LiveExecutor)
-backtest:    driver → engine.process_strategy(tick, executor=BacktestExecutor)
+production:  trader → asyncio.run(strategy.run(alpaca_venue))
+backtest:    driver → asyncio.run(strategy.run(backtest_venue))
 ```
 
-The entire decision — manage exits, entry gate, signal evaluation, sizing — is
-identical. The **executor** is a thin, injected interface: the backtest executor
-returns a simulated fill; the live executor routes an actual order. Everything
-the optimizer or reviewer wants to inspect lives in one place, so there is
-structurally no "live version" of the logic to drift.
+The entire decision — session gate, entry/exit evaluation, sizing, submission —
+is identical. The **venue** is the thin environment seam: the backtest venue's
+execution client returns a simulated fill; the live venue's client routes an
+actual order. Everything the optimizer or reviewer wants to inspect lives in
+`fetch` + `decide` + ``run``'s dispatch, so there is structurally no "live
+version" of the logic to drift.
 
 Two invariants make this sound rather than cosmetic:
 
 - **Adjusted-bar discipline.** Signals evaluate on adjusted bars in both worlds;
   raw close is backtest-only. Because adjusted `Close == Raw_Close` on the
-  decision bar (factor 1.0 after the last corporate action), the engine sees the
-  same price in backtest and live — no lookahead from unadjusted history, and
+  decision bar (factor 1.0 after the last corporate action), the strategy sees
+  the same price in backtest and live — no lookahead from unadjusted history, and
   no "different data" excuse for divergence.
 - **Bar-driven scheduling.** Both worlds are driven by bars, not by ad-hoc
   clocks or intra-signal fetches. A bar is a bar whether it comes from history
@@ -68,16 +70,15 @@ Two invariants make this sound rather than cosmetic:
 ## 3. Enforcing trust at runtime: the sidecar
 
 "One pipeline" is a strong *structural* guarantee, but data and order handling
-can still drift. So the system adds an **operational guarantee**: a sidecar
-process that, live, re-runs the backtest's decision function
-(`shadow_entry_signal`, `shadow_manage_exit`) on the same bars and diffs it
-against what the live path decided. Divergence is surfaced as a named sentinel
-(`signal_drift`, `manage_exit_drift`, `shadow_bar_missing`), and orders are
-reconciled to position.
+can still drift. So the system adds an **operational guarantee**: the monitor
+plane (``Span`` timings + every frame's deterministic record, shipped through
+the OTel emit seam) carries live behavior, and a reconciliation consumer diffs
+it against the reference decision on the same bars. Divergence is surfaced as a
+named sentinel, and orders are reconciled to position.
 
-The sidecar is deliberately **out-of-band** — its own process and GIL, fed over
-an IPC queue, async and non-blocking — so the thing that watches the hot path
-never perturbs the timing it was built to measure.
+The watcher is deliberately **out-of-band** — a sink over the emit hook, async
+and non-blocking — so the thing that watches the hot path never perturbs the
+timing it was built to measure.
 
 ## 4. What this buys
 
@@ -107,8 +108,8 @@ never perturbs the timing it was built to measure.
 ## 6. Conclusion
 
 Backtest-live drift is the quiet killer of quant strategies. Rather than fight
-it with discipline, this engine removes it by construction: one decision
-pipeline, differing only in the executor, with a shadow sidecar that re-derives
+it with discipline, this design removes it by construction: one decision
+pipeline, differing only in the venue, with a monitor plane that re-derives
 the reference decision live and flags any divergence. The result is a system
 where "what I validated" and "what I run" are the same artifact — which is the
 property that makes a backtest trustworthy at all.

@@ -10,10 +10,10 @@ For the deeper invariants and verification detail, see
 ## 1. The one pipeline
 
 ```
-strategy ──▶ TradingEngine.process_strategy(strategy, now, venue)
-                │  node pipeline: resolve subscriptions → determine due →
-                │  gate by session → serve closed bars → shape typed events →
-                │  decide(events, portfolio) → submit typed orders
+strategy ──▶ StrategyBase.run(venue)     (one frame per fetched Delivered)
+                │  per frame: session gate → portfolio snapshot from the
+                │  venue → decide(data, portfolio) → submit typed orders →
+                │  deterministic record (streamed to the monitor)
                 ▼
                  Venue  ◀── the ONLY environment difference
           (id + session calendar + data source + execution client)
@@ -23,16 +23,18 @@ strategy ──▶ TradingEngine.process_strategy(strategy, now, venue)
    (simulated fills)   (broker fills) ──▶ Portfolio (fills-only state machine)
 ```
 
-- **Engine** (`quant.core.engine.TradingEngine`) owns the deterministic
-  decision path: resolve subscriptions → gate by session → serve closed bars →
-  drive the author body `decide(events, portfolio)` → submit typed orders to
-  the venue — identical in both environments.
+- **Strategy base** (`quant.core.strategy.StrategyBase`) owns the deterministic
+  decision path: its `run(venue)` consumes the strategy-authored `fetch` (an
+  async generator over the venue) and per frame gates by session, snapshots the
+  portfolio from the venue, drives the author body `decide(data, portfolio)`,
+  submits typed orders to the venue, and appends the deterministic record —
+  identical in both environments.
 - **Venue** is the single environment seam: a broker-and-session unit that
   answers `session_for`, holds a `data_source`, and exposes an
   `execution_client`. In backtest (BacktestVenue) the client simulates fills;
   live (AlpacaVenue) it reconciles broker fills into the same Portfolio. Because
   the seam is *only* there, drift is attributable to the venue client, not the
-  engine.
+  pipeline.
 - **Determinism** is enforced architecturally and by test: two-process golden
   replay (`test_determinism_two_process.py`) plus golden regression
   (`test_golden_example_equity.py` / `test_golden_regression.py`) prove the
@@ -41,14 +43,14 @@ strategy ──▶ TradingEngine.process_strategy(strategy, now, venue)
 
 ## 2. The invariants that hold it together
 
-1. **One pipeline** — backtest and live both run `engine.process_strategy`;
-   only the venue's execution client differs.
+1. **One pipeline** — backtest and live both run `StrategyBase.run(venue)`;
+   only the venue (its data source + execution client) differs.
 2. **Adjusted bars** — signals run on adjusted bars only; `Raw_Close` is
    backtest-only execution.
-3. **Bar-driven scheduling** — per-subscription cadence on closed bars plus the
-   venue session calendar drive the tick; no intra-body data fetches or
-   ad-hoc clocks.
-4. **Determinism** — engine decisions are a pure function of inputs, guarded by
+3. **Bar-driven scheduling** — the strategy's `fetch` walks closed bars served
+   through the venue and yields one frame per decision; no intra-fetch data
+   fetches beyond lookback windows, no ad-hoc clocks.
+4. **Determinism** — pipeline decisions are a pure function of inputs, guarded
    the golden two-process test.
 5. **Import layering is enforced by a test** — `quant.utils` is a leaf;
    `quant.backtest` / `quant.strategies` are terminal leaves; a sanctioned
@@ -68,11 +70,12 @@ test, not taste:
 | 5 | observability | `quant.observability` | no (universal) |
 | 6 | config | `quant.config` | no (universal) |
 | 7 | data | `quant.data` / `DataSourceProtocol` | no (universal) |
-| 8 | engine | `quant.core.engine` | yes |
+| 8 | engine | `quant.core.strategy` | yes |
 
 **Replaceable** (guarded by conformance): venue, data source, execution client,
-instrument. **Pinned**: engine decisions and portfolio/position accounting —
-this is where parity lives, so it is the least replaceable. Anything narrow,
+instrument. **Pinned**: the decision sequence (`StrategyBase.run`) and
+portfolio/position accounting — this is where parity lives, so it is the least
+replaceable. Anything narrow,
 non-universal, or alpha-specific (caches, clocks, the strategy itself) is
 deliberately **not** a primitive.
 
@@ -93,14 +96,15 @@ deliberately **not** a primitive.
 
 ## 5. Concurrency / live shape
 
-- The live trader polls a **passive, version-checked config** once per tick
-  (`ConfigSync`); applied changes land between ticks, no restarts (spec
-  `runtime-config`).
+- The trader's supervisor polls a **passive, version-checked config** every
+  loop cycle (`ConfigSync`); applied changes rebalance the strategy book,
+  no restarts (spec `runtime-config`). Each strategy runs in its own worker
+  thread (`asyncio.run(strategy.run(venue, stop=...))`).
 - Config backends are **local-first** (file / env) — zero AWS by default — with
   SSM as an opt-in prod backend (`quant[ssm]`), resolved lazily so
   `import quant.config` never imports boto3.
-- Live state (portfolio snapshot, open positions) is persisted and recovered on
-  restart (`trader_state.json`).
+- Live state is the broker account, read through the venue — there is no
+  `trader_state.json` snapshot file.
 
 ## 6. Extending without forking
 

@@ -1,11 +1,12 @@
 # Live trading — `quant.live.trader` (spec `live-trading`)
 
-The live trader (`UnifiedTrader`) is a **thin venue orchestrator** over the
-shared decision engine: it resolves each declared strategy to a `Venue` and
-runs `TradingEngine.process_strategy(strategy, now, venue)` through it. The
-venue is the self-contained live execution context (broker auth + data
-sourcing + account access + ordering + session), so the trader holds no broker
-objects, data handlers, wallets, or session trackers.
+The live trader (`UnifiedTrader`) is a **thin venue orchestrator**: it
+resolves each declared strategy to a `Venue` and runs one
+`asyncio.run(strategy.run(venue, stop=...))` per strategy in its own worker
+thread — the strategy's own `fetch` loop drives the decisions; there is no
+engine tick. The venue is the self-contained live execution context (broker
+auth + data sourcing + account access + ordering + session), so the trader
+holds no broker objects, data handlers, wallets, or session trackers.
 
 ## Invariants (do not break without discussion)
 
@@ -18,18 +19,18 @@ objects, data handlers, wallets, or session trackers.
    `trader_state.json` snapshot is read or written; there is no parallel
    live-position mirror. A persisted `Portfolio` snapshot is a core portfolio
    feature (tested in `test_portfolio.py`) but the live trader does not use it.
-3. **The engine takes no portfolio.** `TradingEngine` has no `portfolio` /
-   `data_handler` inputs; it sources account + data from the venue it is given
-   each tick. Neither the trader nor the backtester sets `engine.portfolio`.
-4. **Session comes from the venue.** The main loop gates each venue on
-   `venue.is_open_at(now)`; per-strategy entry is gated inside the engine on
-   `venue.allows_entry_at`. There is no separate `MarketSchedule`.
-5. **Account reads are once per tick, off the decision path.** The venue
-   memoizes `reconstruct_portfolio()` per tick (keyed by `now`, thread-safely);
-   the trader refreshes it once per venue before dispatch and the engine reads
-   the same snapshot. A fill reconciled with the broker appears on the *next*
-   tick's reconstruction (manage passes are bar-driven, so this matches
-   scheduling).
+3. **The pipeline takes no portfolio.** `StrategyBase` has no `portfolio` /
+   `data_handler` inputs; it sources the account snapshot from the venue on
+   every frame (`venue.reconstruct_portfolio`). Neither the trader nor the
+   backtester hands the strategy a portfolio.
+4. **Session comes from the venue.** `StrategyBase._session_allows` gates
+   each frame on the venue's session calendar (`is_open_at`), bypassed for
+   daily-or-longer cadences. There is no separate `MarketSchedule`.
+5. **Account reads come from the venue per frame.** The venue memoizes
+   `reconstruct_portfolio()` (keyed by `now`, thread-safely);
+   `StrategyBase._portfolio_view` reads that snapshot on every frame. A fill
+   reconciled with the broker appears on the next frame's reconstruction
+   (frames are bar-driven, so this matches scheduling).
 6. **Module imports are deliberate.** The trader's only function-level imports
    are the lazy ones (SSM boto3, otel monitor), each annotated
    `# noqa: PLC0415`. The project linter enables `PLC0415`, so accidental
@@ -54,7 +55,7 @@ objects, data handlers, wallets, or session trackers.
   body can scope `portfolio.open_positions(strategy_name)`.
 - **Backtest parity** — `BacktestVenue.reconstruct_portfolio()` surfaces its
   execution client's simulation ledger, so both environments read account state
-  through the venue (no engine-held portfolio).
+  through the venue (no pipeline-held portfolio).
 
 ## Extension points
 
@@ -63,9 +64,10 @@ objects, data handlers, wallets, or session trackers.
   strategy's `config.venue` resolves to it. The trader builds one per declared
   id.
 - **Per-venue data source** — attach any `DataSourceProtocol` to the venue;
-  the engine serves bars from `venue.data_source`.
+  the strategy's `fetch` reads bars from `venue.data_source`.
 - **Custom schedule** — a venue's `CalendarProtocol.open_close_for(on)` is the
-  per-venue schedule; the trader gates on the venue's session.
+  per-venue session gate (`StrategyBase._session_allows`); a strategy author
+  owns finer cadence inside `fetch`.
 - **Account reader / fill pricing** — inject an account reader and/or a fill
   resolver into the live venue; the broker remains the source of truth.
 
