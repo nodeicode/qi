@@ -28,14 +28,12 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
-from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
-from quant.strategies.base import Strategy
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
@@ -101,7 +99,7 @@ class _Cfg(BaseStrategyConfig):
     )
 
 
-class _Strat(Strategy, LiveStrategyProtocol):
+class _Strat(StrategyBase):
     """BUY-once-while-flat: guarantees at least one decision per fresh run."""
 
     name = "parity_paper"

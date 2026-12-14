@@ -21,11 +21,10 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
-from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import DAILY_CADENCES, is_daily_cadence
 
@@ -71,7 +70,7 @@ def test_daily_cadences_classify_daily(cadence: str) -> None:
 # ── run-level gate (intraday vs daily outside session hours) ────────────────
 
 
-class _DecideStrategy(Strategy):
+class _DecideStrategy(StrategyBase):
     """Always returns one BUY order; the frame cadence comes from the fetch."""
 
     name = "cadence_gate_strategy"

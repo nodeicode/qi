@@ -19,12 +19,11 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
-from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -72,7 +71,7 @@ class FakeDataHandler:
         return self._df.loc[(self._df.index >= s) & (self._df.index <= e)].copy()
 
 
-class GoldenEquityStrategy(Strategy):
+class GoldenEquityStrategy(StrategyBase):
     """Deterministic strategy: BUY every N-th bar, max-hold exit."""
 
     name: ClassVar[str] = "golden_equity"

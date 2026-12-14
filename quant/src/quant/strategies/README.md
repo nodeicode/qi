@@ -39,8 +39,8 @@ quant/strategies/
 
 ## 2. Surface
 
-A strategy subclasses `quant.strategies.base.Strategy` (a thin subclass of
-`quant.core.StrategyBase`) and declares:
+A strategy subclasses `quant.core.StrategyBase` (the one strategy base,
+exported from `quant.core`) and declares:
 
 - `name` — registry key / log prefix;
 - `config` — a `BaseStrategyConfig` subclass carrying framework risk/execution

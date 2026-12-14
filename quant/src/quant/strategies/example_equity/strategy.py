@@ -23,12 +23,11 @@ from typing import ClassVar
 
 import pandas as pd
 
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
-from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -93,7 +92,7 @@ class ExampleEquityConfig(BaseStrategyConfig):
     buying_power_fraction: float = 0.95
 
 
-class ExampleEquityStrategy(Strategy):
+class ExampleEquityStrategy(StrategyBase):
     """Moving-average crossover on the equity close (reference strategy)."""
 
     name: ClassVar[str] = "example_equity"

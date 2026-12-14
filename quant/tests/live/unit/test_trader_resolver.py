@@ -13,8 +13,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from quant.core import StrategyBase
 from quant.live.trader import UnifiedTrader
-from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import register_venue, venue_registered
 
@@ -57,7 +57,7 @@ class _Cfg(BaseStrategyConfig):
     BASE_SLIPPAGE_FACTOR: float = 0.001
 
 
-class _Strat(Strategy):
+class _Strat(StrategyBase):
     def __init__(self, name: str, venue: str) -> None:
         self.name = name
         self.venue = venue

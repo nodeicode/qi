@@ -8,14 +8,12 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
-from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
-from quant.strategies.base import Strategy
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
@@ -131,7 +129,7 @@ class DummyConfig(BaseStrategyConfig):
     venue: str = "alpaca"
 
 
-class DummyStrategy(Strategy, LiveStrategyProtocol):
+class DummyStrategy(StrategyBase):
     """Declarative live strategy: BUY when flat; exit when ``exit_on`` is set.
 
     ``decide`` is the single author body — it sizes entries from the instrument

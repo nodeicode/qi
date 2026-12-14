@@ -20,11 +20,11 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
+from quant.core import StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Side
-from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
 
@@ -32,7 +32,7 @@ _ES = FutureInstrument(symbol="ES", venue="backtest", multiplier=50.0, margin=12
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
-class OrderStrategy(Strategy):
+class OrderStrategy(StrategyBase):
     """Declares a venue, builds its orders, and runs no data-driven loop."""
 
     name = "order_strategy"
@@ -194,9 +194,9 @@ def test_strategy_surface_ships_no_broker_import() -> None:
     # strategy declares a venue id and typed seams, never a client import.
     from pathlib import Path
 
-    from quant.strategies import base
+    from quant.core import strategy as strategy_surface
 
-    source = Path(base.__file__).read_text(encoding="utf-8")
+    source = Path(strategy_surface.__file__).read_text(encoding="utf-8")
     assert "import alpaca" not in source
     assert "TradingClient" not in source
     assert "# layering-ok" not in source  # no sanctioned sideways import either

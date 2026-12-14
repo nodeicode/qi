@@ -39,12 +39,12 @@ import threading
 from typing import Any, cast
 
 from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
+from quant.core import StrategyBase
 from quant.data.data_handler import AlpacaDataHandler
 
 # -----------------------------------------------------------------------------
 # Imports
 # -----------------------------------------------------------------------------
-from quant.live.protocols import LiveStrategyProtocol
 from quant.live.strategy_loader import declared_subscriptions, load_strategies
 from quant.live.utils import resolve_env, setup_logging
 from quant.venue import AlpacaVenue, venue_by_name
@@ -373,10 +373,10 @@ class UnifiedTrader:
         def _base_of(full_name: str) -> str:
             return full_name.rsplit("_", 1)[0]
 
-        new_instances: dict[str, LiveStrategyProtocol] = {
+        new_instances: dict[str, StrategyBase] = {
             s.name: s for s in load_strategies(new_config, self.clients, self.logger)
         }
-        current: dict[str, LiveStrategyProtocol] = {s.name: s for s in self.strategies}
+        current: dict[str, StrategyBase] = {s.name: s for s in self.strategies}
         added = [name for name in new_instances if name not in current]
 
         # Two-tier removal (see historic behavior): dropped base name always

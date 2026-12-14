@@ -19,13 +19,12 @@ import pandas as pd
 import pytest
 
 from quant.backtest.backtester import Backtester
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.portfolio import Portfolio, Side
 from quant.strategies import STRATEGY_REGISTRY, get_strategy
-from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 
 
@@ -72,7 +71,7 @@ class DemoMAConfig(BaseStrategyConfig):
     SLOW_WINDOW: int = 20
 
 
-class DemoMAStrategy(Strategy):
+class DemoMAStrategy(StrategyBase):
     """Fast>slow → BUY, fast<slow → exit. One registry line; runs identically
     in backtest and live (fetch + venue are the only seams)."""
 
@@ -198,7 +197,7 @@ def test_run_drives_decide_and_buys() -> None:
 def test_missing_fetch_rejected_at_construction() -> None:
     """A strategy carrying only a config + decide is rejected, naming ``fetch``."""
 
-    class MissingFetch(Strategy):
+    class MissingFetch(StrategyBase):
         name = "missing_fetch"
 
         def __init__(self) -> None:
@@ -213,7 +212,7 @@ def test_missing_fetch_rejected_at_construction() -> None:
 
 
 def test_wrong_config_type_rejected_at_construction() -> None:
-    class BadConfig(Strategy):
+    class BadConfig(StrategyBase):
         name = "bad_config"
 
         def __init__(self) -> None:
