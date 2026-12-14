@@ -102,6 +102,12 @@ class ExampleEquityStrategy(Strategy):
     def __init__(self, config: ExampleEquityConfig | None = None) -> None:
         self.config = config or ExampleEquityConfig()
         super().__init__()  # validates the declared venue id at construction
+        # The bars the fetch reads: the host (backtester) preloads this
+        # subscription's window so the venue can serve the deterministic
+        # grid. Declared here, on the strategy, not inside the config.
+        self.subscriptions: list[Subscription] = [
+            Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
+        ]
 
     # ── data entry ─────────────────────────────────────────────────────────
     async def fetch(self, venue, *, stop=None):

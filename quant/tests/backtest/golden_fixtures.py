@@ -1,15 +1,15 @@
 """Deterministic synthetic fixtures for the golden backtest regression.
 
 The golden harness (``test_golden_regression.py``) freezes end-to-end
-``Backtester.run_backtest`` output over this fixture and proves the declarative
-path (resume strategy-dataflow: engine → author body → backtest venue) is
-deterministic and reproducible. No network, no real strategy — the fixture is
-built from scratch so the same bars drive the equity path today and the futures
-path later.
+``Backtester.run_backtest`` output over this fixture and proves the
+strategy-driven path (fetch → author body → backtest venue) is deterministic
+and reproducible. No network, no real strategy — the fixture is built from
+scratch so the same bars drive the equity path today and the futures path
+later.
 
-The strategy here is declarative (``decide(events, portfolio)``): it BUYs on
-every N-th served bar and exits via the max-hold risk rule after
-``manage_after_days`` calendar days.
+The strategy here reads its daily bars through ``venue.get_data`` (a ``1d``
+subscription): it BUYs on every N-th served bar and exits via the max-hold
+risk rule after ``manage_after_days`` calendar days.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 
+from quant.core import Delivered
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
@@ -27,6 +28,13 @@ from quant.strategies.base import Strategy
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import closed_bar_asof
+
+# Discovery window for the deterministic decision grid (see
+# example_equity/strategy.py for why a fixed wide probe is safe).
+_PROBE_START = pd.Timestamp("2000-01-01")
+_PROBE_END = pd.Timestamp("2030-12-31")
+_CADENCE = "1d"
 
 TICKER = "TEST"
 START_DATE = "2024-01-02"
@@ -39,7 +47,7 @@ class FakeDataHandler:
 
     ``adjustment`` is accepted for ``DataHandlerProtocol`` parity and ignored
     (the synthetic series needs no adjustment). Bars are tz-naive UTC-wall
-    midnight, matching the engine's bar-clock contract.
+    midnight, matching the backtest bar-clock contract.
     """
 
     def __init__(self, days: int = 60):
@@ -65,14 +73,10 @@ class FakeDataHandler:
 
 
 class GoldenEquityStrategy(Strategy):
-    """Deterministic declarative equity strategy: BUY every N-th bar, max-hold exit."""
+    """Deterministic strategy: BUY every N-th bar, max-hold exit."""
 
     name: ClassVar[str] = "golden_equity"
     venue: ClassVar[str] = "backtest"
-    instruments: ClassVar[list] = [EquityInstrument(symbol=TICKER, venue="backtest")]
-    subscriptions: ClassVar[list] = [
-        Subscription(instrument=instruments[0], datatype=Datatype.BARS, cadence="1d")
-    ]
 
     def __init__(
         self,
@@ -86,10 +90,32 @@ class GoldenEquityStrategy(Strategy):
         self.config.MAX_HOLDING_MINUTES = max(1, int(manage_after_days) * 24 * 60)
         self._n = max(1, int(n))
         super().__init__()
+        # The daily bars the fetch reads, declared for the host to preload.
+        self.subscriptions: list[Subscription] = [
+            Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
+        ]
 
-    def decide(self, events, portfolio) -> list[Order]:
-        bars = events.bars(TICKER)
-        # Typed decision seam: a non-due symbol reads as an empty frame, never None.
+    async def fetch(self, venue, *, stop=None):
+        """Yield one ``Delivered`` per closed daily bar, read via the venue.
+
+        The served ``(TEST, bars, 1d)`` bar-open grid is walked in order and
+        each tick pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
+        tick, exactly the closed-bar shape the deterministic backtest served
+        per bar.
+        """
+        sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
+        grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
+        if grid is None or grid.empty:
+            return
+        lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
+        for ts in grid.sort_index().index:
+            closed = closed_bar_asof(ts, _CADENCE)
+            window = venue.get_data(sub, closed - lookback, closed)
+            yield Delivered(window, ts, _CADENCE)
+
+    def decide(self, data, portfolio) -> list[Order]:
+        bars = data
+        # Typed decision seam: an empty frame means no bars yet, never None.
         if bars.empty:
             return []
         now = bars.index[-1]
@@ -132,7 +158,7 @@ class GoldenEquityStrategy(Strategy):
 
 
 def make_config(**overrides) -> BaseStrategyConfig:
-    """Frozen config for the golden equity run (declarative default fields)."""
+    """Frozen config for the golden equity run (default fields + declarations)."""
     cfg = BaseStrategyConfig(
         PRE_LOAD_DAYS=PRELOAD,
         INITIAL_CAPITAL=10_000.0,
@@ -144,6 +170,8 @@ def make_config(**overrides) -> BaseStrategyConfig:
         MIN_SIGNAL_CONFIDENCE=0.5,
         BASE_SLIPPAGE_FACTOR=0.0,
         DATA_DELAY=0,
+        instruments=[EquityInstrument(symbol=TICKER, venue="backtest")],
+        venue="backtest",
     )
     for key, value in overrides.items():
         setattr(cfg, key, value)

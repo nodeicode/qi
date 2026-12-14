@@ -57,6 +57,6 @@ def test_replay_matches_expected_shapes():
         pd.to_datetime(t["EntryTime"]) <= pd.to_datetime(t["ExitTime"])
         for t in out["trades"]
     )
-    # the reshaped engine records a deterministic decision transcript
+    # the strategy run records a deterministic per-frame decision set
     assert out["transcript"]
     assert isinstance(out["transcript"], list)
