@@ -10,12 +10,12 @@
 
 The engine-driven knobs the author no longer controls are gone: ``INTERVAL`` /
 ``MANAGE_INTERVAL`` / ``CAPITAL_PER_TRADE`` / ``TICKERS`` and the option-strike
-set are removed. Cadence is per-subscription (the engine serves closed bars at
-the declared cadence), sizing is the author body's own job from the instrument
-contract facts + the injected portfolio, and instrument selection is declared
-directly. Validation below rejects an obviously-invalid config at construction,
-naming the offending field, rather than surfacing a confusing error deep inside
-the engine/backtester.
+set are removed. Cadence is named per-call inside the strategy's ``fetch``
+(the data entry reads what it needs through the venue), sizing is the author
+body's own job from the instrument contract facts + the injected portfolio,
+and instrument selection is declared directly. Validation below rejects an
+obviously-invalid config at construction, naming the offending field, rather
+than surfacing a confusing error deep inside the SDK.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ class BaseStrategyConfig:
     values and fill in the declarative declarations (``instruments``,
     ``subscriptions``, ``venue``). The declaration fields default to empty so a
     config that only sets risk/execution still constructs; the venue id is
-    registry-checked at the strategy/engine boundary (this module is a leaf and
-    may not import ``quant.venue``).
+    registry-checked at the strategy boundary (this module is a leaf and may
+    not import ``quant.venue``).
     """
 
     # --- Data & Timeframe ---
@@ -61,43 +61,31 @@ class BaseStrategyConfig:
     # delayed SIP parity (e.g. example_equity) override explicitly.
     DATA_DELAY: int = 0
 
-    # Rolling lookback (calendar days) the engine serves the author body per
-    # tick (the served window behind ``events.bars()``). Defaults to 120;
-    # a strategy whose trailing indicators/percentiles need a longer history raises
-    # this explicitly — the strategy's pre-load tail must cover the requested
-    # window or the earliest ticks are served thin.
+    # Rolling lookback (calendar days) served behind the author body's data
+    # reads. Defaults to 120; a strategy whose trailing indicators/percentiles
+    # need a longer history raises this explicitly — the strategy's pre-load
+    # tail must cover the requested window or the earliest frames are served
+    # thin.
     BARS_LOOKBACK_DAYS: int = 120
 
     # --- Declarative declarations ---
     #: Typed instruments the strategy trades (contract facts live on each).
     instruments: list = field(default_factory=list)
-    #: ``(instrument, datatype, cadence)`` subscriptions the engine serves closed bars for.
+    #: ``(instrument, datatype, cadence)`` subscriptions the strategy fetches
+    #: via the venue.
     subscriptions: list = field(default_factory=list)
     #: Registered venue id the strategy's orders route to (e.g. ``"backtest"``).
     venue: str = ""
 
-    # --- Declarative node-body overrides ---
-    #: Replaceable pipeline node bodies keyed by node name (only
-    #: ``DetermineDue`` today — custom scheduling rules). The engine rejects
-    #: any override on a non-replaceable node (e.g. ``GateBySession``) at
-    #: construction: the venue-session gate is pinned and never
-    #: strategy-selectable.
-    node_bodies: dict = field(default_factory=dict)
-    #: Strategy-declared data adapters contributed at the ServeData→ShapeEvents
-    #: seam. Each is
-    #: a ``quant.core.nodes.DataAdapter``-compatible body run identically in
-    #: backtest and live.
-    data_adapters: list = field(default_factory=list)
-
     def __post_init__(self) -> None:
         """Fail fast on invalid config rather than surfacing a confusing error
-        deep inside the engine/backtester.
+        deep inside the SDK.
 
         ``venue`` registry membership is deliberately NOT checked here: this
         module is a leaf (it may not import ``quant.venue``), so the strategy
-        base and the engine reject an unknown venue at construction. The checks
-        below are structural/basic and non-exhaustive: sentinel values used to
-        disable a feature (e.g. ``TAKE_PROFIT_PERCENT=-1``,
+        base rejects an unknown venue at construction. The checks below are
+        structural/basic and non-exhaustive: sentinel values used to disable a
+        feature (e.g. ``TAKE_PROFIT_PERCENT=-1``,
         ``STOP_LOSS_PERCENT=999``) are intentionally left unconstrained.
         """
         errors: list[str] = []
@@ -139,14 +127,6 @@ class BaseStrategyConfig:
         _require(
             isinstance(self.venue, str),
             "venue must be a str identifying a registered venue (e.g. 'backtest')",
-        )
-        _require(
-            isinstance(self.node_bodies, dict),
-            "node_bodies must be a dict of replaceable node name -> body",
-        )
-        _require(
-            isinstance(self.data_adapters, list),
-            "data_adapters must be a list of DataAdapter-compatible bodies",
         )
 
         if errors:

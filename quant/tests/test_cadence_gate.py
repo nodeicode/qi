@@ -1,25 +1,27 @@
-"""Pinned cadence classification + the engine's session-hours gate.
+"""Pinned cadence classification + the per-frame session-hours gate.
 
-The engine gates intraday decision ticks on the venue's session calendar and
-never gates daily-or-longer ticks (a daily bar represents its whole trading
+The strategy run gates intraday frames on the venue's session calendar and
+never gates daily-or-longer frames (a daily bar represents its whole trading
 session). The classifier behind that gate is one canonical leaf predicate —
-``quant.utils.time.is_daily_cadence`` — shared by the engine, the data-handler
-timestamp boundary (``data/_times.to_naive_index`` / ``assert_canonical_index``)
-and the daily entry/close clock math in ``utils.time``.
+``quant.utils.time.is_daily_cadence`` — shared by the run gate, the
+data-handler timestamp boundary (``data/_times.to_naive_index`` /
+``assert_canonical_index``) and the daily entry/close clock math in
+``utils.time``.
 
 These tests pin every cadence's classification through that single predicate
-and the gate behavior end-to-end: an intraday tick outside session hours
-produces no decisions while a daily tick still decides.
+and the gate behavior end-to-end: an intraday frame outside session hours
+produces no decisions while a daily frame still decides.
 """
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+import asyncio
+from typing import Any
 
 import pandas as pd
 import pytest
 
-from quant.core.engine import TradingEngine
+from quant.core import Delivered
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
@@ -66,16 +68,25 @@ def test_daily_cadences_classify_daily(cadence: str) -> None:
     assert is_daily_cadence(cadence) is True
 
 
-# ── engine-level gate (intraday vs daily outside session hours) ──────────────
+# ── run-level gate (intraday vs daily outside session hours) ────────────────
 
 
 class _DecideStrategy(Strategy):
-    """Always returns one BUY order; the cadence comes from the injected config."""
+    """Always returns one BUY order; the frame cadence comes from the fetch."""
 
     name = "cadence_gate_strategy"
     venue = "backtest"
 
-    def decide(self, events, portfolio) -> list[Any]:
+    def __init__(self, cadence: str, frames: list[tuple[pd.Timestamp, str]]) -> None:
+        super().__init__(_gate_config(cadence))
+        self._frames = frames
+
+    async def fetch(self, venue, *, stop=None):
+        """Yield one hand-built frame per (instant, cadence) the test drives."""
+        for now, cadence in self._frames:
+            yield Delivered(pd.DataFrame(), now, cadence)
+
+    def decide(self, data: object, portfolio: object) -> list[Any]:
         return [make_order(_SPY, "BUY", 1, strategy=self.name)]
 
 
@@ -98,20 +109,12 @@ def _gate_config(cadence: str) -> BaseStrategyConfig:
     )
 
 
-class _BarsHandler:
-    """Serves one closed bar frame per subscription (never fetched empty)."""
-
-    def get_data(self, sub, start, end):
-        idx = pd.DatetimeIndex([pd.Timestamp(end).normalize()])
-        return pd.DataFrame({"close": [100.0], "adjusted_close": [100.0]}, index=idx)
-
-
 def _gated_venue(is_open: bool) -> tuple[Any, list[Any]]:
     """A venue whose ``is_open_at`` answers the injected boolean.
 
-    The spy execution client records every order the engine submits; the bars
-    handler is wired as the venue data source. ``id`` is a plain string (the
-    engine never resolves the venue by id on the decision path).
+    The spy execution client records every order the strategy submits; ``id``
+    is a plain string (the run never resolves the venue by id on the decision
+    path).
     """
     submitted: list[Any] = []
 
@@ -125,7 +128,6 @@ def _gated_venue(is_open: bool) -> tuple[Any, list[Any]]:
         _open = is_open
 
         def __init__(self) -> None:
-            self.data_source = _BarsHandler()
             self.execution_client = _SpyClient()
 
         def is_open_at(self, now) -> bool:
@@ -134,178 +136,56 @@ def _gated_venue(is_open: bool) -> tuple[Any, list[Any]]:
     return _Venue(), submitted
 
 
-def _engine(cadence: str) -> TradingEngine:
-    strategy = _DecideStrategy()
-    strategy.config = _gate_config(cadence)
-    return TradingEngine(strategy, data_handler=_BarsHandler())
-
-
 @pytest.mark.parametrize("cadence", _INTRADAY_CADENCES)
-def test_intraday_tick_outside_session_hours_produces_no_decisions(
+def test_intraday_frame_outside_session_hours_produces_no_decisions(
     cadence: str,
 ) -> None:
-    """A minute cadence at a closed venue is gated: no decide, no transcript."""
-    engine = _engine(cadence)
+    """A minute cadence frame at a closed venue is gated: no decide, no record."""
+    strategy = _DecideStrategy(cadence, [(_OUTSIDE_SESSION, cadence)])
     venue, submitted = _gated_venue(is_open=False)
 
-    engine.process_strategy(engine.strategy, _OUTSIDE_SESSION, venue)
+    records = asyncio.run(strategy.run(venue))
 
     assert submitted == []
-    assert engine.transcript == []
+    assert records == []
 
 
 @pytest.mark.parametrize("cadence", _DAILY_CADENCES)
-def test_daily_tick_outside_session_hours_still_decides(cadence: str) -> None:
-    """A daily-or-longer cadence ignores the intraday session gate."""
-    engine = _engine(cadence)
+def test_daily_frame_outside_session_hours_still_decides(cadence: str) -> None:
+    """A daily-or-longer cadence frame ignores the intraday session gate."""
+    strategy = _DecideStrategy(cadence, [(_OUTSIDE_SESSION, cadence)])
     venue, submitted = _gated_venue(is_open=False)
 
-    engine.process_strategy(engine.strategy, _OUTSIDE_SESSION, venue)
+    records = asyncio.run(strategy.run(venue))
 
     assert len(submitted) == 1
-    assert len(engine.transcript) == 1
+    assert len(records) == 1
 
 
-def test_intraday_tick_inside_session_hours_decides() -> None:
+def test_intraday_frame_inside_session_hours_decides() -> None:
     """Control: the gate must not starve a minute cadence during session."""
-    engine = _engine("1m")
+    strategy = _DecideStrategy("1m", [(_INSIDE_SESSION, "1m")])
     venue, submitted = _gated_venue(is_open=True)
 
-    engine.process_strategy(engine.strategy, _INSIDE_SESSION, venue)
+    records = asyncio.run(strategy.run(venue))
 
     assert len(submitted) == 1
-    assert len(engine.transcript) == 1
+    assert len(records) == 1
 
 
-def test_mixed_cadence_closed_venue_still_serves_daily_bar() -> None:
-    """A closed venue gates only the intraday subscription, not the daily one.
+def test_mixed_cadence_closed_venue_still_decides_daily_frame() -> None:
+    """A closed venue gates only the intraday frame, not the daily one.
 
-    With a strategy subscribed to both ``1h`` and ``1d``, a tick where both
-    are due and the venue is closed previously dropped the entire tick (the
-    minute gate returned early, taking the due daily bar with it). The gate
-    must filter out only the intraday subscription so the daily bar still
-    decides.
+    One strategy yields an intraday frame then a daily frame for the same
+    instant while the venue is closed: the intraday frame is dropped and the
+    daily frame still decides — the venue-session gate is per-frame, so one
+    gated frame never starves a daily decision.
     """
-    aapl = EquityInstrument(symbol="AAPL", venue="backtest")
-    subs = [
-        Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h"),
-        Subscription(instrument=aapl, datatype=Datatype.BARS, cadence="1d"),
-    ]
-    config = BaseStrategyConfig(
-        PRE_LOAD_DAYS=5,
-        INITIAL_CAPITAL=100_000.0,
-        MAX_CONCURRENT_POSITIONS=1,
-        STOP_LOSS_PERCENT=0.05,
-        TAKE_PROFIT_PERCENT=-1.0,
-        USE_TRAIL_LOSS=False,
-        MAX_HOLDING_MINUTES=60 * 24 * 30,
-        MIN_SIGNAL_CONFIDENCE=0.0,
-        BASE_SLIPPAGE_FACTOR=0.0,
-        instruments=[_SPY, aapl],
-        subscriptions=subs,
-        venue="backtest",
-    )
-    strategy = _DecideStrategy()
-    strategy.config = config
-    engine = TradingEngine(strategy, data_handler=_BarsHandler())
+    at = pd.Timestamp("2024-01-02 13:00")
+    strategy = _DecideStrategy("1h", [(at, "1h"), (at, "1d")])
     venue, submitted = _gated_venue(is_open=False)
 
-    # 13:00: both the 1h and the daily bar are due, venue is closed.
-    engine.process_strategy(engine.strategy, pd.Timestamp("2024-01-02 13:00"), venue)
+    records = asyncio.run(strategy.run(venue))
 
-    # The intraday gate is applied to the 1h only; the daily bar still decides.
     assert len(submitted) == 1
-    assert len(engine.transcript) == 1
-
-
-# ===========================================================================
-# Due-only events semantics (P0.9) — non-advanced subscriptions read None
-# ===========================================================================
-
-
-class _CaptureStrategy(Strategy):
-    """Records every events object the engine hands over (due-only pin)."""
-
-    name = "capture_multi"
-    venue = "backtest"
-
-    def __init__(self) -> None:
-        self.seen: list[Any] = []
-        super().__init__()
-
-    def decide(self, events, portfolio) -> list[Any]:
-        self.seen.append(events)
-        return []
-
-
-class TestEventsDueOnly:
-    """A tick serves events for the advanced (due) subscriptions only.
-
-    Two subscriptions (1h + 1d) share one tick timeline: at 13:00 both are
-    due; at 14:00 only the 1h cadence has closed a new bar, so the daily
-    subscription is absent from the events stream and reads ``None`` — the
-    intended (documented) due-only semantics, not a per-symbol cache read.
-    """
-
-    def _duo_cadence_engine(self) -> TradingEngine:
-        aapl = EquityInstrument(symbol="AAPL", venue="backtest")
-        subs = [
-            Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h"),
-            Subscription(instrument=aapl, datatype=Datatype.BARS, cadence="1d"),
-        ]
-        config = BaseStrategyConfig(
-            PRE_LOAD_DAYS=5,
-            INITIAL_CAPITAL=100_000.0,
-            MAX_CONCURRENT_POSITIONS=1,
-            STOP_LOSS_PERCENT=0.05,
-            TAKE_PROFIT_PERCENT=-1.0,
-            USE_TRAIL_LOSS=False,
-            MAX_HOLDING_MINUTES=60 * 24 * 30,
-            MIN_SIGNAL_CONFIDENCE=0.0,
-            BASE_SLIPPAGE_FACTOR=0.0,
-            instruments=[_SPY, aapl],
-            subscriptions=subs,
-            venue="backtest",
-        )
-        strategy = _CaptureStrategy()
-        strategy.config = config
-        return TradingEngine(strategy, data_handler=_BarsHandler())
-
-    def test_first_tick_carries_both_subscriptions(self) -> None:
-        engine = self._duo_cadence_engine()
-        venue, _ = _gated_venue(is_open=True)
-
-        engine.process_strategy(
-            engine.strategy, pd.Timestamp("2024-01-02 13:00"), venue
-        )
-
-        assert len(engine.strategy.seen) == 1
-        events = engine.strategy.seen[0]
-        both = events.bars()
-        assert isinstance(both, dict) and set(both) == {"SPY", "AAPL"}
-        assert not events.bars("SPY").empty and not events.bars("AAPL").empty
-
-    def test_non_advanced_subscription_reads_none(self) -> None:
-        engine = self._duo_cadence_engine()
-        venue, _ = _gated_venue(is_open=True)
-
-        engine.process_strategy(
-            engine.strategy, pd.Timestamp("2024-01-02 13:00"), venue
-        )
-        # 14:00: the 1h bar closed at 13:00 (due); the daily session bar has
-        # not advanced (still 2024-01-01) — due-only means only SPY is served.
-        engine.process_strategy(
-            engine.strategy, pd.Timestamp("2024-01-02 14:00"), venue
-        )
-
-        assert len(engine.strategy.seen) == 2
-        events = engine.strategy.seen[1]
-        # One due subscription -> a lone frame, not a symbol-keyed dict.
-        lone = events.bars()
-        assert isinstance(lone, pd.DataFrame)
-        spy_frame = events.bars("SPY")
-        assert isinstance(spy_frame, pd.DataFrame) and not spy_frame.empty
-        # Typed decision seam (spec `decision-engine`): a non-advanced
-        # subscription reads as an empty frame, never None.
-        assert isinstance(events.bars("AAPL"), pd.DataFrame)
-        assert events.bars("AAPL").empty
+    assert len(records) == 1

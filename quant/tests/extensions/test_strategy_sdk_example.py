@@ -1,28 +1,29 @@
 """Guards the add-a-strategy example in ``agents/strategy-sdk.md``.
 
-The exact strategy / config / registry / engine / backtest steps documented in
+The exact strategy / config / registry / run / backtest steps documented in
 that agent doc are reproduced here so the doc's example is backed by a real
-green test, and the spec `strategy-sdk` scenarios (missing method rejected,
+green test, and the strategy-contract scenarios (missing method rejected,
 wrong config-type rejected, valid strategy accepted) hold for it. The example
-strategy is written against the declarative surface: typed instrument +
-``bars`` subscription + a venue, with a single author body ``decide``.
+strategy is written against the strategy-driven surface: typed instrument +
+a venue, an async ``fetch`` pulling windows through the venue's data source,
+and a single author body ``decide``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from quant.backtest.backtester import Backtester
-from quant.core.engine import TradingEngine
+from quant.core import Delivered
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
-from quant.portfolio import Side
+from quant.portfolio import Portfolio, Side
 from quant.strategies import STRATEGY_REGISTRY, get_strategy
 from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -73,22 +74,38 @@ class DemoMAConfig(BaseStrategyConfig):
 
 class DemoMAStrategy(Strategy):
     """Fast>slow → BUY, fast<slow → exit. One registry line; runs identically
-    in backtest and live (the engine + venue are the only seams)."""
+    in backtest and live (fetch + venue are the only seams)."""
 
     name: ClassVar[str] = "demo_ma"
 
     def __init__(self, config: DemoMAConfig | None = None) -> None:
-        self.config = config or DemoMAConfig()
-        # Mirror the declared config onto the instance surface the engine and
-        # data port read (instruments / subscriptions / venue).
-        self.instruments: list = list(self.config.instruments)
-        self.subscriptions: list = list(self.config.subscriptions)
-        self.venue: str = self.config.venue or "backtest"
-        super().__init__()
+        super().__init__(config or DemoMAConfig())
 
-    def decide(self, events, portfolio) -> list:
+    async def fetch(self, venue, *, stop=None):
+        """Pull the declared daily window through the venue and yield one
+        frame per bar: the lookback window ending at that bar's close."""
+        sub = Subscription(
+            instrument=self.config.instruments[0],
+            datatype=Datatype.BARS,
+            cadence="1d",
+        )
+        source = getattr(venue, "data_source", None)
+        get_data = getattr(source, "get_data", None)
+        if get_data is None:
+            return
+        start = pd.Timestamp("2024-01-02") - pd.Timedelta(
+            days=self.config.PRE_LOAD_DAYS
+        )
+        window = get_data(sub, start, pd.Timestamp("2024-06-28"))
+        if window is None or window.empty:
+            return
+        window = window.sort_index()
+        for closed in window.index:
+            yield Delivered(window.loc[:closed], closed, "1d")
+
+    def decide(self, data: object, portfolio: object) -> list:
         """Author body: exit on fast<slow, enter on fast>slow (no position)."""
-        bars = events.bars("SPY")
+        bars = cast("pd.DataFrame", data)
         if bars is None or bars.empty:
             return []
         close = bars["Close"]
@@ -97,7 +114,8 @@ class DemoMAStrategy(Strategy):
         if len(fast) < 2 or pd.isna(fast.iloc[-1]) or pd.isna(slow.iloc[-1]):
             return []
         out: list = []
-        for pos in portfolio.open_positions(self.name):
+        account = cast("Portfolio", portfolio)
+        for pos in account.open_positions(self.name):
             if fast.iloc[-1] < slow.iloc[-1]:
                 # An exit is the opposite-side order at the open qty, reason
                 # on ``tag`` — no separate exit-intent type.
@@ -111,7 +129,7 @@ class DemoMAStrategy(Strategy):
                         tag="fast<slow",
                     )
                 )
-        if fast.iloc[-1] > slow.iloc[-1] and not portfolio.open_positions(self.name):
+        if fast.iloc[-1] > slow.iloc[-1] and not account.open_positions(self.name):
             instrument = self.config.instruments[0]
             out.append(make_order(instrument, Side.BUY, 100, strategy=self.name))
         return out
@@ -141,17 +159,19 @@ class SynthDataHandler:
         return self._df.loc[(self._df.index >= s) & (self._df.index <= e)].copy()
 
 
-# ── spec scenarios ──────────────────────────────────────────────────────────
+# ── strategy-contract scenarios ─────────────────────────────────────────────
 def test_valid_strategy_accepted() -> None:
     strategy = DemoMAStrategy()
-    engine = TradingEngine(strategy, SynthDataHandler())
-    assert engine.strategy is strategy
+    assert strategy.name == "demo_ma"
+    assert strategy.venue == "backtest"
+    assert callable(strategy.fetch)
+    assert callable(strategy.decide)
 
 
-def test_engine_drives_decide_and_buys() -> None:
-    """The engine serves closed bars to ``decide`` and submits the BUY order.
+def test_run_drives_decide_and_buys() -> None:
+    """The run serves windows to ``decide`` and submits the BUY order.
 
-    Runs the offline backtest and asserts the decision transcript contains a
+    Runs the offline backtest and asserts the decision records contain a
     typed BUY order (the declarative replacement for the legacy
     indicator-injection ``run_signals`` behavior).
     """
@@ -166,48 +186,48 @@ def test_engine_drives_decide_and_buys() -> None:
     )
     trades = bt.run_backtest()
     assert len(trades) >= 1
-    transcript = bt.engine.transcript
     order_sides = [
         item["side"]
-        for entry in transcript
+        for entry in bt.records
         for item in entry.get("decisions", [])
         if item.get("kind") == "order"
     ]
     assert any(side.lower() == "buy" for side in order_sides)
 
 
-def test_missing_methods_construct_with_declarative_surface() -> None:
-    """The 3-method contracted rejection is dissolved: a strategy carrying only
-    a config now constructs (the declarative ``decide`` body is engine-driven)."""
+def test_missing_fetch_rejected_at_construction() -> None:
+    """A strategy carrying only a config + decide is rejected, naming ``fetch``."""
 
-    class MissingManage:
-        name = "missing_manage"
+    class MissingFetch(Strategy):
+        name = "missing_fetch"
 
         def __init__(self) -> None:
-            self.config = DemoMAConfig()
+            super().__init__(DemoMAConfig())
 
-    engine = TradingEngine(MissingManage(), SynthDataHandler())
-    assert engine.strategy.name == "missing_manage"
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
+
+    with pytest.raises(TypeError) as exc:
+        MissingFetch()
+    assert "fetch" in str(exc.value)
 
 
 def test_wrong_config_type_rejected_at_construction() -> None:
-    class BadConfig:
+    class BadConfig(Strategy):
         name = "bad_config"
 
         def __init__(self) -> None:
             self.config = "not-a-config"
+            super().__init__()
 
-        def calculate_indicators(self, df, **kw):
-            return df
+        async def fetch(self, venue, *, stop=None):
+            yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1d")
 
-        def generate_signals(self, df):
-            return df
-
-        def manage_trade(self, position, df):
-            return -1
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
 
     with pytest.raises(TypeError) as exc:
-        TradingEngine(BadConfig(), SynthDataHandler())
+        BadConfig()
     assert "BaseStrategyConfig" in str(exc.value)
 
 

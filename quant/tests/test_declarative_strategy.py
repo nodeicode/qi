@@ -1,35 +1,62 @@
-"""Declarative strategy surface (spec `strategy-authoring` Declarative surface).
+"""Declarative strategy surface.
 
-Verifies the new ``Strategy`` base: a strategy declares typed instruments,
-subscriptions, and a venue, and its single ``decide(events, portfolio)`` body
-is what constructs and resolves — the 3-method contracted
-(calculate_indicators/generate_signals/manage_trade) surface is absent here.
+Verifies the strategy base contract: a strategy carries a
+``BaseStrategyConfig`` (declared instruments + venue + risk fields), implements
+``fetch`` (an async generator yielding ``Delivered`` frames) and the single
+author body ``decide(data, portfolio)``, and is validated at construction —
+the 3-method contracted (calculate_indicators/generate_signals/manage_trade)
+surface is absent here.
 """
 
 from __future__ import annotations
 
-from typing import ClassVar
+import asyncio
+from typing import ClassVar, cast
 
+import pandas as pd
 import pytest
 
-from quant.data import Datatype, Subscription
+from quant.core import Delivered
 from quant.instruments import EquityInstrument
 from quant.strategies.base import Strategy
+from quant.utils.strategy_config import BaseStrategyConfig
+from quant.venue.base import Venue
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
+
+
+def _config(**overrides) -> BaseStrategyConfig:
+    """A valid framework config for the test strategies below."""
+    kwargs: dict = {
+        "PRE_LOAD_DAYS": 5,
+        "INITIAL_CAPITAL": 100_000.0,
+        "MAX_CONCURRENT_POSITIONS": 1,
+        "STOP_LOSS_PERCENT": 0.05,
+        "TAKE_PROFIT_PERCENT": -1.0,
+        "USE_TRAIL_LOSS": False,
+        "MAX_HOLDING_MINUTES": 60,
+        "MIN_SIGNAL_CONFIDENCE": 0.0,
+        "BASE_SLIPPAGE_FACTOR": 0.0,
+        "instruments": [_SPY],
+        "venue": "backtest",
+    }
+    kwargs.update(overrides)
+    return BaseStrategyConfig(**kwargs)
 
 
 class MaCross(Strategy):
     name: ClassVar[str] = "ma_cross"
     venue: ClassVar[str] = "backtest"
-    config: ClassVar[None] = None
-    instruments: ClassVar[list] = [_SPY]
-    subscriptions: ClassVar[list] = [
-        Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h")
-    ]
 
-    def decide(self, events, portfolio) -> list:
-        # generate entries from events AND evaluate portfolio positions: one body.
+    def __init__(self) -> None:
+        super().__init__(_config())
+
+    async def fetch(self, venue, *, stop=None):
+        """One empty frame per call — no data reads in these tests."""
+        yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+    def decide(self, data: object, portfolio: object) -> list:
+        # generate entries from data AND evaluate portfolio positions: one body.
         return []
 
 
@@ -37,9 +64,15 @@ class ExitAware(Strategy):
     name: ClassVar[str] = "exit_aware"
     venue: ClassVar[str] = "backtest"
 
-    def decide(self, events, portfolio) -> list:
+    def __init__(self) -> None:
+        super().__init__(_config())
+
+    async def fetch(self, venue, *, stop=None):
+        yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+    def decide(self, data: object, portfolio: object) -> list:
         # reads the injected portfolio's open positions to decide exits
-        return [p for p in portfolio if getattr(p, "should_exit", False)]
+        return [p for p in cast("list", portfolio) if getattr(p, "should_exit", False)]
 
 
 def test_declarative_strategy_constructs_and_resolves() -> None:
@@ -47,40 +80,90 @@ def test_declarative_strategy_constructs_and_resolves() -> None:
     assert s.name == "ma_cross"
     assert s.venue == "backtest"
     assert s.instruments == [_SPY]
-    assert len(s.subscriptions) == 1
     assert callable(s.decide)
-    assert s.decide([], None) == []
+    assert s.decide(pd.DataFrame(), None) == []
 
 
 def test_decide_is_single_decision_body() -> None:
     calls: list = []
 
     class Rec(Strategy):
-        def decide(self, events, portfolio) -> list:
-            calls.append(events)
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        async def fetch(self, venue, *, stop=None):
+            yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            calls.append(data)
             return []
 
-    Rec().decide(["bar"], object())
+    rec = Rec()
+    assert rec.decide(["bar"], object()) == []
+    # the author body received exactly the data it was handed
     assert calls == [["bar"]]
 
 
+def test_fetch_yields_frames_driven_by_run() -> None:
+    """The run consumes exactly the frames ``fetch`` yields, in order."""
+    stamps = [
+        pd.Timestamp("2024-01-02 13:00"),
+        pd.Timestamp("2024-01-02 14:00"),
+    ]
+    seen: list = []
+
+    class Capture(Strategy):
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        async def fetch(self, venue, *, stop=None):
+            for ts in stamps:
+                yield Delivered(pd.DataFrame(), ts, "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            seen.append(data)
+            return []
+
+    records = asyncio.run(Capture().run(cast("Venue", object())))
+    assert len(records) == 2
+    assert [r["now"] for r in records] == [s.isoformat() for s in stamps]
+
+
 def test_registered_venue_accepted_at_construction() -> None:
-    # spec `strategy-sdk`/`strategy-authoring`: a strategy declaring a
-    # registered venue id constructs with resolvable declarations.
+    # a strategy declaring a registered venue id constructs with resolvable
+    # declarations; the declared id is also stamped on the instance.
     for venue_id in ("backtest", "alpaca"):
 
         class V(Strategy):
             venue = venue_id
 
-        assert V().venue == venue_id
+            def __init__(self) -> None:
+                super().__init__(_config(venue=venue_id))
+
+            async def fetch(self, venue, *, stop=None):
+                yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+            def decide(self, data: object, portfolio: object) -> list:
+                return []
+
+        v = V()
+        assert v.venue == venue_id
 
 
 def test_unknown_venue_rejected_at_construction() -> None:
-    # spec `strategy-sdk` "Unknown venue rejected at construction": a strategy
-    # declaring a venue id that is not registered fails at construction with a
-    # clear message (no silent fall-through to decision time).
+    # a strategy declaring a venue id that is not registered fails at
+    # construction with a clear message naming the id + the registered set.
     class BadVenue(Strategy):
         venue = "not_a_registered_venue"
+
+        def __init__(self) -> None:
+            super().__init__(_config(venue="not_a_registered_venue"))
+
+        async def fetch(self, venue, *, stop=None):
+            yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
 
     with pytest.raises(ValueError) as exc:
         BadVenue()
@@ -89,13 +172,71 @@ def test_unknown_venue_rejected_at_construction() -> None:
 
 
 def test_unknown_venue_via_config_rejected_at_construction() -> None:
-    # The venue may live on ``config`` rather than the class; still rejected at
+    # the venue may live on ``config`` rather than the class; still rejected at
     # construction if unregistered.
     class ConfigVenue(Strategy):
-        config = type("Cfg", (), {"venue": "bogus_venue"})
+        def __init__(self) -> None:
+            super().__init__(_config(venue="bogus_venue"))
+
+        async def fetch(self, venue, *, stop=None):
+            yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
 
     with pytest.raises(ValueError):
         ConfigVenue()
+
+
+def test_wrong_config_type_rejected_at_construction() -> None:
+    """A non-``BaseStrategyConfig`` config fails at construction by name."""
+
+    class BadConfig(Strategy):
+        venue = "backtest"
+
+        def __init__(self) -> None:
+            self.config = "not-a-config"
+            super().__init__()
+
+        async def fetch(self, venue, *, stop=None):
+            yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
+
+    with pytest.raises(TypeError) as exc:
+        BadConfig()
+    assert "BaseStrategyConfig" in str(exc.value)
+
+
+def test_missing_fetch_rejected_at_construction() -> None:
+    """A strategy without ``fetch`` is rejected, naming the missing method."""
+
+    class NoFetch(Strategy):
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
+
+    with pytest.raises(TypeError) as exc:
+        NoFetch()
+    assert "fetch" in str(exc.value)
+
+
+def test_missing_decide_rejected_at_construction() -> None:
+    """A strategy without ``decide`` is rejected, naming the missing method."""
+
+    class NoDecide(Strategy):
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        async def fetch(self, venue, *, stop=None):
+            yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+    with pytest.raises(TypeError) as exc:
+        NoDecide()
+    assert "decide" in str(exc.value)
 
 
 def test_decide_evaluates_portfolio_for_exits() -> None:

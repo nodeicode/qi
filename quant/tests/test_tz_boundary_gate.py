@@ -1,8 +1,8 @@
-"""Deterministic gate: no tz handling in the engine decision path.
+"""Deterministic gate: no tz handling on the strategy decision path.
 
 The timestamp boundary lives in ``quant/data/_times.py``.
-The decision-path code in the engine must be **read-only** over canonical
-tz-naive-UTC stamps — no ``tz_localize`` / ``tz_convert`` /
+The decision-path code in the strategy run must be **read-only** over
+canonical tz-naive-UTC stamps — no ``tz_localize`` / ``tz_convert`` /
 ``replace(tzinfo=...)`` / ``.tzinfo`` branching.
 
 Allowed homes (which legitimately touch tz):
@@ -30,7 +30,7 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1] / "src" / "quant"
 
 _DISALLOWED_RELS = [
-    "core/engine.py",
+    "core/strategy.py",
     "core/protocols.py",
     "backtest/backtester.py",
     "backtest/base_backtest.py",

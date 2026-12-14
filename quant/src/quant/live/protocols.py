@@ -12,9 +12,8 @@ Usage
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from quant.core.protocols import StrategyProtocol
 from quant.utils.strategy_config import BaseStrategyConfig
 
 # ---------------------------------------------------------------------------
@@ -26,15 +25,33 @@ from quant.utils.strategy_config import BaseStrategyConfig
 #   venue       : the declared venue id (class attr or config.venue)
 # ``config`` is the strategy's own ``BaseStrategyConfig`` subclass (loaded at
 # construction, optionally merged with loader-supplied overrides) — pass it
-# directly to core helpers (no ``object`` erasure).
+# directly to core helpers (no ``object`` erasure). The strategy surface
+# itself is ``StrategyBase`` (fetch/decide/run, see ``quant.core.strategy``);
+# this protocol adds the loader-stamped live-identity fields.
 # ---------------------------------------------------------------------------
 
 
 @runtime_checkable
-class LiveStrategyProtocol(StrategyProtocol, Protocol):
-    """Interface for live strategy instances used across the live module."""
+class LiveStrategyProtocol(Protocol):
+    """Interface for live strategy instances used across the live module.
+
+    Carries the ``StrategyBase`` surface (``fetch`` / ``decide`` / ``run``
+    plus ``name`` / ``config`` / ``instruments`` / ``venue``) and the
+    loader-stamped live identity fields (``env`` / ``client_name``).
+    """
 
     name: str
     env: str
     client_name: str
     config: BaseStrategyConfig
+    instruments: list[Any]
+    venue: str
+
+    async def fetch(self, venue: Any, *, stop: Any | None = None) -> Any:
+        raise NotImplementedError
+
+    async def run(self, venue: Any, *, stop: Any | None = None) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def decide(self, data: object, portfolio: object) -> list[Any]:
+        raise NotImplementedError
