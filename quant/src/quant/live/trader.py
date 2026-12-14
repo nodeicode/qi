@@ -237,6 +237,25 @@ class UnifiedTrader:
                     "[MONITOR] OpenTelemetry not installed; telemetry is a "
                     "no-op. Install `quant[otel]` to enable end-to-end monitoring."
                 )
+            else:
+                # Log records ride the same extra: bridge the trader's own
+                # logger and the strategies' parent logger so every ``logger.*``
+                # line ships to OpenTelemetry logs in real time, and the
+                # per-frame ``decision`` records the emit hook routes over land
+                # in the same lane. The bridge is additive — the console/file
+                # handlers keep running untouched.
+                from quant.live.monitor.logs import (  # noqa: PLC0415  # defers the quant[otel] extra
+                    install as install_log_bridge,
+                )
+
+                if not install_log_bridge(
+                    self.logger, logging.getLogger("quant.core.strategy")
+                ):
+                    self.logger.warning(
+                        "[MONITOR] log bridge unavailable; log records stay "
+                        "local. Install `quant[otel]` to ship them to "
+                        "OpenTelemetry."
+                    )
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 

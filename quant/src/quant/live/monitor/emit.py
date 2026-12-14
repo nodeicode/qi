@@ -1,10 +1,14 @@
 """Live monitor emit — non-blocking telemetry into OpenTelemetry.
 
-The live trader's ``Span`` rows and heartbeat events are recorded here as
-OpenTelemetry metrics so Qi is observable end to end by default: durations
-become histograms named ``qi.<span>_ns`` with identifiers (``kind``,
-``strategy``) as attributes, so heartbeat vs. decide vs. per-strategy series
-stay separable.
+The live trader's ``Span`` rows are recorded here as OpenTelemetry metrics so
+Qi is observable end to end by default: durations become histograms named
+``qi.<span>_ns`` with identifiers (``kind``, ``strategy``) as attributes, so
+decide vs. per-strategy series stay separable.
+
+Structured *record* rows are not measurements: an event whose ``kind`` is in
+the logs lane's closed set (``decision``) is routed to the OpenTelemetry log
+bridge (``quant.live.monitor.logs``) the moment the producer generated it,
+and never touches the metrics lane.
 
 Backed by the ``opentelemetry-sdk`` packages (extra ``quant[otel]``). The
 export destination is configured by ``QI_MONITOR_EXPORTER``:
@@ -26,6 +30,8 @@ from __future__ import annotations
 import logging
 import os
 from typing import Any
+
+from quant.live.monitor import logs as _logs
 
 logger = logging.getLogger(__name__)
 
@@ -99,11 +105,17 @@ def enabled() -> bool:
 def emit(event: dict[str, Any]) -> None:
     """Record normalized monitor rows into the meter.
 
-    Numeric fields become histograms named ``qi.<key>`` (unit ``ns``);
-    ``kind`` / ``strategy`` become metric attributes. Bookkeeping fields that
-    are not measurements (``kind``, ``strategy``, ``ts``, ``emit_wall_ns``)
-    are not recorded as series.
+    Structured record rows — events whose ``kind`` is in the logs lane's
+    closed set (``decision``) — are routed to the OpenTelemetry log bridge the
+    instant the producer generated them. Everything else is a numeric
+    measurement: numeric fields become histograms named ``qi.<key>`` (unit
+    ``ns``); ``kind`` / ``strategy`` become metric attributes. Bookkeeping
+    fields that are not measurements (``kind``, ``strategy``, ``ts``,
+    ``emit_wall_ns``) are not recorded as series.
     """
+    if event.get("kind") in _logs.LOG_ROW_KINDS:
+        _logs.emit(event)
+        return
     meter = _ensure_meter()
     if meter is None:
         return

@@ -16,9 +16,8 @@ from typing import ClassVar, cast
 import pandas as pd
 import pytest
 
-from quant.core import Delivered
+from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
-from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue.base import Venue
 
@@ -44,7 +43,7 @@ def _config(**overrides) -> BaseStrategyConfig:
     return BaseStrategyConfig(**kwargs)
 
 
-class MaCross(Strategy):
+class MaCross(StrategyBase):
     name: ClassVar[str] = "ma_cross"
     venue: ClassVar[str] = "backtest"
 
@@ -60,7 +59,7 @@ class MaCross(Strategy):
         return []
 
 
-class ExitAware(Strategy):
+class ExitAware(StrategyBase):
     name: ClassVar[str] = "exit_aware"
     venue: ClassVar[str] = "backtest"
 
@@ -87,7 +86,7 @@ def test_declarative_strategy_constructs_and_resolves() -> None:
 def test_decide_is_single_decision_body() -> None:
     calls: list = []
 
-    class Rec(Strategy):
+    class Rec(StrategyBase):
         def __init__(self) -> None:
             super().__init__(_config())
 
@@ -112,7 +111,7 @@ def test_fetch_yields_frames_driven_by_run() -> None:
     ]
     seen: list = []
 
-    class Capture(Strategy):
+    class Capture(StrategyBase):
         def __init__(self) -> None:
             super().__init__(_config())
 
@@ -134,7 +133,7 @@ def test_registered_venue_accepted_at_construction() -> None:
     # declarations; the declared id is also stamped on the instance.
     for venue_id in ("backtest", "alpaca"):
 
-        class V(Strategy):
+        class V(StrategyBase):
             venue = venue_id
 
             def __init__(self) -> None:
@@ -153,7 +152,7 @@ def test_registered_venue_accepted_at_construction() -> None:
 def test_unknown_venue_rejected_at_construction() -> None:
     # a strategy declaring a venue id that is not registered fails at
     # construction with a clear message naming the id + the registered set.
-    class BadVenue(Strategy):
+    class BadVenue(StrategyBase):
         venue = "not_a_registered_venue"
 
         def __init__(self) -> None:
@@ -174,7 +173,7 @@ def test_unknown_venue_rejected_at_construction() -> None:
 def test_unknown_venue_via_config_rejected_at_construction() -> None:
     # the venue may live on ``config`` rather than the class; still rejected at
     # construction if unregistered.
-    class ConfigVenue(Strategy):
+    class ConfigVenue(StrategyBase):
         def __init__(self) -> None:
             super().__init__(_config(venue="bogus_venue"))
 
@@ -191,7 +190,7 @@ def test_unknown_venue_via_config_rejected_at_construction() -> None:
 def test_wrong_config_type_rejected_at_construction() -> None:
     """A non-``BaseStrategyConfig`` config fails at construction by name."""
 
-    class BadConfig(Strategy):
+    class BadConfig(StrategyBase):
         venue = "backtest"
 
         def __init__(self) -> None:
@@ -212,7 +211,7 @@ def test_wrong_config_type_rejected_at_construction() -> None:
 def test_missing_fetch_rejected_at_construction() -> None:
     """A strategy without ``fetch`` is rejected, naming the missing method."""
 
-    class NoFetch(Strategy):
+    class NoFetch(StrategyBase):
         def __init__(self) -> None:
             super().__init__(_config())
 
@@ -227,7 +226,7 @@ def test_missing_fetch_rejected_at_construction() -> None:
 def test_missing_decide_rejected_at_construction() -> None:
     """A strategy without ``decide`` is rejected, naming the missing method."""
 
-    class NoDecide(Strategy):
+    class NoDecide(StrategyBase):
         def __init__(self) -> None:
             super().__init__(_config())
 
@@ -246,3 +245,66 @@ def test_decide_evaluates_portfolio_for_exits() -> None:
     ]
     out = ExitAware().decide([], held)
     assert len(out) == 1 and out[0].should_exit is True
+
+
+def test_dispatch_streams_decision_record_to_monitor() -> None:
+    """One decision record is streamed to the emit hook the instant it is made.
+
+    The emitted event carries the deterministic record verbatim plus a
+    wall-clock observed-at stamp and the strategy tag; the in-memory record
+    itself keeps no wall clock, so goldens/replays see nothing ambient.
+    """
+    events: list[dict] = []
+
+    class Deciding(StrategyBase):
+        def __init__(self) -> None:
+            super().__init__(_config(), monitor_emit=events.append)
+
+        async def fetch(self, venue, *, stop=None, run_start=None):
+            yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            return []
+
+    s = Deciding()
+    records = asyncio.run(s.run(cast("Venue", object())))
+    assert len(records) == 1
+    # the emit hook also carries the per-frame DECIDE timing span, same hook:
+    # keep only the structured decision rows this test is about
+    decision_events = [e for e in events if e.get("kind") == "decision"]
+    assert len(decision_events) == 1
+    event = decision_events[0]
+    assert event["kind"] == "decision"
+    assert event["strategy"] == s._log.name
+    assert event["now"] == records[0]["now"]
+    assert event["decisions"] == records[0]["decisions"]
+    assert event["fills"] == records[0]["fills"]
+    assert "ts" in event
+    assert "ts" not in records[0]
+
+
+def test_skipped_frame_emits_no_decision_record() -> None:
+    """A session-gated (skipped) frame leaves no decision record and no emit."""
+
+    class ClosedVenue:
+        """A venue whose session rejects every frame."""
+
+        def is_open_at(self, now: object) -> bool:
+            return False
+
+    events: list[dict] = []
+
+    class Gated(StrategyBase):
+        def __init__(self) -> None:
+            super().__init__(_config(), monitor_emit=events.append)
+
+        async def fetch(self, venue, *, stop=None, run_start=None):
+            yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            raise AssertionError("decide must not run for a closed session")
+
+    gated = Gated()
+    records = asyncio.run(gated.run(cast("Venue", ClosedVenue())))
+    assert records == []
+    assert events == []

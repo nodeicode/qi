@@ -22,8 +22,13 @@ def _reset_emit_globals():
 
 
 def _metric_rows(reader) -> list[tuple[str, dict, float]]:
-    """Flatten an InMemoryMetricReader's data into (name, attrs, sum) rows."""
+    """Flatten an InMemoryMetricReader's data into (name, attrs, sum) rows.
+
+    A reader with nothing collected returns ``None`` — the empty list.
+    """
     data = reader.get_metrics_data()
+    if data is None:
+        return []
     rows: list[tuple[str, dict, float]] = []
     for rm in data.resource_metrics:
         for sm in rm.scope_metrics:
@@ -100,3 +105,34 @@ def test_emit_accumulates_reusable_histogram(monkeypatch):
     # A single histogram series accumulates both recordings into its sum.
     qi = [sum for name, _attrs, sum in rows if name == "qi.decide_ns"]
     assert qi == [400.0]
+
+
+def test_emit_routes_structured_records_to_logs_lane(monkeypatch):
+    """Decision rows go to the log bridge, never to metric histograms."""
+    reader = _install_meter(monkeypatch)
+    landed: list[dict] = []
+
+    def _capture(event):
+        landed.append(event)
+
+    monkeypatch.setattr("quant.live.monitor.logs.emit", _capture)
+    event = {
+        "kind": "decision",
+        "strategy": "example_equity",
+        "now": "2026-01-01T00:00:00",
+        "decisions": [],
+        "fills": [],
+    }
+    emit_mod.emit(event)
+    assert landed == [event]  # forwarded verbatim, immediately
+    assert _metric_rows(reader) == []  # and not double-recorded as metrics
+
+
+def test_emit_keeps_measurement_rows_off_the_logs_lane(monkeypatch):
+    """A numeric measurement (heartbeat/decide) never touches the log bridge."""
+    _install_meter(monkeypatch)
+    landed: list[dict] = []
+    monkeypatch.setattr("quant.live.monitor.logs.emit", landed.append)
+    emit_mod.emit({"kind": "heartbeat", "main_loop_lag_ns": 5})
+    emit_mod.emit({"kind": "decide", "strategy": "example_equity", "decide_ns": 7})
+    assert landed == []

@@ -37,7 +37,8 @@ never inside the engine.
 | Path | Responsibility |
 |---|---|
 | `quant/src/quant/observability.py` | `SpanName`, `span_key`, `Span` / `span()`, `MonitorEmit` / `MonitorEvent`, emitters (`NoopEmitter`, `JsonlEmitter`) |
-| `quant/src/quant/live/monitor/emit.py` | OpenTelemetry consumer (durations → `qi.*_ns` histograms) wired by the live trader |
+| `quant/src/quant/live/monitor/emit.py` | OpenTelemetry metric consumer (durations → `qi.*_ns` histograms); routes registered record kinds to the logs lane |
+| `quant/src/quant/live/monitor/logs.py` | OpenTelemetry log lane: bridges stdlib logging (``install``) and emits structured rows (``emit``) as log records the instant they are produced |
 
 `SpanName` members are the stable keys; the emitted key is
 `span_key(name)` → `"<value>_ns"`. Registered **duration** spans:

@@ -6,7 +6,8 @@ writes — it subscribes to the data channels it wants, pulls point reads, and
 yields one ``Delivered`` frame per decision), a single author body ``decide``,
 and a thin inherited ``run`` that consumes ``fetch`` and dispatches: session
 gate → author body → submit typed ``Order`` s to the venue → append a
-deterministic decision record.
+deterministic decision record — and stream that record to the monitor the
+instant it is generated (a no-op without an emit hook).
 
 The delivery model is event-driven pub/sub owned by the data side:
 
@@ -232,7 +233,9 @@ class StrategyBase:
         """Drive the strategy's own ``fetch`` and dispatch each frame.
 
         Consumes ``fetch`` serially — one ``Delivered`` frame per decision:
-        session gate, author body, venue submission, record. ``run_start`` is
+        session gate, author body, venue submission, record — and each record
+        is streamed to the monitor the instant it is generated (hook absent →
+        no-op, so determinism suites see nothing). ``run_start`` is
         the earliest delivery instant the run considers (a backtest bounds its
         timeline at the run start; live leaves it ``None`` for full lookback).
         Returns the records of this run.
@@ -291,7 +294,27 @@ class StrategyBase:
             "fills": [None if f is None else _fill_record(f) for f in fills],
         }
         self._records.append(record)
+        self._emit_record(record)
         return record
+
+    def _emit_record(self, record: dict[str, Any]) -> None:
+        """Stream one decision record to the monitor the instant it is made.
+
+        The emitted event carries the deterministic record verbatim plus the
+        wall-clock observed-at stamp and the strategy tag — both on the event
+        only, never on the record, so goldens/replays see no wall clock. An
+        absent emit hook (backtest) is a no-op at zero cost.
+        """
+        if self._monitor_emit is None:
+            return
+        self._monitor_emit(
+            {
+                "kind": "decision",
+                "strategy": self._log.name,
+                "ts": datetime.now(UTC).isoformat(),
+                **record,
+            }
+        )
 
     def _session_allows(self, delivered: Delivered, now: object, venue: Venue) -> bool:
         """Venue-session gate (never strategy-replaceable). Daily-or-longer
