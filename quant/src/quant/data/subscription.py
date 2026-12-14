@@ -79,3 +79,53 @@ class Subscription:
             self.datatype,
             self.cadence,
         )
+
+
+@dataclass(frozen=True)
+class SettledBar:
+    """One settled bars row emitted by a data stream / replay.
+
+    ``timestamp`` is the bar OPEN stamp (naive-UTC); ``time_closed`` is the
+    instant the bar closes (``timestamp + cadence`` intraday, session close
+    for daily-or-longer). A ``StrategyBase.fetch`` reads its window via the
+    venue's ``get_data`` for each settled bar it acts on.
+    """
+
+    symbol: str
+    cadence: str
+    timestamp: pd.Timestamp
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+    @property
+    def time_closed(self) -> pd.Timestamp:
+        from quant.utils.time import bar_close_utc  # local import keeps leaf
+
+        return bar_close_utc(self.timestamp, self.cadence)
+
+
+@dataclass(frozen=True)
+class SettledQuote:
+    """One settled consolidated quote row (underlying spot or a leg)."""
+
+    symbol: str
+    asof: pd.Timestamp
+    bid: float
+    ask: float
+
+    @property
+    def mid(self) -> float:
+        return (self.bid + self.ask) / 2.0
+
+
+@dataclass(frozen=True)
+class SettledSeriesPoint:
+    """One settled non-bar series point (e.g. a FRED print) emitted by a
+    scheduled/series channel."""
+
+    series: str
+    timestamp: pd.Timestamp
+    value: float

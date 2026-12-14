@@ -60,6 +60,45 @@ class DataSourceProtocol(Protocol):
 
 
 @runtime_checkable
+class NaturalDataSurface(Protocol):
+    """The strategy-facing natural data entry over the subscription-keyed seam.
+
+    ``StrategyBase.fetch`` receives the venue and calls this surface directly:
+    it names data by a typed ``Instrument`` + a cadence string (never a
+    ``Subscription`` object), and the venue builds the key internally. Adding
+    this as a protocol (not a method on :class:`DataSourceProtocol`) keeps the
+    shipped subscription seam untouched.
+    """
+
+    def get_window(
+        self,
+        instrument,
+        start,
+        end,
+        *,
+        cadence: str | None = None,
+        use_cache: bool = True,
+        adjustment: str | None = None,
+    ) -> pd.DataFrame:
+        """Window read over a typed instrument at a cadence string; empty frame
+        when the instrument/cadence cannot be served."""
+        raise NotImplementedError
+
+    def subscribe(
+        self,
+        instrument,
+        *,
+        kind: str = "bars",
+        cadence: str | None = None,
+        stop=None,
+    ):
+        """Event-driven settled-item channel: yields a ``Settled*`` item per
+        closed bar/quote as it settles (live) or as the replay produces it
+        (backtest). Optional — strategies may read via ``get_window`` only."""
+        raise NotImplementedError
+
+
+@runtime_checkable
 class ExecutionClientProtocol(Protocol):
     """Venue execution seam: accepts a typed ``Order`` and reports a ``Fill``.
 
