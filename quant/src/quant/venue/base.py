@@ -258,6 +258,29 @@ class BaseVenue:
     def allows_entry_at(self, now: datetime | pd.Timestamp) -> bool:
         return self.session_for(now).allows_entry(now)
 
+    # ── data surface (strategies read bars through the venue) ───────────
+    def get_data(
+        self,
+        subscription,
+        start,
+        end,
+        *,
+        use_cache: bool = True,
+        adjustment: str | None = None,
+    ) -> pd.DataFrame:
+        """Fulfill a subscription's window through the venue's data source.
+
+        A thin strategy-facing proxy over the venue-owned handler: strategies
+        call ``venue.get_data(subscription, start, end)`` and never scrape a
+        handler. Returns an empty frame when the venue has no data source.
+        """
+        source = self.data_source
+        if source is None:
+            return pd.DataFrame()
+        return source.get_data(
+            subscription, start, end, use_cache=use_cache, adjustment=adjustment
+        )
+
     # ── internals ───────────────────────────────────────────────────────
     def _build_session(self, on: date) -> SessionDay:
         raw = self._open_close_on(on)
