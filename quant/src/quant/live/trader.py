@@ -462,8 +462,7 @@ class UnifiedTrader:
         # Wire the monitor emit hook into the strategy so its per-frame spans
         # reach the monitor plane — a strategy run without telemetry would be
         # an unmonitored divergence risk. A strategy without the slot still
-        # runs; telemetry is the only thing lost, and the supervisor heartbeat
-        # continues.
+        # runs; telemetry is the only thing lost.
         with contextlib.suppress(Exception):
             cast("Any", strategy)._monitor_emit = self._monitor_emit
 
@@ -530,21 +529,12 @@ class UnifiedTrader:
         self._start_all_workers()
 
         # Supervisor loop: poll the config backend and sleep. No per-minute
-        # heartbeat tick — each strategy drives its own cadence inside its
-        # worker; the supervisor only rebalances the strategy book.
+        # heartbeat tick and no supervisor telemetry — each strategy drives its
+        # own cadence (and its own monitor rows) inside its worker; the
+        # supervisor only rebalances the strategy book.
         try:
             while True:
                 self._poll_config_once()
-                if self._monitor_enabled:
-                    try:
-                        from quant.live.monitor.emit import (  # noqa: PLC0415
-                            emit as monitor_emit,  # defers the quant[otel] extra
-                        )
-
-                        monitor_emit({"kind": "heartbeat"})
-                    except Exception:
-                        # A monitor failure must never halt the supervisor.
-                        pass
                 self._stop.wait(timeout=30.0)
         except KeyboardInterrupt:
             self.logger.info("Stopping...")

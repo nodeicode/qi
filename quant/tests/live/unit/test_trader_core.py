@@ -263,9 +263,11 @@ def test_trader_starts_monitor_and_wires_emit(mock_monitor):
     assert trader._monitor_emit is mock_monitor
 
 
-def test_trader_run_emits_heartbeat(mock_monitor):
-    """The supervisor emits one heartbeat per loop cycle (telemetry only —
-    strategy cadence is owned by each strategy's own run worker)."""
+def test_trader_run_emits_no_supervisor_telemetry(mock_monitor):
+    """The supervisor loop emits nothing of its own — strategy cadence and
+    telemetry are owned by each strategy's own run worker, so a monitor that
+    sees no rows knows the supervisors are quiet, not that the trader is idle
+    in a way worth an empty heartbeat metric."""
     from tests.live.conftest import emitted_events
 
     trader = _make_trader("CoreStrategy_paper")
@@ -284,8 +286,7 @@ def test_trader_run_emits_heartbeat(mock_monitor):
     ):
         trader.run()
 
-    heartbeats = emitted_events(mock_monitor, kind="heartbeat")
-    assert len(heartbeats) == 1
+    assert emitted_events(mock_monitor) == []
 
 
 # ===========================================================================
