@@ -18,14 +18,17 @@ loop is fully exercised offline.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
+from quant.core import Delivered
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.live.protocols import LiveStrategyProtocol
@@ -35,8 +38,14 @@ from quant.portfolio import Fill, Side
 from quant.strategies.base import Strategy
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import closed_bar_asof
 from quant.venue import AlpacaVenue
 from quant.venue.alpaca import AlpacaAccount
+
+# Discovery window for the deterministic get_data grid (the venue trims every
+# read to the bars it holds).
+_PROBE_START = pd.Timestamp("2000-01-01")
+_PROBE_END = pd.Timestamp("2030-12-31")
 
 
 class _SeamExecutionClient:
@@ -106,8 +115,20 @@ class _Strat(Strategy, LiveStrategyProtocol):
         self.client_name = "paper"
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
-        bars = events.bars("SPY")
+    async def fetch(self, venue: Any, *, stop=None):
+        """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
+        get_data-driven walk the backtest fetch uses."""
+        sub = Subscription(self.config.instruments[0], Datatype.BARS, "1m")
+        grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
+        if grid is None or grid.empty:
+            return
+        for ts in grid.sort_index().index:
+            closed = closed_bar_asof(ts, "1m")
+            window = venue.get_data(sub, closed - pd.Timedelta(days=1), closed)
+            yield Delivered(window, ts, "1m")
+
+    def decide(self, data, portfolio) -> list:
+        bars = data
         if bars is None or bars.empty:
             return []
         close = float(bars["Close"].iloc[-1])
@@ -246,28 +267,23 @@ def _build_broker_trader():
 _FIXED_NOW = datetime.datetime(2024, 1, 2, 9, 30)
 
 
-def _run_once() -> tuple[list[dict], int, dict]:
-    """Drive the broker-backed trader across two due ticks; return a stable
-    serialization of its decision transcript + broker orders + portfolio state.
+def _run_once() -> tuple[dict, int, list[dict]]:
+    """Drive the broker-backed trader's strategy run; return a stable
+    serialization of its decision records + broker orders + portfolio state.
     The account is the venue-derived portfolio torn from broker state."""
     trader, strategy, broker, service_data = _build_broker_trader()
-    now = _FIXED_NOW
-    service_data(now)
-    trader.process_strategy(strategy, now)
-    now2 = now + datetime.timedelta(minutes=1)
-    service_data(now2)
-    trader.process_strategy(strategy, now2)
+    service_data(_FIXED_NOW)
+    venue = trader.venue_for[strategy.name]
+    records = asyncio.run(strategy.run(venue))
 
     transcript = [
         {
             "now": t["now"],
-            "strategy": t["strategy"],
-            "due": sorted([list(k) for k in t["due_subscriptions"]]),
             "decisions": [
                 json.loads(json.dumps(d, default=str)) for d in t["decisions"]
             ],
         }
-        for t in trader.engines[strategy.name].transcript
+        for t in records
     ]
     pf = trader.venues["alpaca"].portfolio
     state = {

@@ -64,7 +64,12 @@ class _Strat(Strategy):
         self.config = _Cfg()
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
+    async def fetch(self, venue, *, stop=None):
+        """No data reads in these venue-resolution tests — yield nothing."""
+        if False:  # pragma: no cover - marks this as an async generator
+            yield None
+
+    def decide(self, data, portfolio) -> list:
         return []
 
 

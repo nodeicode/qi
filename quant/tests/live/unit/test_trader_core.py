@@ -10,6 +10,7 @@ import os
 
 # N.B. alpaca is stubbed per-test by the autouse fixture in tests/live/conftest.py.
 import sys
+import threading
 import time
 import unittest
 from dataclasses import dataclass, field
@@ -64,8 +65,14 @@ class CoreTestStrategy:
         self.env = "paper"
         self.client_name = "paper"
         self.venue = "alpaca"
+        # Recorded by the worker: (venue, stop_event) the run was called with.
+        self.ran_with = None
 
-    def decide(self, events, portfolio) -> list:
+    async def run(self, venue, *, stop=None):
+        self.ran_with = (venue, stop)
+        return []
+
+    def decide(self, data, portfolio) -> list:
         return []
 
 
@@ -97,7 +104,7 @@ def _install_venue(trader, is_open_side_effect):
 
 
 # ===========================================================================
-# process_strategy + scheduling
+# Worker lifecycle — one asyncio.run(strategy.run(venue, stop)) per strategy
 # ===========================================================================
 
 
@@ -113,108 +120,134 @@ class TestCleanupFunction(unittest.TestCase):
         mock_shutdown.assert_called_once()
 
 
-class TestProcessStrategy(unittest.TestCase):
-    def test_dispatch_through_strategy_venue(self) -> None:
-        """process_strategy hands the strategy's venue to its engine (UTC-naive now)."""
-        trader = _make_trader()
-        stub = _install_venue(trader, [])
-        with patch.object(
-            trader.engines["CoreStrategy_paper"], "process_strategy"
-        ) as mp:
-            trader.process_strategy(
-                trader.strategies[0], datetime.datetime.now(datetime.UTC)
-            )
-        mp.assert_called_once()
-        args = mp.call_args[0]
-        assert args[2] is stub
+class TestWorkerLifecycle(unittest.TestCase):
+    """Worker threads run the strategy's own ``run`` on its venue."""
+
+    def setUp(self) -> None:
+        self.trader = _make_trader()
+        self.strategy = cast("CoreTestStrategy", self.trader.strategies[0])
+        _install_venue(self.trader, [])
+        self.venue = self.trader.venue_for[self.strategy.name]
+
+    def test_start_worker_runs_strategy_on_its_venue(self) -> None:
+        """The worker calls ``strategy.run(venue, stop=...)`` with the declared
+        venue and a stop event, and the run's frames come back as records."""
+        self.trader._start_worker(self.strategy.name)
+        try:
+            deadline = time.time() + 2.0
+            while self.strategy.ran_with is None and time.time() < deadline:
+                time.sleep(0.01)
+            stop_event = self.trader._stops[self.strategy.name]
+        finally:
+            self.trader._stop_worker(self.strategy.name)
+
+        assert self.strategy.ran_with is not None, "worker must invoke strategy.run"
+        venue_passed, stop = self.strategy.ran_with
+        assert venue_passed is self.venue, "run receives the strategy's declared venue"
+        assert isinstance(stop, threading.Event), "the run gets a stop event"
+        assert stop is stop_event, "the run saw its worker's own stop event"
+        # The trader wires the monitor hook into the strategy so its per-frame
+        # spans reach the monitor plane (divergence stays visible).
+        assert self.strategy._monitor_emit is self.trader._monitor_emit
+
+    def test_stop_worker_clears_worker_bookkeeping(self) -> None:
+        """Stopping a worker removes its stop event + thread entry."""
+        self.trader._start_worker(self.strategy.name)
+        assert self.strategy.name in self.trader._stops
+        assert self.strategy.name in self.trader._workers
+        self.trader._stop_worker(self.strategy.name)
+        assert self.strategy.name not in self.trader._stops
+        assert self.strategy.name not in self.trader._workers
 
 
 # ===========================================================================
-# UnifiedTrader.run() — main loop branches against the venue session
+# UnifiedTrader.run() — supervisor loop (no shared strategy tick)
 # ===========================================================================
 
 
 class TestTraderRun(unittest.TestCase):
-    """Exercise every branch in UnifiedTrader.run() without real I/O."""
+    """The supervisor boots workers/streams, polls config, and stops cleanly."""
 
     def setUp(self) -> None:
         self.trader = _make_trader()
 
-    def test_run_market_closed_sleeps_60(self) -> None:
-        """All venues closed → sleep(60) + continue.
-        Second iteration raises KeyboardInterrupt to exit the loop."""
-        _install_venue(self.trader, [False, KeyboardInterrupt()])
-        with patch("quant.live.trader.time") as mock_time:
+    def _stop_via_keyboard(self) -> None:
+        """End the supervisor on its first stop-wait (no real 30s sleep)."""
+        self.trader._stop.wait = MagicMock(  # type: ignore[assignment]
+            side_effect=KeyboardInterrupt
+        )
+
+    def test_run_boots_streams_and_workers_then_stops_them(self) -> None:
+        """run() starts live streams + per-strategy workers once, then tears
+        both down on shutdown — the supervisor never ticks a strategy itself."""
+        with (
+            patch.object(self.trader.config_sync, "poll", return_value=None),
+            patch.object(self.trader, "_reconcile_streams") as reconcile,
+            patch.object(self.trader, "_start_all_workers") as start_all,
+            patch.object(self.trader, "_stop_all_workers") as stop_all,
+            patch.object(self.trader, "_stop_streams") as stop_streams,
+        ):
+            self._stop_via_keyboard()
             self.trader.run()
 
-        mock_time.sleep.assert_any_call(60)
+        reconcile.assert_called_once()
+        start_all.assert_called_once()
+        stop_all.assert_called_once()
+        stop_streams.assert_called_once()
 
     def test_run_config_update_applied_when_poll_returns_cfg(self) -> None:
-        """poll() returning a config dict → _apply_config_update is called."""
+        """A config poll that returns a payload is applied to the book."""
         new_cfg = {"strategies": []}
-        _install_venue(self.trader, [True, KeyboardInterrupt()])
         with (
             patch.object(self.trader.config_sync, "poll", return_value=new_cfg),
             patch.object(self.trader, "_apply_config_update") as mock_apply,
-            patch("quant.live.trader.time"),
+            patch.object(self.trader, "_reconcile_streams"),
+            patch.object(self.trader, "_start_all_workers"),
+            patch.object(self.trader, "_stop_all_workers"),
+            patch.object(self.trader, "_stop_streams"),
         ):
+            self._stop_via_keyboard()
             self.trader.run()
 
         mock_apply.assert_called_once_with(new_cfg)
 
-    def test_run_no_strategies_is_a_noop_loop(self) -> None:
-        """No strategies → nothing dispatched; the closed-branch sleep still
-        lets the loop exit cleanly (no venues open with an empty basin)."""
+    def test_run_no_strategies_is_a_noop_supervisor(self) -> None:
+        """An empty strategy book still boots/tears down cleanly — nothing to
+        dispatch because the strategies drive themselves."""
         self.trader.strategies = []
         self.trader._strategies_by_venue = {}
         with (
             patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(self.trader, "process_strategy") as mock_ps,
-            patch("quant.live.trader.time") as mock_time,
+            patch.object(self.trader, "_reconcile_streams"),
+            patch.object(self.trader, "_start_all_workers") as start_all,
+            patch.object(self.trader, "_stop_all_workers"),
+            patch.object(self.trader, "_stop_streams"),
         ):
-            mock_time.sleep.side_effect = KeyboardInterrupt()
+            self._stop_via_keyboard()
             self.trader.run()
 
-        mock_ps.assert_not_called()
+        start_all.assert_called_once()  # no strategies -> no worker threads
 
-    def test_run_strategies_executed_via_venues(self) -> None:
-        """With strategies on an open venue, process_strategy is dispatched."""
-        _install_venue(self.trader, [True, KeyboardInterrupt()])
+    def test_run_poll_exception_is_caught_and_loop_continues(self) -> None:
+        """A failing config poll is logged; the supervisor survives to the
+        next iteration (and still shuts workers/streams down on exit)."""
+        self.trader.logger = MagicMock()
+        self.trader._stop.wait = MagicMock(  # type: ignore[assignment]
+            side_effect=[None, KeyboardInterrupt()]
+        )
         with (
-            patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(self.trader, "process_strategy") as mock_ps,
-            patch("quant.live.trader.time"),
-        ):
-            self.trader.run()
-
-        mock_ps.assert_called_once()
-
-    def test_run_exception_in_loop_logs_and_sleeps_60(self) -> None:
-        """Exception inside the try block → logs error + sleeps 60 seconds."""
-        _install_venue(self.trader, [RuntimeError("network down"), KeyboardInterrupt()])
-        with patch("quant.live.trader.time") as mock_time:
-            self.trader.run()
-
-        mock_time.sleep.assert_any_call(60)
-
-    def test_run_future_exception_is_caught_per_future(self) -> None:
-        """Per-future try/except in run() catches and logs exceptions that
-        escape process_strategy (secondary safety net)."""
-        _install_venue(self.trader, [True, KeyboardInterrupt()])
-        mock_logger = MagicMock()
-        self.trader.logger = mock_logger
-        with (
-            patch.object(self.trader.config_sync, "poll", return_value=None),
             patch.object(
-                self.trader,
-                "process_strategy",
-                side_effect=RuntimeError("strategy exploded"),
-            ),
-            patch("quant.live.trader.time"),
+                self.trader.config_sync, "poll", side_effect=RuntimeError("boom")
+            ) as mock_poll,
+            patch.object(self.trader, "_reconcile_streams"),
+            patch.object(self.trader, "_start_all_workers"),
+            patch.object(self.trader, "_stop_all_workers") as stop_all,
+            patch.object(self.trader, "_stop_streams"),
         ):
-            self.trader.run()  # must not raise
+            self.trader.run()
 
-        mock_logger.exception.assert_called()
+        assert mock_poll.call_count >= 1
+        stop_all.assert_called_once()
 
 
 # ===========================================================================
@@ -223,57 +256,36 @@ class TestTraderRun(unittest.TestCase):
 
 
 def test_trader_starts_monitor_and_wires_emit(mock_monitor):
-    """UnifiedTrader wires the optional emit hook into engines (no sidecar)."""
+    """UnifiedTrader wires the optional emit hook (no sidecar required)."""
     trader = _make_trader("CoreStrategy_paper")
 
     assert trader._monitor_enabled is True
     assert trader._monitor_emit is mock_monitor
-    engine = trader.engines["CoreStrategy_paper"]
-    assert engine._monitor_emit is mock_monitor
 
 
 def test_trader_run_emits_heartbeat(mock_monitor):
-    """Main loop emits a heartbeat each tick when the monitor is enabled."""
+    """The supervisor emits one heartbeat per loop cycle (telemetry only —
+    strategy cadence is owned by each strategy's own run worker)."""
     from tests.live.conftest import emitted_events
 
     trader = _make_trader("CoreStrategy_paper")
-    _install_venue(trader, [True, KeyboardInterrupt()])
+    _install_venue(trader, [])
     mock_monitor.reset_mock()
+    trader._stop.wait = MagicMock(  # type: ignore[assignment]
+        side_effect=KeyboardInterrupt
+    )
 
     with (
         patch.object(trader.config_sync, "poll", return_value=None),
-        patch.object(trader, "process_strategy"),
-        patch("quant.live.trader.time"),
+        patch.object(trader, "_reconcile_streams"),
+        patch.object(trader, "_start_all_workers"),
+        patch.object(trader, "_stop_all_workers"),
+        patch.object(trader, "_stop_streams"),
     ):
         trader.run()
 
     heartbeats = emitted_events(mock_monitor, kind="heartbeat")
     assert len(heartbeats) == 1
-    # Heartbeat carries the main-loop cycle drift series.
-    assert isinstance(heartbeats[0].get("main_loop_lag_ns"), int)
-
-    # Worker wrapper publishes dispatch jitter to the monitor plane.
-    from quant.core._utils import tick_dispatch_ns
-
-    captured: dict[str, int] = {}
-    trader_inst = _make_trader("CoreStrategy_paper")
-    trader_inst._monitor_emit = mock_monitor
-
-    def _fake_process_strategy(strategy, now):
-        captured["dispatch"] = tick_dispatch_ns()
-        return []
-
-    trader_inst.process_strategy = _fake_process_strategy
-    submit_ns = time.perf_counter_ns() - 7_000_000  # pretend 7 ms of queue wait
-    from quant.live.protocols import LiveStrategyProtocol
-
-    trader_inst._process_strategy_timed(
-        cast("LiveStrategyProtocol", object()),
-        datetime.datetime.now(datetime.UTC),
-        submit_ns,
-    )
-    assert captured["dispatch"] >= 7_000_000 - 1_000_000
-    assert tick_dispatch_ns() == 0, "wrapper must restore the contextvar"
 
 
 # ===========================================================================

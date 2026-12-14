@@ -32,10 +32,11 @@ Usage:
 
 import asyncio
 import atexit
+import contextlib
 import logging
 import os
 import threading
-from typing import Any
+from typing import Any, cast
 
 from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
 from quant.data.data_handler import AlpacaDataHandler
@@ -439,6 +440,14 @@ class UnifiedTrader:
         if venue is None or strategy is None:
             self.logger.error(f"[{name}] cannot start worker: no venue/strategy")
             return
+        # Wire the monitor emit hook into the strategy so its per-frame spans
+        # reach the monitor plane — a strategy run without telemetry would be
+        # an unmonitored divergence risk. A strategy without the slot still
+        # runs; telemetry is the only thing lost, and the supervisor heartbeat
+        # continues.
+        with contextlib.suppress(Exception):
+            cast("Any", strategy)._monitor_emit = self._monitor_emit
+
         stop_event = threading.Event()
         self._stops[name] = stop_event
         logs = self.logger
