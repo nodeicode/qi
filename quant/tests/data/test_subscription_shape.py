@@ -12,7 +12,7 @@ from __future__ import annotations
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
-from quant.data import BARS_COLUMNS, Datatype, Subscription
+from quant.data import BARS_COLUMNS, Datatype, Subscription, normalize_bars_frame
 from quant.data.synthetic_data_handler import SyntheticDataHandler
 from quant.instruments import EquityInstrument
 
@@ -131,3 +131,36 @@ def test_synthetic_bounds_accept_tz_aware_callers() -> None:
     assert win.index.tz is None
     assert win.index.min() >= pd.Timestamp("2023-06-01")
     assert win.index.max() <= pd.Timestamp("2023-06-15")
+
+
+def test_normalize_fast_path_returns_canonical_frame_unchanged() -> None:
+    """A frame already in canonical column order is returned without a copy.
+
+    The no-copy fast path is the hot-path win for per-read window serving; the
+    projection and the missing-column raise must stay intact for every other
+    frame (legacy shapes, reordering, absent columns).
+    """
+    b = _bars(pd.date_range("2024-01-02", periods=2, freq="B"))
+    assert list(b.columns) == list(BARS_COLUMNS)
+    assert normalize_bars_frame(b) is b  # identity: no projection copy
+
+    reordered = b[["Close", "Open", "High", "Low", "Volume"]]
+    projected = normalize_bars_frame(reordered)
+    assert list(projected.columns) == list(BARS_COLUMNS)
+    assert projected is not reordered
+
+    legacy = b.copy()
+    legacy["AdjClose"] = legacy["Close"]
+    out = normalize_bars_frame(legacy)
+    assert list(out.columns) == list(BARS_COLUMNS)
+    assert "AdjClose" not in out.columns
+
+
+def test_normalize_fast_path_keeps_missing_column_raise() -> None:
+    import pytest
+
+    missing = _bars(pd.date_range("2024-01-02", periods=2, freq="B")).drop(
+        columns=["Volume"]
+    )
+    with pytest.raises(KeyError, match="Volume"):
+        normalize_bars_frame(missing)

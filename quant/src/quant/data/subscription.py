@@ -37,7 +37,15 @@ def normalize_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
     are left as the handler produced them (both roots emit naive-UTC that the
     engine feeds ``decide``); asserting the columns here is what makes the
     backtest/live shapes agree by construction.
+
+    A frame already carrying ``BARS_COLUMNS`` in canonical order is returned
+    unchanged: both shipped handlers serve exactly this shape, so projecting
+    would allocate a redundant per-read copy on the decision path. Non-canonical
+    frames (legacy shapes, reordering, missing columns) still normalize or
+    raise.
     """
+    if tuple(df.columns) == BARS_COLUMNS:
+        return df
     missing = [c for c in BARS_COLUMNS if c not in df.columns]
     if missing:
         raise KeyError(f"bars frame missing canonical columns: {missing}")
