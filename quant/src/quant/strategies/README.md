@@ -51,7 +51,7 @@ exported from `quant.core`) and declares:
 The author writes two pieces:
 
 ```python
-async def fetch(self, venue, *, stop=None):
+async def fetch(self, venue, *, stop=None, run_start=None):
     """Async generator: pull deterministic windows via the venue and yield
     one Delivered(data, now, cadence) per decision."""
     ...
@@ -90,8 +90,9 @@ SDK.
 
 Your strategy participates in steps 1's data production (via `fetch`) and
 step 2's decision only. Scheduling is bar-driven: `fetch` yields one frame per
-closed bar at the cadence it chooses; there is no cadence-config or
-subscriptions declaration to tune.
+closed bar at the cadence it chooses. Declare those subscriptions on the
+config — the live trader unions them to open the data streams; there is no
+separate cadence-config to tune.
 
 ## 4. Example
 

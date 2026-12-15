@@ -11,6 +11,7 @@ surface is absent here.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import ClassVar, cast
 
 import pandas as pd
@@ -359,3 +360,138 @@ def test_skipped_frame_emits_no_decision_record() -> None:
     records = asyncio.run(gated.run(cast("Venue", ClosedVenue())))
     assert records == []
     assert events == []
+
+
+def test_raising_submit_is_contained_and_frame_still_recorded() -> None:
+    """A venue submission that raises must not abort the run.
+
+    A live execution client raises on ordinary broker conditions, so the
+    failure is fenced per order: the frame is still recorded, a passing order
+    in the same frame keeps its fill, and later frames still dispatch.
+    """
+    from types import SimpleNamespace
+
+    from quant.order import make_order
+    from quant.portfolio import Fill, Side
+
+    class FlakyVenue:
+        """First submit fills, second raises, third fills."""
+
+        portfolio = None
+        execution_client = SimpleNamespace(submit=lambda order, **kw: _flaky(order))
+
+    calls = {"n": 0}
+
+    def _flaky(order):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("broker rejected the order")
+        return Fill(
+            venue="backtest",
+            symbol="SPY",
+            side=Side.BUY,
+            qty=1.0,
+            price=100.0,
+            strategy="flaky",
+        )
+
+    stamps = [pd.Timestamp("2024-01-02 15:00"), pd.Timestamp("2024-01-02 16:00")]
+
+    class TwoOrders(StrategyBase):
+        name = "two_orders"
+        venue = "backtest"
+
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        async def fetch(self, venue, *, stop=None, run_start=None):
+            for ts in stamps:
+                yield Delivered(object(), ts, "1d")
+
+        def decide(self, data, portfolio) -> list:
+            return [make_order(self.instruments[0], "BUY", 1.0, strategy=self.name)]
+
+    venue = cast("Venue", FlakyVenue())
+    records = asyncio.run(TwoOrders().run(venue))
+    # Both frames recorded despite the middle submission raising.
+    assert len(records) == 2
+    assert len(records[0]["decisions"]) == len(records[0]["fills"]) == 1
+    assert records[1]["fills"] == [None]  # the raising submit records no fill
+
+
+def test_fetch_generator_is_closed_when_the_run_ends() -> None:
+    """``run`` closes the fetch generator, so an author's ``finally`` cleanup
+    runs at run end instead of at event-loop shutdown."""
+    closed: list[bool] = []
+
+    class Cleanup(StrategyBase):
+        name = "cleanup"
+        venue = "backtest"
+
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        async def fetch(self, venue, *, stop=None, run_start=None):
+            try:
+                yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1d")
+            finally:
+                closed.append(True)
+
+        def decide(self, data, portfolio) -> list:
+            return []
+
+    asyncio.run(Cleanup().run(cast("Venue", object())))
+    assert closed == [True]
+
+
+def test_account_read_failure_prefers_last_known_portfolio() -> None:
+    """A failing venue account read must not look like an empty account.
+
+    It logs loudly and falls back to the venue's last known portfolio, so an
+    author body cannot mistake a transient broker error for holding nothing.
+    """
+    from quant.portfolio import Portfolio
+
+    held = Portfolio(starting_equity=50_000.0)
+
+    class BrokerDown:
+        id = "alpaca"
+        portfolio = held
+
+        def reconstruct_portfolio(self, now=None):
+            raise RuntimeError("broker API unavailable")
+
+    seen: list = []
+
+    class Reader(StrategyBase):
+        name = "reader"
+        venue = "backtest"
+
+        def __init__(self) -> None:
+            super().__init__(_config())
+
+        async def fetch(self, venue, *, stop=None, run_start=None):
+            yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1d")
+
+        def decide(self, data, portfolio) -> list:
+            seen.append(portfolio)
+            return []
+
+    details: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.exc_info:
+                details.append(record.getMessage())
+
+    log = logging.getLogger("quant.core.strategy.reader")
+    handler = _Capture()
+    log.addHandler(handler)
+    try:
+        asyncio.run(Reader().run(cast("Venue", BrokerDown())))
+    finally:
+        log.removeHandler(handler)
+
+    assert seen and details, "the failure must be logged, not swallowed"
+    # The last known account is used, not a synthetic empty one.
+    assert seen[0].starting_equity == 50_000.0

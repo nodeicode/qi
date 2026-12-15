@@ -104,42 +104,72 @@ class ExampleEquityStrategy(StrategyBase):
         # inherited class-attr declaration with a duplicate assignment — the
         # base also validates the venue id + config type at construction.
         super().__init__(config or ExampleEquityConfig())
-        # The bars the fetch reads: the host (backtester) preloads this
-        # subscription's window so the venue can serve the deterministic
-        # grid. Declared here, on the strategy, not inside the config.
+        # The bars the fetch reads. The host (backtester) preloads this
+        # subscription's window, and the live trader unions it to open the
+        # streams — so it is declared on the config (the one declaration home),
+        # built here because the leaf config module may not import ``quant.data``.
         self.subscriptions: list[Subscription] = [
             Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
         ]
+        self.config.subscriptions = self.subscriptions
+        # Live watermark: the newest bar already delivered. A live worker
+        # re-invokes ``run`` in a loop, so this keeps each pass from replaying
+        # the served history or deciding the same bar twice.
+        self._last_delivered: pd.Timestamp | None = None
 
     # ── data entry ─────────────────────────────────────────────────────────
     async def fetch(self, venue, *, stop=None, run_start=None):
         """One decision per closed 1h bar, read through the venue.
 
-        Reads the venue's served ``(SPY, bars, 1h)`` bar-open stamps once (the
-        probe window — the venue trims it to the bars it holds), then for each
-        bar-open stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of
-        that tick and yields one ``Delivered`` frame. ``now`` is the bar-open
-        stamp: the session gate, the fill clock, and every decision record key
-        on that same deterministic instant. A backtest bounds the probe at
-        ``run_start`` (pre-run bars exist only to serve lookback); live passes
-        no bound and reacts to bars as they close.
+        Reads the venue's served ``(SPY, bars, 1h)`` bar-open stamps (the probe
+        window — the venue trims it to the bars it holds), then for each stamp
+        pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that tick and
+        yields one ``Delivered`` frame. ``now`` is the bar-open stamp: the
+        session gate, the fill clock, and every decision record key on that
+        same deterministic instant.
+
+        Two modes, one generator:
+
+        * **Backtest** (``run_start`` given) replays every served stamp from the
+          run start — pre-run bars serve lookback only.
+        * **Live** (``run_start`` is ``None``) reacts to bars as they close: it
+          starts at the newest closed bar on a fresh boot and at the last
+          delivered watermark afterwards, skipping the served history so a
+          worker that re-invokes ``run`` never replays it or decides the same
+          bar twice. The ``stop`` event ends the pass promptly.
         """
         sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
         grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
+        stamps = grid.sort_index().index
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
-        at_least = (
-            pd.Timestamp(run_start) if run_start is not None else grid.index.min()
-        )
-        for ts in grid.sort_index().index:
-            if ts < at_least:
+        if run_start is not None:
+            at_least: pd.Timestamp | None = pd.Timestamp(run_start)
+        else:
+            at_least = self._last_delivered
+            if at_least is None:
+                # Fresh live boot: act on the newest closed bar, never on the
+                # history the data source happens to hold.
+                at_least = stamps.max()
+        for ts in stamps:
+            if stop is not None and stop.is_set():
+                return
+            if at_least is not None and ts < at_least:
+                continue
+            if (
+                run_start is None
+                and self._last_delivered is not None
+                and ts <= self._last_delivered
+            ):
                 continue
             # Serve the window the tick's last closed bar ends at, so the
             # handler's closed-bar trim lands on the identical shape the
             # deterministic backtest served per bar.
             closed = closed_bar_asof(ts, _CADENCE)
             window = venue.get_data(sub, closed - lookback, closed)
+            if run_start is None:
+                self._last_delivered = ts
             yield Delivered(window, ts, _CADENCE)
 
     # ── author body ────────────────────────────────────────────────────────

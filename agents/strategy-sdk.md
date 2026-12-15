@@ -27,8 +27,9 @@ loop. The public reference is `example_equity` (`quant.strategies.example_equity
    strings, no untyped items (rejected loudly). Scheduling is bar-driven:
    `fetch` yields one frame per closed bar at the cadence it names per call
    (daily-or-longer always runs; intraday frames are gated by the venue
-   session calendar); no intra-body data fetches, no ad-hoc clocks, no
-   cadence-config or subscriptions declaration.
+   session calendar); no intra-body data fetches, no ad-hoc clocks. Declare
+   the subscriptions your `fetch` reads on the config — the live trader unions
+   them to open the data streams.
 4. **Adjusted bars only.** Decision frames are adjusted bars in both
    environments. `Raw_Close` is backtest-only execution, never readable on the
    live decision path.
@@ -58,7 +59,7 @@ schedule around a closed market.
 
 1. Subclass `quant.core.StrategyBase` and declare `name`, `config`,
    `instruments`, `venue`.
-2. Implement `fetch(venue, *, stop=None)` — an async generator that pulls
+2. Implement `fetch(venue, *, stop=None, run_start=None)` — an async generator that pulls
    windows via `venue.get_data(subscription, start, end)` and yields one
    `Delivered(data, now, cadence)` per decision.
 3. Implement `decide(data, portfolio)` — evaluate the portfolio's open

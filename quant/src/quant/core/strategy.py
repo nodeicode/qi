@@ -44,6 +44,7 @@ from quant.portfolio import Portfolio
 from quant.portfolio.base import Fill
 from quant.portfolio.portfolio import _ReadOnlyPortfolio
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import is_daily_cadence
 from quant.venue import registered_venues, venue_registered
 from quant.venue.base import Venue, to_utc_naive
 
@@ -239,10 +240,22 @@ class StrategyBase:
         Returns the records of this run.
         """
         records: list[dict[str, Any]] = []
-        async for delivered in self.fetch(venue, stop=stop, run_start=run_start):
-            record = self._dispatch(delivered, venue)
-            if record is not None:
-                records.append(record)
+        # The generator is closed explicitly: an author's ``finally``/``async
+        # with`` cleanup must run when the run ends (including on the exception
+        # path), not whenever the surrounding event loop happens to shut down.
+        stream = self.fetch(venue, stop=stop, run_start=run_start)
+        try:
+            async for delivered in stream:
+                record = self._dispatch(delivered, venue)
+                if record is not None:
+                    records.append(record)
+        finally:
+            # Not every async iterator exposes ``aclose``; close it when it does
+            # so an author's cleanup runs at run end rather than at loop
+            # shutdown.
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                await aclose()
         return records
 
     # ── internals ─────────────────────────────────────────────────────────
@@ -282,16 +295,32 @@ class StrategyBase:
                 self._log.error(
                     "strategy returned non-Order decision %r — not submitted", order
                 )
-                fills.append(None)
                 continue
-            fill = self._submit(venue, order, now=now, cadence=delivered.cadence)
+            # One venue submission failing must not lose the frame: it is
+            # contained per order (like ``decide``), so earlier fills keep their
+            # record and later frames still dispatch. A live execution client
+            # raises on ordinary broker conditions (no client, no fill report,
+            # unpriceable fill), so this fence is load-bearing.
+            try:
+                fill = self._submit(venue, order, now=now, cadence=delivered.cadence)
+            except Exception:
+                self._log.exception(
+                    "venue submission failed for %s at %s",
+                    _order_record(order),
+                    now,
+                )
+                fill = None
             fills.append(fill)
             if fill is not None:
-                self._emit_fill(fill, now)
+                fill_record = _fill_record(fill)
+                if fill_record is not None:
+                    self._emit_fill(fill_record, now)
 
         record: dict[str, Any] = {
             "now": _iso(now),
             "decisions": [_order_record(o) for o in decisions if isinstance(o, Order)],
+            # One fill slot per submitted order, so ``decisions`` and ``fills``
+            # stay index-aligned (a non-Order return is logged and not recorded).
             "fills": [None if f is None else _fill_record(f) for f in fills],
         }
         self._records.append(record)
@@ -317,18 +346,16 @@ class StrategyBase:
             }
         )
 
-    def _emit_fill(self, fill: Fill, now: pd.Timestamp) -> None:
+    def _emit_fill(self, fill_record: dict[str, Any], now: pd.Timestamp) -> None:
         """Stream one venue-reported fill to the monitor the instant it lands.
 
         A fill is rarer than a frame, so this per-fill event adds no work to
         the per-frame path; it carries the deterministic fill record plus the
         delivery instant and a wall-clock stamp (event only, never on a
-        record). Routed to the OpenTelemetry logs lane by ``kind``.
+        record). Routed to the OpenTelemetry logs lane by ``kind``. The record
+        is built once by the caller and reused here (no second conversion).
         """
         if self._monitor_emit is None:
-            return
-        record = _fill_record(fill)
-        if record is None:
             return
         self._monitor_emit(
             {
@@ -336,7 +363,7 @@ class StrategyBase:
                 # (stamped on the Fill by the venue client) can never overwrite
                 # the event's filtering tag — this row filters with the same
                 # logger-name tag as decision rows.
-                **record,
+                **fill_record,
                 "kind": "fill",
                 "strategy": self._log.name,
                 "now": _iso(now),
@@ -351,9 +378,7 @@ class StrategyBase:
         A frame with no cadence (non-bar) is allowed — its producer decided
         the timing. A venue without a session answer allows the dispatch.
         """
-        from quant.utils.time import is_daily_cadence  # noqa: PLC0415
-
-        if delivered.cadence and is_daily_cadence(delivered.cadence):
+        if delivered.cadence is None or is_daily_cadence(delivered.cadence):
             return True
         is_open = getattr(venue, "is_open_at", None)
         if callable(is_open):
@@ -361,13 +386,26 @@ class StrategyBase:
         return True
 
     def _portfolio_view(self, now: object, venue: Venue) -> _ReadOnlyPortfolio:
-        """The author-body account, sourced from the venue (never a host input)."""
+        """The author-body account, sourced from the venue (never a host input).
+
+        A failed account read must not silently look like an empty account: an
+        author body that sees zero positions would skip its exits and its
+        concurrent-position gate, submitting duplicate entries against real
+        holdings. The failure is logged loudly and the venue's last known
+        account is preferred; a synthetic portfolio is the explicitly logged
+        last resort (venue-less stubs, a first boot with no account attached).
+        """
         reconstruct = getattr(venue, "reconstruct_portfolio", None)
         if callable(reconstruct):
             try:
                 account = reconstruct(now=_canonical_now(now))
             except Exception:
-                account = None
+                self._log.exception(
+                    "venue %s account read failed at %s; using last known portfolio",
+                    getattr(venue, "id", venue),
+                    now,
+                )
+                account = getattr(venue, "portfolio", None)
         else:
             account = getattr(venue, "portfolio", None)
         if account is None:
@@ -397,6 +435,20 @@ class StrategyBase:
                 "venue %s has no execution client; order %s not submitted",
                 getattr(venue, "id", venue),
                 _order_record(order),
+            )
+            return None
+        # An order built on another venue's instrument must not be silently
+        # filled by this venue's client: the venue is the execution authority.
+        # Compared against the strategy's declared venue (the id the author
+        # routed to) rather than the venue object's id, so a test double or a
+        # shared venue wrapper cannot trip a false positive.
+        order_venue = getattr(order, "venue", None)
+        declared = getattr(self, "venue", "") or getattr(venue, "id", None)
+        if order_venue and declared and order_venue != declared:
+            self._log.error(
+                "order for venue %r submitted on venue %r — not submitted",
+                order_venue,
+                declared,
             )
             return None
         with Span(

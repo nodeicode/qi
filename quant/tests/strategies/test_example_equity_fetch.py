@@ -61,7 +61,8 @@ def _run_backtest_once() -> list[dict]:
     )
     venue.execution_client = client
 
-    asyncio.run(strategy.run(venue))
+    # run_start marks the backtest replay mode (live passes no bound).
+    asyncio.run(strategy.run(venue, run_start=pd.Timestamp(START_DATE)))
     client.force_close_remaining()
 
     def _iso(value) -> str:
@@ -99,7 +100,9 @@ def test_fetch_dispatches_one_frame_per_closed_bar() -> None:
     venue = BacktestVenue()
     venue.data_source = handler
 
-    delivered = asyncio.run(_gather(strategy.fetch(venue)))
+    delivered = asyncio.run(
+        _gather(strategy.fetch(venue, run_start=pd.Timestamp(START_DATE)))
+    )
     served = frame.sort_index().index
 
     assert [d.now for d in delivered] == list(served)

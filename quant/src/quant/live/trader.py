@@ -99,6 +99,17 @@ def _build_one_venue(vid, group, *, clients=None, logger=None) -> Any:
                 logger=log,
             )
         return venue_by_name(vid, strategies=group, clients=clients, logger=log)
+    except TypeError as e:
+        # A registered id that cannot be constructed with the live kwargs (the
+        # backtest venue, or a session-only stub) is a config error with a
+        # recognisable fix; say so instead of surfacing a bare signature error.
+        log.error(
+            "venue %r is not constructible as a live venue (%s); declare a "
+            'live venue id on the strategy config (e.g. venue="alpaca")',
+            vid,
+            e,
+        )
+        raise
     except Exception as e:
         log.error("Failed to build live venue %r: %s", vid, e)
         raise
@@ -249,7 +260,7 @@ class UnifiedTrader:
                 )
 
                 if not install_log_bridge(
-                    self.logger, logging.getLogger("quant.core.strategy")
+                    self.logger, logging.getLogger(StrategyBase.__module__)
                 ):
                     self.logger.warning(
                         "[MONITOR] log bridge unavailable; log records stay "
@@ -471,8 +482,19 @@ class UnifiedTrader:
         logs = self.logger
 
         def _worker() -> None:
+            """Run the strategy until the stop event is set.
+
+            A live ``fetch`` delivers the bars it can serve and returns when
+            caught up (it never blocks waiting for the next bar), so the worker
+            re-invokes ``run`` until stopped: the strategy's own watermark makes
+            each pass pick up only new bars, and a bounded wait between passes
+            keeps a caught-up tail from spinning. The stop event ends the loop
+            promptly.
+            """
             try:
-                asyncio.run(strategy.run(venue, stop=stop_event))
+                while not stop_event.is_set():
+                    asyncio.run(strategy.run(venue, stop=stop_event))
+                    stop_event.wait(timeout=0.5)
             except Exception:
                 logs.exception(f"[{name}] strategy worker exited with an error")
             finally:

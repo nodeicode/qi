@@ -106,8 +106,8 @@ def emit(event: dict[str, Any]) -> None:
     """Record normalized monitor rows into the meter.
 
     Structured record rows — events whose ``kind`` is in the logs lane's
-    closed set (``decision``) — are routed to the OpenTelemetry log bridge the
-    instant the producer generated them. Everything else is a numeric
+    closed set (``decision`` and ``fill``) — are routed to the OpenTelemetry log
+    bridge the instant the producer generated them. Everything else is a numeric
     measurement: numeric fields become histograms named ``qi.<key>`` (unit
     ``ns``); ``kind`` / ``strategy`` become metric attributes. Bookkeeping
     fields that are not measurements (``kind``, ``strategy``, ``ts``,

@@ -67,15 +67,25 @@ class DataSourceProtocol(Protocol):
 class ExecutionClientProtocol(Protocol):
     """Venue execution seam: accepts a typed ``Order`` and reports a ``Fill``.
 
-    The engine submits every order the author body builds (via
+    The pipeline submits every order the author body builds (via
     ``make_order(instrument, …)`` from ``quant.order``) to the declared venue's
-    execution client; the
-    client resolves the fill and reports it (backtest: simulated from the
-    closed tradable bar the engine supplies; live: reconciled broker fill). A
-    ``None`` return means the order was not filled on this attempt (gated/rejected).
+    execution client; the client resolves the fill and reports it (backtest:
+    simulated from the closed tradable bar the engine supplies; live: reconciled
+    broker fill). A ``None`` return means the order was not filled on this
+    attempt (gated/rejected); a raise is contained per order by the pipeline.
     """
 
-    def submit(self, order: Order) -> Fill | None:
+    def submit(
+        self,
+        order: Order,
+        *,
+        now: pd.Timestamp | None = None,
+        cadence: str | None = None,
+    ) -> Fill | None:
+        """``now`` is the decision instant and ``cadence`` the bar cadence the
+        order belongs to — both forwarded so the venue owns the fill clock.
+        Implementations may accept further optional keywords (e.g. a reference
+        price) on top of this minimum."""
         raise NotImplementedError
 
 
@@ -98,10 +108,17 @@ def to_utc_naive(dt: datetime | pd.Timestamp) -> datetime:
     Timezone-aware values are normalized to UTC and stripped; naive values are
     treated as already-UTC (never re-localized). This is the only sanctioned
     way for decision code to obtain a timestamp from a venue adapter.
+
+    A tz-naive ``pd.Timestamp`` is returned unchanged: it already conforms, and
+    this runs several times per decision frame, so the
+    ``tz_localize(None).to_pydatetime()`` round-trip is skipped when it would
+    reproduce the input. Callers that need a plain ``datetime`` still get one via
+    the other branches (or ``.to_pydatetime()`` themselves).
     """
     if isinstance(dt, pd.Timestamp):
-        ts = dt.tz_convert("UTC") if dt.tzinfo is not None else dt
-        return ts.tz_localize(None).to_pydatetime()
+        if dt.tzinfo is None:
+            return dt
+        return dt.tz_convert("UTC").tz_localize(None).to_pydatetime()
     if dt.tzinfo is None:
         return dt
     return dt.astimezone(UTC).replace(tzinfo=None)

@@ -165,7 +165,11 @@ def drive_strategy_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     bt._prefetch_data()
     client = _seed_venue(bt, venue)
 
-    bt.records = list(asyncio.run(bt.strategy.run(venue)))
+    # Backtest replay mode: ``run_start`` bounds delivery to the run window
+    # (a live run passes no bound and reacts only to newly closed bars).
+    bt.records = list(
+        asyncio.run(bt.strategy.run(venue, run_start=pd.Timestamp(START_DATE)))
+    )
     client.force_close_remaining()
     return bt, venue, pf
 
@@ -231,7 +235,9 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         fill_resolver=_deterministic_fill,
     )
 
-    bt.records = list(asyncio.run(strategy.run(venue)))
+    bt.records = list(
+        asyncio.run(strategy.run(venue, run_start=pd.Timestamp(START_DATE)))
+    )
     return bt, venue, pf
 
 
