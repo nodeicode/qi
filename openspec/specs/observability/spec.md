@@ -56,16 +56,21 @@ THEN it works without engine changes and consumes the same rows backtest and liv
 
 ### Requirement: Structured record rows stream as OpenTelemetry log records
 
-A strategy's per-frame decision record MUST be emitted the moment it is made
-as an OpenTelemetry log record: primitives (`kind`, `strategy`, `ts`) become
-log attributes for filtering and the full row is kept verbatim as the
-compact-JSON body. Transport MUST be the SDK's batch processor (its own
-thread); a bridge failure must never halt the trading path.
+A strategy's per-frame decision record and each venue-reported fill MUST be
+emitted the moment they are made as OpenTelemetry log records: primitives
+(`kind`, `strategy`, `ts`) become log attributes for filtering and the full
+row is kept verbatim as the compact-JSON body. Both rows carry the closed
+record kinds (`decision`, `fill`); measurement rows stay on the metric lane.
+Transport MUST be the SDK's batch processor (its own thread) with a bounded
+queue so an exporter stall never grows memory; a bridge failure must never
+halt the trading path. Fills are rarer than frames, so a per-fill row adds
+nothing to frames with no fills.
 
 #### Scenario: The monitor lane sees each record at generation time
 - **GIVEN** a strategy wired with the emit hook
-- **WHEN** a frame is dispatched
-- **THEN** a `decision` log record carrying the record's fields is in the
+- **WHEN** a frame is dispatched (and a fill is reported)
+- **THEN** a `decision` log record carrying the record's fields — and, when a
+  fill occurred, a `fill` log record with the fill's fields — are in the
   queue at dispatch time
 
 ### Requirement: Stdlib-logging bridge is additive and never blocks
