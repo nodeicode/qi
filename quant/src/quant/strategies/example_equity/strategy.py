@@ -99,8 +99,11 @@ class ExampleEquityStrategy(StrategyBase):
     venue: ClassVar[str] = "backtest"
 
     def __init__(self, config: ExampleEquityConfig | None = None) -> None:
-        self.config = config or ExampleEquityConfig()
-        super().__init__()  # validates the declared venue id at construction
+        # Config goes through the base constructor (which owns the
+        # ``self.config`` instance attribute) so the subclass never shadows the
+        # inherited class-attr declaration with a duplicate assignment — the
+        # base also validates the venue id + config type at construction.
+        super().__init__(config or ExampleEquityConfig())
         # The bars the fetch reads: the host (backtester) preloads this
         # subscription's window so the venue can serve the deterministic
         # grid. Declared here, on the strategy, not inside the config.

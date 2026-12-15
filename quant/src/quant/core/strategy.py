@@ -376,8 +376,3 @@ class StrategyBase:
             now=_canonical_now(now) if now is not None else None,
             cadence=cadence,
         )
-
-
-def _utcnow() -> pd.Timestamp:
-    """The current instant as a naive-UTC stamp (default one-shot due run)."""
-    return pd.Timestamp(datetime.now(UTC))
