@@ -257,10 +257,10 @@ THEN the fill closes the 10 and the residual 5 opens a position on the opposite 
 
 `fetch(venue, *, stop=None, run_start=None)` MUST be an async generator that
 reads data through the venue and yields one `Delivered` frame per decision:
-it subscribes to what it wants via `venue.subscribe` and point-reads via
-`venue.get_data`/`venue.get_quote`. The strategy MUST never reach into a data
-handler directly and never poll a clock; producers own timing. `run_start`
-bounds a backtest's delivery to the run window.
+it reads windows via the venue's data source (`venue.get_data(subscription,
+start, end)`) and never reaches into a data handler directly or polls a
+clock; producers own timing. `run_start` bounds a backtest's delivery to the
+run window.
 
 #### Scenario: Decisions are fetch-driven
 - **GIVEN** a strategy whose `fetch` yields one frame per closed bar
