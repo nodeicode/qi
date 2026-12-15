@@ -284,7 +284,10 @@ class StrategyBase:
                 )
                 fills.append(None)
                 continue
-            fills.append(self._submit(venue, order, now=now, cadence=delivered.cadence))
+            fill = self._submit(venue, order, now=now, cadence=delivered.cadence)
+            fills.append(fill)
+            if fill is not None:
+                self._emit_fill(fill, now)
 
         record: dict[str, Any] = {
             "now": _iso(now),
@@ -311,6 +314,30 @@ class StrategyBase:
                 "strategy": self._log.name,
                 "ts": datetime.now(UTC).isoformat(),
                 **record,
+            }
+        )
+
+    def _emit_fill(self, fill: Fill, now: object) -> None:
+        """Stream one venue-reported fill to the monitor the instant it lands.
+
+        A fill is rarer than a frame, so this per-fill event adds no work to
+        the per-frame path; it carries the deterministic fill record plus the
+        delivery instant and a wall-clock stamp (event only, never on a
+        record). Routed to the OpenTelemetry logs lane by ``kind``.
+        """
+        if self._monitor_emit is None:
+            return
+        self._monitor_emit(
+            {
+                # Framing keys land LAST so the fill row's own ``strategy``
+                # (stamped on the Fill by the venue client) can never overwrite
+                # the event's filtering tag — this row filters with the same
+                # logger-name tag as decision rows.
+                **_fill_record(fill),
+                "kind": "fill",
+                "strategy": self._log.name,
+                "now": _iso(now),
+                "ts": datetime.now(UTC).isoformat(),
             }
         )
 
@@ -369,8 +396,13 @@ class StrategyBase:
                 _order_record(order),
             )
             return None
-        return submit(
-            order,
-            now=_canonical_now(now) if now is not None else None,
-            cadence=cadence,
-        )
+        with Span(
+            SpanName.DECISION_SUBMIT,
+            emit=self._monitor_emit,
+            event={"kind": "decision_submit", "strategy": self._log.name},
+        ):
+            return submit(
+                order,
+                now=_canonical_now(now) if now is not None else None,
+                cadence=cadence,
+            )

@@ -58,7 +58,7 @@ _BRIDGED: set[int] = set()
 # with one of these is a structured record, not a numeric measurement. A
 # closed set, mirroring the SpanName-registry contract — a producer can never
 # invent an off-registry kind that lands in the wrong lane.
-LOG_ROW_KINDS: frozenset[str] = frozenset({"decision"})
+LOG_ROW_KINDS: frozenset[str] = frozenset({"decision", "fill"})
 
 # Stdlib levelno → OTel SeverityNumber value (semantic-convention severity
 # ladder). Stored as ints so this module imports without OpenTelemetry; the
@@ -151,8 +151,17 @@ def _build_provider() -> tuple[Any, Any]:
     else:
         exporter = ConsoleLogRecordExporter()
     provider = LoggerProvider()
+    # The batch processor's queue is bounded (``max_queue_size``) so an export
+    # stall never grows memory unboundedly: when the queue is full the SDK drops
+    # the oldest and records a dropped counter — fresh-over-stale, the same
+    # overload contract the private sidecar queue enforces, so the producer
+    # never blocks on a stuck exporter.
     provider.add_log_record_processor(
-        BatchLogRecordProcessor(exporter, schedule_delay_millis=_EXPORT_INTERVAL_MS)
+        BatchLogRecordProcessor(
+            exporter,
+            schedule_delay_millis=_EXPORT_INTERVAL_MS,
+            max_queue_size=2048,
+        )
     )
     return provider.get_logger("qi", "0.1.0"), provider
 

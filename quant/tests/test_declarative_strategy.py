@@ -283,6 +283,57 @@ def test_dispatch_streams_decision_record_to_monitor() -> None:
     assert "ts" not in records[0]
 
 
+def test_dispatch_streams_fill_and_submit_telemetry() -> None:
+    """A reported fill streams a fill log row and a submit-latency span event.
+
+    Both ride the same emit hook the decision record uses (``decision`` must
+    also land); the per-frame loop is unchanged — the fill row only fires when
+    a fill actually occurs, so it adds nothing to frames with no fills.
+    """
+    from types import SimpleNamespace
+
+    from quant.order import make_order
+    from quant.portfolio import Fill, Side
+
+    events: list[dict] = []
+
+    class Filling(StrategyBase):
+        def __init__(self) -> None:
+            super().__init__(_config(), monitor_emit=events.append)
+
+        async def fetch(self, venue, *, stop=None, run_start=None):
+            yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1d")
+
+        def decide(self, data: object, portfolio: object) -> list:
+            return [make_order(self.instruments[0], "BUY", 2.5, strategy=self.name)]
+
+    class FillVenue:
+        """A venue whose execution client reports a fill for every order."""
+
+        portfolio = None
+        execution_client = SimpleNamespace(
+            submit=lambda order, **kw: Fill(
+                venue="backtest",
+                symbol="SPY",
+                side=Side.BUY,
+                qty=2.5,
+                price=101.0,
+                strategy="filling",
+            )
+        )
+
+    s = Filling()
+    records = asyncio.run(s.run(cast("Venue", FillVenue())))
+    assert len(records) == 1
+    kinds = [e["kind"] for e in events]
+    assert "decision" in kinds
+    assert "fill" in kinds
+    assert "decision_submit" in kinds  # submit-latency span event
+    fill_event = next(e for e in events if e["kind"] == "fill")
+    assert fill_event["side"] == "buy"
+    assert fill_event["strategy"] == s._log.name
+
+
 def test_skipped_frame_emits_no_decision_record() -> None:
     """A session-gated (skipped) frame leaves no decision record and no emit."""
 

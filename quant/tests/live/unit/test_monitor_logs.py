@@ -59,6 +59,12 @@ def _finished_rows(exporter) -> list:
     return [row.log_record for row in out]
 
 
+def test_log_row_kinds_cover_decision_and_fill() -> None:
+    """The closed set routes both the decision record and the fill record to
+    the logs lane (isolated as structured rows, never metric measurements)."""
+    assert frozenset({"decision", "fill"}) == logs_mod.LOG_ROW_KINDS
+
+
 def test_noop_without_opentelemetry(monkeypatch) -> None:
     """Without the otel extra, emit/install are no-ops and enabled() is False."""
 

@@ -108,7 +108,7 @@ def test_emit_accumulates_reusable_histogram(monkeypatch):
 
 
 def test_emit_routes_structured_records_to_logs_lane(monkeypatch):
-    """Decision rows go to the log bridge, never to metric histograms."""
+    """Decision/fill rows go to the log bridge, never to metric histograms."""
     reader = _install_meter(monkeypatch)
     landed: list[dict] = []
 
@@ -123,8 +123,16 @@ def test_emit_routes_structured_records_to_logs_lane(monkeypatch):
         "decisions": [],
         "fills": [],
     }
+    fill = {
+        "kind": "fill",
+        "strategy": "example_equity",
+        "now": "2026-01-01T00:00:00",
+        "side": "buy",
+        "qty": 2.5,
+    }
     emit_mod.emit(event)
-    assert landed == [event]  # forwarded verbatim, immediately
+    emit_mod.emit(fill)
+    assert landed == [event, fill]  # forwarded verbatim, immediately
     assert _metric_rows(reader) == []  # and not double-recorded as metrics
 
 
