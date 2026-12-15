@@ -61,7 +61,7 @@ def _run_once() -> dict:
         ],
         "equity_curve": [[_iso(ts), float(val)] for ts, val in bt.equity_curve.items()],
         "final_equity": float(bt.equity_curve.iloc[-1]),
-        "transcript": bt.engine.transcript,
+        "transcript": bt.records,
     }
 
 
@@ -98,9 +98,9 @@ def test_final_equity_matches_golden(golden_expected):
 
 
 def test_transcript_is_recorded_and_deterministic():
-    """The reshaped engine records a deterministic (event+body+venue) transcript."""
+    """The strategy run records a deterministic (fetch+body+venue) record set."""
     first = _run_once()
-    assert first["transcript"], "the run must record decision-transcript entries"
+    assert first["transcript"], "the run must record decision entries"
     assert _run_once()["transcript"] == first["transcript"]
 
 

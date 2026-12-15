@@ -6,8 +6,8 @@ For human contributors **and** AI agents. Read this before changing anything.
 
 **Qi** (`nodeicode/qi`, public, PolyForm Internal Use 1.0.0) is a lean, boring-Python SDK for
 quantitative research → backtest → paper → live. One decision pipeline
-(`quant.core.engine.process_strategy`) runs byte-for-byte identically in
-backtest and live — only the executor differs — so research results are
+(`quant.core.strategy.StrategyBase.run`) runs byte-for-byte identically in
+backtest and live — only the venue differs — so research results are
 truthful previews of live behavior. Qi is the public foundation cut from a
 private production superset; the public story is `README.md`.
 
@@ -18,15 +18,16 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 
 ## 1. Invariants (do not break without discussion)
 
-1. **One pipeline.** Backtest and live both run `process_strategy` /
-   `process_ticker`; live and backtest differ **only** in the executor.
+1. **One pipeline.** Backtest and live both run `StrategyBase.run(venue)`;
+   live and backtest differ **only** in the venue (its data source +
+   execution client).
 2. **Adjusted-bar invariant.** Signals run on adjusted bars only; `Raw_Close`
    is backtest-only execution.
 3. **Bar-driven scheduling.** `INTERVAL` (signal) and `MANAGE_INTERVAL`
    (manage) gates drive the tick; no intra-`generate_signals` data fetches or
    ad-hoc clocks.
-4. **Determinism.** Engine decisions are a pure function of (strategy,
-   config, bars, executor events), guarded by two-process golden replay tests
+4. **Determinism.** Pipeline decisions are a pure function of (strategy,
+   config, bars, venue effects), guarded by two-process golden replay tests
    (`quant/tests/backtest/test_determinism_two_process.py`,
    `test_golden_regression.py`).
 5. **Import layering is enforced by a test** (`quant/tests/test_import_layering.py`),
@@ -54,7 +55,8 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 - `uv run ty check` — strict type checking (`quant/ty.toml`).
 - CI (`.github/workflows/ci.yml`) runs uv sync + ruff + the one suite on every
   push/PR to `main`.
-- Q1 is a **library**, not a CLI — primitives and engine are imported directly
+- Q1 is a **library**, not a CLI — primitives and the pipeline are imported
+  directly
   (offline backtest: `Backtester` + `quant.data.SyntheticDataHandler`; live: a
   runnable `UnifiedTrader` snippet / script). See `docs/quickstart.md` and
   `docs/deployment.md`.
@@ -90,7 +92,7 @@ D11). Keep all three in sync when the set changes:
 | 5 | observability (`quant.observability`) | universal-seam | port (emitter) / pinned (span keys) |
 | 6 | config (`quant.config`) | universal-seam | port |
 | 7 | data (`quant.data`) | universal-seam | port |
-| 8 | engine (`quant.core.engine`) | parity-load-bearing | pinned |
+| 8 | engine (`quant.core.strategy`) | parity-load-bearing | pinned |
 
 **Parity-load-bearing** = backtest/live disagreement would lie; **universal-seam**
 = every strategy touches it. **Pinned** = the spine (least replaceable);
@@ -112,7 +114,7 @@ for the area you are changing. Links reference files in this tree (resolve-check
 | [`agents/data-access.md`](agents/data-access.md) | data | `DataSourceProtocol`, settled-bar rule, offline example |
 | [`agents/config.md`](agents/config.md) | config | version-checked poll, local-first, plugin backends |
 | [`agents/observability.md`](agents/observability.md) | observability | spans (age ∥ duration), emitter, extension |
-| [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyProtocol`, one registry line, add-a-strategy example |
+| [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyBase` fetch/decide/run, one registry line, add-a-strategy example |
 | [`agents/live-trading.md`](agents/live-trading.md) | live trader | thin venue orchestrator, broker-as-source-of-truth, no snapshot file |
 
 **Scheduled under their owning task groups** (referenced, but not yet shipped):

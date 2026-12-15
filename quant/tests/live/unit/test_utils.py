@@ -106,14 +106,14 @@ class TestSetupLogging:
     # quant.core.*
     # ------------------------------------------------------------------
 
-    def test_engine_warning_reaches_log_file(self, tmp_path: Path) -> None:
+    def test_core_strategy_warning_reaches_log_file(self, tmp_path: Path) -> None:
         log_file = tmp_path / "trader.log"
         setup_logging(log_file=str(log_file))
 
-        logging.getLogger("quant.core.engine").warning("engine-warn-msg")
+        logging.getLogger("quant.core.strategy").warning("strategy-warn-msg")
         self._flush("quant.core")
 
-        assert "engine-warn-msg" in log_file.read_text()
+        assert "strategy-warn-msg" in log_file.read_text()
 
     # ------------------------------------------------------------------
     # UnifiedTrader

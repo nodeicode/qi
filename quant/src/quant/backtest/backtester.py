@@ -2,16 +2,17 @@
 Unified Backtester — environment adapter over the backtest venue.
 ================================================================
 
-Architecture (declarative, strategy-dataflow):
+Architecture (strategy-driven):
 
   1. **Data prefetch** — each declared ``(instrument, datatype, cadence)``
      subscription is fetched once upfront via ``_prefetch_data`` and seeded
      into a per-run ``BacktestDataHandler`` (replay, no re-parse per bar).
-  2. **Per-bar loop** — the union of the subscriptions' closed-bar timestamps
-     drives ``engine.process_strategy(strategy, now, venue)`` per tick: the
-     engine serves closed bars from the seeded handler, drives the author body
-     ``decide``, and submits typed orders to the backtest venue's execution
-     client (the fill seam) — the exact same code path the live trader runs.
+  2. **One run** — the venue's data source serves the seeded handler; the
+     strategy drives itself: ``asyncio.run(strategy.run(venue))`` consumes
+     the strategy's ``fetch`` serially, dispatches each frame through the
+     author body ``decide``, and submits typed orders to the backtest venue's
+     execution client (the fill seam) — the exact same code path the live
+     trader runs.
   3. **Fill simulation** — ``BacktestExecutionClient.submit`` prices fills in
      tradable space, end-of-run ``force_close_remaining`` closes stragglers,
      and the run ledger (positions, trade log, running equity) feeds
@@ -30,13 +31,13 @@ Usage
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
-from quant.core.engine import TradingEngine
 from quant.data.subscription import Subscription
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
@@ -45,11 +46,10 @@ from quant.venue import (
     venue_by_name,
     venue_registered,
 )
-from quant.venue.base import to_utc_naive
 
 
 class Backtester(BaseBacktester):
-    """Unified backtester driving ``engine.process_strategy`` via the backtest venue."""
+    """Unified backtester driving ``strategy.run(venue)`` via the backtest venue."""
 
     def __init__(
         self,
@@ -69,8 +69,8 @@ class Backtester(BaseBacktester):
 
         # The account the author body sizes/exits against:
         # simulated fills stream into this Portfolio through the venue client,
-        # and the engine injects its read-only view into ``decide``. Defaults to
-        # a private portfolio so non-portfolio runs still close positions.
+        # and the strategy injects its read-only view into ``decide``. Defaults
+        # to a private portfolio so non-portfolio runs still close positions.
         self.portfolio = portfolio
         if self.portfolio is None:
             from quant.portfolio import Portfolio  # noqa: PLC0415
@@ -101,7 +101,7 @@ class Backtester(BaseBacktester):
                     "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
                 )
             )
-            for _log_name in ("quant.core.engine", "quant.backtest", "quant.data"):
+            for _log_name in ("quant.core.strategy", "quant.backtest", "quant.data"):
                 _lg = logging.getLogger(_log_name)
                 _lg.setLevel(logging.WARNING)
                 if not any(
@@ -125,9 +125,9 @@ class Backtester(BaseBacktester):
         # Simulation state.
         self._running_equity: float = float(self.initial_capital)
 
-        # Per-run data handler: seeded once with the subscription replay
-        # buffers, then serves window slices with no re-parse per bar.
-        self.engine = TradingEngine(self.strategy, self.data_handler)
+        # Deterministic decision records produced by the run (one per
+        # dispatched frame) — the replay/determinism artifact.
+        self.records: list[dict] = []
 
         # Raw 1h manage frame the execution client prices fills from (tradable).
         self._df_manage: pd.DataFrame = pd.DataFrame()
@@ -140,27 +140,16 @@ class Backtester(BaseBacktester):
     # ==================================================================
 
     def run_backtest(self) -> pd.DataFrame:
-        """Drive the declarative engine over the subscription timeline.
+        """Drive the strategy's own run over the seeded venue.
 
         1. Prefetch each declared subscription's windows (replay buffers).
         2. Seed the per-run data handler + wire the venue.
-        3. Per bar: ``engine.process_strategy`` → the venue simulates fills.
+        3. ``strategy.run(venue)`` → the venue simulates fills for each frame.
         """
         self._prefetch_data()
         self._simulate()
         self.log_reason_statistics()
         return pd.DataFrame(self.trade_log)
-
-    # ==================================================================
-    # Declared surface resolution
-    # ==================================================================
-
-    def _resolve_subscriptions(self) -> list[Subscription]:
-        config = getattr(self.strategy, "config", None)
-        subs = list(getattr(config, "subscriptions", None) or [])
-        if not subs:
-            subs = list(getattr(self.strategy, "subscriptions", None) or [])
-        return [s for s in subs if isinstance(s, Subscription)]
 
     # ==================================================================
     # Data preparation — mirrors the live data source, per subscription
@@ -172,7 +161,11 @@ class Backtester(BaseBacktester):
         The signal cadence's bars also seed the raw manage frame the execution
         client prices tradable-space fills from.
         """
-        subs = self._resolve_subscriptions()
+        config = getattr(self.strategy, "config", None)
+        subs = list(getattr(config, "subscriptions", None) or [])
+        if not subs:
+            subs = list(getattr(self.strategy, "subscriptions", None) or [])
+        subs = [s for s in subs if isinstance(s, Subscription)]
         preload_start = (
             pd.Timestamp(self.start_date) - pd.Timedelta(days=self.config.PRE_LOAD_DAYS)
         ).isoformat()
@@ -200,7 +193,7 @@ class Backtester(BaseBacktester):
         return frame.sort_index()
 
     # ==================================================================
-    # Core loop — drives engine.process_strategy per bar
+    # Core loop — one strategy.run over the seeded venue
     # ==================================================================
 
     def _build_execution_client(self) -> BacktestExecutionClient:
@@ -220,30 +213,12 @@ class Backtester(BaseBacktester):
         )
         return client
 
-    def _timeline(self) -> list[pd.Timestamp]:
-        """Sorted union of closed-bar timestamps (>= run start) across subscriptions.
-
-        This is the cadence the per-bar loop iterates; the engine's per-subscription
-        cadence gate then decides which subscriptions are due on each tick, so a
-        manage-resolution tick between signal bars simply skips the signal work.
-        """
-        start = pd.Timestamp(self.start_date)
-        stamps: set[pd.Timestamp] = set()
-        for _sub, frame in self._sub_frames:
-            if frame is None or frame.empty:
-                continue
-            for idx in frame.index:
-                ts = to_utc_naive(pd.Timestamp(idx))
-                if ts >= start:
-                    stamps.add(pd.Timestamp(ts))
-        return sorted(stamps)
-
     def _simulate(self) -> None:
-        """Per-bar loop calling ``engine.process_strategy`` — full live parity.
+        """Seed the venue and run the strategy once — full live parity.
 
-        The engine's orchestration runs identically here and in ``trader.py``;
-        the backtest venue's execution client is the fill seam it submits to,
-        and owns the end-of-run forced-close.
+        The strategy's own ``run`` executes identically here and in
+        ``trader.py``; the backtest venue's execution client is the fill seam
+        it submits to, and owns the end-of-run forced-close.
         """
         data_handler = BacktestDataHandler(
             df_signals=pd.DataFrame(),
@@ -252,16 +227,25 @@ class Backtester(BaseBacktester):
             manage_interval="",
         )
         # Replay the pre-fetched subscription buffers (fed once in
-        # ``_prefetch_data``) so the engine window reads them with no re-parse.
+        # ``_prefetch_data``) so the strategy's window reads see them with no
+        # re-parse.
         for sub, frame in self._sub_frames:
             data_handler.seed(sub, frame)
-        self.engine.data_handler = data_handler
+        # The handler serves the subscription-keyed ``get_data`` surface the
+        # strategy's fetch reads; it is not itself a full data-source
+        # (no subscribe), so the assignment is narrowed explicitly.
         self._venue.data_source = data_handler
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 
-        for ts in self._timeline():
-            self.engine.process_strategy(self.strategy, ts, self._venue)
+        self.records = list(
+            asyncio.run(
+                self.strategy.run(
+                    self._venue,
+                    run_start=pd.Timestamp(self.start_date),
+                )
+            )
+        )
 
         # Close positions still active at end of the backtest window.
         execution_client.force_close_remaining()

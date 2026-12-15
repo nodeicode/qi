@@ -1,7 +1,7 @@
 import logging
-from typing import Any, cast
+from typing import Any
 
-from quant.live.protocols import LiveStrategyProtocol
+from quant.core import StrategyBase
 from quant.strategies import get_strategy  # layering-ok  (single dynamic-load line)
 
 
@@ -48,7 +48,7 @@ def load_strategies(
     logger: logging.Logger,
     *,
     raise_on_empty: bool = False,
-) -> list[LiveStrategyProtocol]:
+) -> list[StrategyBase]:
     """
     Loads one strategy instance per (strategy, client) pair defined in config.
 
@@ -61,7 +61,11 @@ def load_strategies(
 
     Each (strategy, client) pair becomes an independent instance with a unique
     name of the form "<strategy_name>_<client_name>", its own state bucket,
-    data cache, and trading client. With ``raise_on_empty`` the loader raises
+    data cache, and trading client. The loader stamps the live identity on
+    each instance — ``name`` (the unique instance key), ``env`` (``paper`` /
+    ``prod`` from the client) and ``client_name`` — as plain attributes; these
+    are not part of the ``StrategyBase`` contract, so consumers read them via
+    ``getattr`` with a default. With ``raise_on_empty`` the loader raises
     (instead of silently returning an empty book) when the config declared
     strategies but none loaded while clients are registered — the boot-time
     call sites pass ``True`` so a misconfigured basket is loud; update-path
@@ -152,7 +156,7 @@ def load_strategies(
                     getattr(strategy, "config", None), "venue", ""
                 )
 
-                strategies.append(cast("LiveStrategyProtocol", strategy))
+                strategies.append(strategy)
                 logger.info(
                     f"Initialized strategy: {strategy.name} | "
                     f"client: {client_name} | env: {strategy.env}"

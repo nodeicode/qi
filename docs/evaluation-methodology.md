@@ -15,9 +15,9 @@ that question, and the answers are structured so a stranger can re-derive them.
 
 The single non-negotiable invariant across the whole system:
 
-> There is **one** decision pipeline (`process_strategy`). Backtest and live
-> drive it identically; **only the executor differs** (backtest = simulated
-> fill, live = real order).
+> There is **one** decision pipeline (`StrategyBase.run`). Backtest and live
+> drive it identically; **only the venue differs** (backtest = simulated
+> fills, live = real orders).
 
 This eliminates the largest class of evaluation error: a live rewrite that
 drifts from the backtest. When a backtest says something, it is the *same code*
@@ -26,8 +26,8 @@ and confirm they are the same decision logic.
 
 Supporting data invariant: signals always evaluate on **adjusted** bars; raw
 close is backtest-only. On the decision bar adjusted `Close == Raw_Close`
-(factor 1.0 after the last corporate action), so the engine genuinely sees the
-same numbers in both worlds.
+(factor 1.0 after the last corporate action), so the strategy genuinely sees
+the same numbers in both worlds.
 
 ## 2. The correctness sidecar (live truth)
 
@@ -74,8 +74,8 @@ positive alpha) to even be eligible.
 
 ## 5. Measure the *journey*, not just the destination
 
-The engine records **latency as age vs duration, perpendicular** (SIP feed skew
-≠ fetch slowness) and tracks fill/staleness telemetry. Two backtests that hit
+The pipeline records **latency as age vs duration, perpendicular** (SIP feed
+skew ≠ fetch slowness) and tracks fill/staleness telemetry. Two backtests that hit
 the same return but one under tighter, more honest execution assumptions is the
 one worth trusting. The methodology treats *how* a result was produced — drift,
 leak, execution realism, regime honesty — as the primary signal, and the summary

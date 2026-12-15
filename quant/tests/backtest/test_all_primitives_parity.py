@@ -1,10 +1,10 @@
 """Capstone — all-primitives golden parity test (spec ``backtesting`` parity).
 
 Drives the **same** deterministic synthetic equity data (``example_equity``,
-offline fixture) through BOTH the shared engine decision path
-(``TradingEngine.process_strategy`` with the backtest venue's fill engine —
-the parity-load-bearing engine primitive + venue seam) and the
-``Backtester`` driver, while explicitly exercising every counted primitive:
+offline fixture) through BOTH the direct strategy-run path — one
+``asyncio.run(strategy.run(venue))`` over the seeded venue, the same one-loop
+driver the collapsed ``Backtester`` uses — and the ``Backtester`` driver,
+while explicitly exercising every counted primitive:
 
 * ``quant.instruments`` — a typed ``EquityInstrument`` is resolved + validated
   for the traded ticker;
@@ -17,8 +17,8 @@ the parity-load-bearing engine primitive + venue seam) and the
   + ``ConfigSync`` (the zero-AWS runtime-config backend).
 
 Both paths must produce **matching decision sequences, fills, and portfolio
-metrics** (research ↔ backtest parity). The engine decision path's output is
-frozen to a golden artifact; a fresh run must reproduce it exactly.
+metrics** (research ↔ backtest parity). The direct run's output is frozen to a
+golden artifact; a fresh run must reproduce it exactly.
 
 Regenerate the golden with::
 
@@ -30,26 +30,25 @@ group 7.3 golden ``example_equity`` regression) — no keys, no network.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.backtester import Backtester
 from quant.config import ConfigSync, FileConfigSource
-from quant.core.protocols import DataHandlerProtocol
 from quant.instruments import EquityInstrument, equity_from_tickers, validate_instrument
 from quant.portfolio import Portfolio
 from quant.strategies.example_equity.strategy import (
     ExampleEquityConfig,
     ExampleEquityStrategy,
 )
-from quant.venue import BacktestVenue
+from quant.venue import BacktestExecutionClient, BacktestVenue
 from quant.venue.live import FillReport, LiveExecutionClient
 
 from .example_equity_fixtures import (
@@ -84,8 +83,8 @@ def source_equity_config(tmp_path) -> ExampleEquityConfig:
     for f in dataclasses.fields(canonical):
         if f.name in {"instruments", "subscriptions", "venue"}:
             # Declarations are typed objects that cannot round-trip through
-            # the JSON config payload; they come from the dataclass defaults
-            # on both sides.
+            # the JSON config payload; they come from the strategy on both
+            # sides.
             continue
         entry[f.name] = getattr(canonical, f.name)
     config_file = tmp_path / "equity_config.json"
@@ -132,15 +131,24 @@ def build_venue() -> BacktestVenue:
 # ── the two drivers ──────────────────────────────────────────────────────────
 
 
-def drive_engine_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
-    """The engine decision path: drive ``process_strategy`` per bar directly.
+def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient:
+    """Wire one venue with the seeded replay handler + the run's exec client."""
+    handler = BacktestDataHandler(pd.DataFrame(), pd.DataFrame(), "", "")
+    for sub, frame in bt._sub_frames:
+        handler.seed(sub, frame)
+    venue.data_source = handler
+    client = bt._build_execution_client()
+    venue.execution_client = client
+    return client
 
-    Reuses ``Backtester``'s proven data preparation (``_prefetch_data``), then
-    **explicitly** seeds the per-run replay handler and wires the backtest
-    venue's execution client, and calls ``process_strategy`` on every
-    closed-bar timestamp — the shared one-pipeline entrypoint
-    (parity-load-bearing engine primitive) — feeding fills into the attached
-    ``Portfolio``. Never invokes ``run_backtest``.
+
+def drive_strategy_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
+    """The direct strategy-run path: one ``strategy.run(venue)``.
+
+    Prefetches + seeds the replay handler exactly as ``Backtester`` does, wires
+    the venue's execution client, and runs the strategy's own ``fetch`` →
+    author body → venue fill loop as a single coroutine — the same one-loop
+    driver the collapsed ``Backtester`` uses. Never invokes ``run_backtest``.
     """
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
     bt = Backtester(
@@ -155,25 +163,14 @@ def drive_engine_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         venue=venue.id,
     )
     bt._prefetch_data()
+    client = _seed_venue(bt, venue)
 
-    # Seed the per-run replay handler with the pre-fetched subscription
-    # buffers and wire it (plus the run's execution client) onto the venue —
-    # the same wiring ``Backtester._simulate`` performs.
-    data_handler = BacktestDataHandler(
-        df_signals=pd.DataFrame(),
-        df_manage=pd.DataFrame(),
-        signal_interval="",
-        manage_interval="",
+    # Backtest replay mode: ``run_start`` bounds delivery to the run window
+    # (a live run passes no bound and reacts only to newly closed bars).
+    bt.records = list(
+        asyncio.run(bt.strategy.run(venue, run_start=pd.Timestamp(START_DATE)))
     )
-    for sub, frame in bt._sub_frames:
-        data_handler.seed(sub, frame)
-    bt.engine.data_handler = cast("DataHandlerProtocol", data_handler)
-    venue.data_source = data_handler
-    venue.execution_client = bt._build_execution_client()
-
-    for ts in bt._timeline():
-        bt.engine.process_strategy(bt.strategy, cast("pd.Timestamp", ts), venue)
-    venue.execution_client.force_close_remaining()
+    client.force_close_remaining()
     return bt, venue, pf
 
 
@@ -189,7 +186,7 @@ class _FakeBroker:
 
 
 def _deterministic_fill(order_id, order, client):
-    """Full-fill at a fixed price — the decision transcript is venue-blind."""
+    """Full-fill at a fixed price — the decision record is venue-blind."""
     return FillReport(
         order_id,
         "FILLED",
@@ -201,14 +198,14 @@ def _deterministic_fill(order_id, order, client):
 
 
 def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
-    """The engine decision path through a **live** venue's execution client.
+    """The strategy run through a **live** venue's execution client.
 
-    Same declarative ``example_equity``, same deterministic fixture, same
+    Same strategy-driven ``example_equity``, same deterministic fixture, same
     session-gated venue (BacktestVenue's calendar) — but execution goes
     through ``LiveExecutionClient`` (an offline broker stub + deterministic
-    fill resolver) instead of the backtest fill engine. The engine records a
-    deterministic decision transcript; the author decisions MUST be
-    identical to the backtest path (only venue fills differ).
+    fill resolver) instead of the backtest fill engine. The strategy records a
+    deterministic per-frame record set; the author decisions MUST be identical
+    to the backtest path (only venue fills differ).
     """
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
     bt = Backtester(
@@ -223,19 +220,12 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         venue=venue.id,
     )
     bt._prefetch_data()
-
-    data_handler = BacktestDataHandler(
-        df_signals=pd.DataFrame(),
-        df_manage=pd.DataFrame(),
-        signal_interval="",
-        manage_interval="",
-    )
+    handler = BacktestDataHandler(pd.DataFrame(), pd.DataFrame(), "", "")
     for sub, frame in bt._sub_frames:
-        data_handler.seed(sub, frame)
-    bt.engine.data_handler = cast("DataHandlerProtocol", data_handler)
-    venue.data_source = data_handler
+        handler.seed(sub, frame)
+    venue.data_source = handler
 
-    strategy = bt.engine.strategy
+    strategy = bt.strategy
     strategy.client_name = "paper"  # bind the author body to the stub broker client
     venue.execution_client = LiveExecutionClient(
         venue=venue,
@@ -245,13 +235,14 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         fill_resolver=_deterministic_fill,
     )
 
-    for ts in bt._timeline():
-        bt.engine.process_strategy(bt.strategy, cast("pd.Timestamp", ts), venue)
+    bt.records = list(
+        asyncio.run(strategy.run(venue, run_start=pd.Timestamp(START_DATE)))
+    )
     return bt, venue, pf
 
 
 def drive_backtest_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
-    """The `Backtester` driver (the framework's run loop)."""
+    """The `Backtester` driver (the framework's one-line run)."""
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
     bt = Backtester(
         cfg,
@@ -306,11 +297,12 @@ def portfolio_snapshot(pf: Portfolio) -> dict:
 def test_all_four_primitives_compose(tmp_path) -> None:
     """Instruments + venue + portfolio + config all construct and interoperate."""
     cfg = source_equity_config(tmp_path)
+    strategy = ExampleEquityStrategy(cfg)
     instrument = build_instrument()
     venue = build_venue()
 
-    assert cfg.subscriptions[0].instrument.symbol == TICKER
-    assert cfg.subscriptions[0].cadence == "1h"
+    assert strategy.subscriptions[0].instrument.symbol == TICKER
+    assert strategy.subscriptions[0].cadence == "1h"
     assert instrument.symbol == TICKER
     assert instrument.venue == "backtest"
     assert venue.is_open_at(pd.Timestamp("2024-01-02 14:00"))
@@ -322,8 +314,8 @@ def test_all_four_primitives_compose(tmp_path) -> None:
     assert pf.positions == {}
 
 
-def test_engine_decision_path_matches_backtester(tmp_path) -> None:
-    """The shared engine decision path and the Backtester driver agree.
+def test_strategy_run_matches_backtester(tmp_path) -> None:
+    """The direct strategy run and the Backtester driver agree.
 
     Same deterministic data, same primitives (``quant.config``-sourced config,
     ``BacktestVenue`` id, a ``Portfolio`` each). Decision sequences, fills
@@ -332,43 +324,42 @@ def test_engine_decision_path_matches_backtester(tmp_path) -> None:
     cfg = source_equity_config(tmp_path)
     venue = build_venue()
 
-    bt_engine, _, pf_engine = drive_engine_path(cfg, venue)
+    bt_strategy, _, pf_strategy = drive_strategy_path(cfg, venue)
     bt_backtest, pf_backtest = drive_backtest_path(cfg, venue)
 
-    assert _decision_sequence(bt_engine) == _decision_sequence(bt_backtest), (
-        "engine decision path and Backtester must emit the same decision sequence"
+    assert _decision_sequence(bt_strategy) == _decision_sequence(bt_backtest), (
+        "the direct strategy run and Backtester must emit the same decision sequence"
     )
-    assert portfolio_snapshot(pf_engine) == portfolio_snapshot(pf_backtest), (
-        "engine decision path and Backtester must produce the same fills"
+    assert portfolio_snapshot(pf_strategy) == portfolio_snapshot(pf_backtest), (
+        "the direct strategy run and Backtester must produce the same fills"
     )
-    assert portfolio_metrics(pf_engine) == portfolio_metrics(pf_backtest), (
-        "engine decision path and Backtester must produce the same portfolio metrics"
+    assert portfolio_metrics(pf_strategy) == portfolio_metrics(pf_backtest), (
+        "the direct strategy run and Backtester must produce the same metrics"
     )
-    assert bt_engine.trade_log, "the parity run must actually trade"
+    assert bt_strategy.trade_log, "the parity run must actually trade"
 
 
-def test_engine_path_is_deterministic(tmp_path) -> None:
-    """Re-running the engine decision path yields identical fills + metrics."""
+def test_strategy_run_is_deterministic(tmp_path) -> None:
+    """Re-running the direct strategy run yields identical fills + metrics."""
     cfg = source_equity_config(tmp_path)
-    venue = build_venue()
-    _, _, pf_a = drive_engine_path(cfg, venue)
-    _, _, pf_b = drive_engine_path(cfg, venue)
+    _, _, pf_a = drive_strategy_path(cfg, build_venue())
+    _, _, pf_b = drive_strategy_path(cfg, build_venue())
     assert portfolio_snapshot(pf_a) == portfolio_snapshot(pf_b)
     assert portfolio_metrics(pf_a) == portfolio_metrics(pf_b)
 
 
-def test_engine_golden_regression(tmp_path) -> None:
-    """The engine decision path freezes to a golden artifact (regeneration path).
+def test_strategy_golden_regression(tmp_path) -> None:
+    """The direct strategy run freezes to a golden artifact (regeneration path).
 
     Regenerate with ``GOLDEN_REGENERATE=1`` (module docstring). A fresh run
     must reproduce the committed golden decision sequence + portfolio metrics.
     """
     cfg = source_equity_config(tmp_path)
     venue = build_venue()
-    bt_engine, _, pf_engine = drive_engine_path(cfg, venue)
+    bt_strategy, _, pf_strategy = drive_strategy_path(cfg, venue)
     capture = {
-        "decision_sequence": _decision_sequence(bt_engine),
-        "portfolio_metrics": portfolio_metrics(pf_engine),
+        "decision_sequence": _decision_sequence(bt_strategy),
+        "portfolio_metrics": portfolio_metrics(pf_strategy),
     }
 
     if not GOLDEN_FILE.exists() or os.environ.get("GOLDEN_REGENERATE") == "1":
@@ -382,14 +373,14 @@ def test_engine_golden_regression(tmp_path) -> None:
     assert _collapsed(capture["portfolio_metrics"]) == expected["portfolio_metrics"]
 
 
-def _decision_transcript(engine, *, drop_qty: bool = False) -> list[dict]:
-    """The deterministic per-tick decision portion of the engine transcript.
+def _decision_transcript(records, *, drop_qty: bool = False) -> list[dict]:
+    """The deterministic per-frame decision portion of the strategy records.
 
-    ``decisions`` (the author body's output) and ``due_subscriptions`` are
-    venue-independent records; ``fills`` are venue-owned and always excluded.
-    When ``drop_qty`` is set, order ``qty`` is removed too, because a strategy
-    that sizes off the reconciled portfolio (buying power) yields
-    venue-reconciled quantities even though its trade intent is identical.
+    ``decisions`` (the author body's output) is venue-independent; ``fills`` are
+    venue-owned and always excluded. When ``drop_qty`` is set, order ``qty`` is
+    removed too, because a strategy that sizes off the reconciled portfolio
+    (buying power) yields venue-reconciled quantities even though its trade
+    intent is identical.
     """
 
     def norm(d):
@@ -400,45 +391,41 @@ def _decision_transcript(engine, *, drop_qty: bool = False) -> list[dict]:
         return rec
 
     return [
-        {
-            "now": t["now"],
-            "due_subscriptions": sorted(t["due_subscriptions"]),
-            "decisions": [norm(d) for d in t["decisions"]],
-        }
-        for t in engine.transcript
+        {"now": t["now"], "decisions": [norm(d) for d in t.get("decisions", [])]}
+        for t in records
     ]
 
 
-def test_engine_live_venue_matches_backtest_decisions(tmp_path) -> None:
-    """Backtest venue and live venue drive the same declarative body.
+def test_live_venue_matches_backtest_decisions(tmp_path) -> None:
+    """Backtest venue and live venue drive the same strategy body.
 
-    The reshaped one-pipeline entrypoint (``TradingEngine.process_strategy``)
-    drives the SAME ``example_equity`` through a backtest fill venue and a
-    live venue's ``LiveExecutionClient`` (offline stub). Both MUST run the
-    same decision path, and decisions MUST be identical until the first
-    venue-reconciled fill diverges (the author body sizes/evaluates risk off
-    the read-only portfolio, so once fills price differently the portfolio
-    — and thus later decisions — legitimately diverge). Each venue's path is
-    deterministic across reruns, and both actually trade.
+    The one-loop strategy run drives the SAME ``example_equity`` through a
+    backtest fill venue and a live venue's ``LiveExecutionClient`` (offline
+    stub). Both MUST run the same decision path, and decisions MUST be
+    identical until the first venue-reconciled fill diverges (the author body
+    sizes/evaluates risk off the read-only portfolio, so once fills price
+    differently the portfolio — and thus later decisions — legitimately
+    diverge). Each venue's path is deterministic across reruns, and both
+    actually trade.
     """
     cfg = source_equity_config(tmp_path)
-    bt_backtest, _, pf_backtest = drive_engine_path(cfg, build_venue())
+    bt_backtest, _, pf_backtest = drive_strategy_path(cfg, build_venue())
     bt_live, _, pf_live = drive_live_path(cfg, build_venue())
     bt_live2, _, _ = drive_live_path(cfg, build_venue())
 
-    t_back = _decision_transcript(bt_backtest.engine)
-    t_live = _decision_transcript(bt_live.engine)
+    t_back = _decision_transcript(bt_backtest.records)
+    t_live = _decision_transcript(bt_live.records)
     assert t_back and t_live and any(d["decisions"] for d in t_back), (
         "both venues must run the decision body"
     )
     assert any(d["decisions"] for d in t_live), "the live path must decide"
 
-    # Live path is deterministic across reruns (same fixture -> same transcript
+    # Live path is deterministic across reruns (same fixture -> same records
     # and portfolio metrics).
-    assert _decision_transcript(bt_live2.engine) == t_live, (
+    assert _decision_transcript(bt_live2.records) == t_live, (
         "live path must be deterministic across reruns"
     )
-    # Decisions match at every tick UNTIL the first venue-reconciled divergence
+    # Decisions match at every frame UNTIL the first venue-reconciled divergence
     # (a fill priced differently by the venue feed); from then on the read-only
     # portfolio seen by the author may differ by venue.
     first_div = next(

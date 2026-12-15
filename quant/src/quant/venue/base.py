@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import pandas as pd
 
 if TYPE_CHECKING:
-    from quant.data.subscription import Subscription
+    from quant.data.subscription import Datatype, Subscription
     from quant.order import Order
     from quant.portfolio import Portfolio
     from quant.portfolio.base import Fill
@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 DEFAULT_OPEN = time(13, 30)
 DEFAULT_CLOSE = time(20, 0)
 FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15
+# Registry key for the default/mandatory data kind — the value of
+# ``Datatype.BARS``. Sources are keyed by datatype value; ``get_data`` routes a
+# subscription to the source for its datatype.
+_BARS_KEY: str = "bars"
 
 
 @runtime_checkable
@@ -63,15 +67,25 @@ class DataSourceProtocol(Protocol):
 class ExecutionClientProtocol(Protocol):
     """Venue execution seam: accepts a typed ``Order`` and reports a ``Fill``.
 
-    The engine submits every order the author body builds (via
+    The pipeline submits every order the author body builds (via
     ``make_order(instrument, …)`` from ``quant.order``) to the declared venue's
-    execution client; the
-    client resolves the fill and reports it (backtest: simulated from the
-    closed tradable bar the engine supplies; live: reconciled broker fill). A
-    ``None`` return means the order was not filled on this attempt (gated/rejected).
+    execution client; the client resolves the fill and reports it (backtest:
+    simulated from the closed tradable bar the engine supplies; live: reconciled
+    broker fill). A ``None`` return means the order was not filled on this
+    attempt (gated/rejected); a raise is contained per order by the pipeline.
     """
 
-    def submit(self, order: Order) -> Fill | None:
+    def submit(
+        self,
+        order: Order,
+        *,
+        now: pd.Timestamp | None = None,
+        cadence: str | None = None,
+    ) -> Fill | None:
+        """``now`` is the decision instant and ``cadence`` the bar cadence the
+        order belongs to — both forwarded so the venue owns the fill clock.
+        Implementations may accept further optional keywords (e.g. a reference
+        price) on top of this minimum."""
         raise NotImplementedError
 
 
@@ -94,10 +108,17 @@ def to_utc_naive(dt: datetime | pd.Timestamp) -> datetime:
     Timezone-aware values are normalized to UTC and stripped; naive values are
     treated as already-UTC (never re-localized). This is the only sanctioned
     way for decision code to obtain a timestamp from a venue adapter.
+
+    A tz-naive ``pd.Timestamp`` is returned unchanged: it already conforms, and
+    this runs several times per decision frame, so the
+    ``tz_localize(None).to_pydatetime()`` round-trip is skipped when it would
+    reproduce the input. Callers that need a plain ``datetime`` still get one via
+    the other branches (or ``.to_pydatetime()`` themselves).
     """
     if isinstance(dt, pd.Timestamp):
-        ts = dt.tz_convert("UTC") if dt.tzinfo is not None else dt
-        return ts.tz_localize(None).to_pydatetime()
+        if dt.tzinfo is None:
+            return dt
+        return dt.tz_convert("UTC").tz_localize(None).to_pydatetime()
     if dt.tzinfo is None:
         return dt
     return dt.astimezone(UTC).replace(tzinfo=None)
@@ -133,8 +154,11 @@ class Venue(Protocol):
     """
 
     id: str
-    # Both seams may be absent at construction: hosts attach them after the
-    # venue is built (backtester ``_simulate``, trader live wiring).
+    # ``data_source`` (the bars root) may be attached after construction — the
+    # backtester seeds its per-run handler, the trader wires its live handler —
+    # but every read via ``get_data`` dispatches to a source for the
+    # subscription's datatype and raises when none is attached: no silent empty
+    # reads. Additional datatypes attach through ``add_data_source``.
     data_source: DataSourceProtocol | None
     execution_client: ExecutionClientProtocol | None
 
@@ -172,7 +196,15 @@ class BaseVenue:
         force_close_before_minutes: int = FALLBACK_FORCE_CLOSE_BEFORE_MINUTES,
         treat_no_calendar_as_closed: bool = True,
     ) -> None:
-        self.data_source = data_source
+        # Data-source registry keyed by datatype value: a venue can serve
+        # several data roots (bars, quotes, series) and dispatches each
+        # subscription's read to the source that claims its datatype. The bars
+        # source may be attached here or later (the backtester seeds its
+        # per-run handler after construction); a read for an unserved datatype
+        # fails loudly in ``get_data`` — never a silently empty frame.
+        self._data_sources: dict[str, DataSourceProtocol] = {}
+        if data_source is not None:
+            self._data_sources[_BARS_KEY] = data_source
         self.calendar = calendar
         self.execution_client = execution_client
         self._logger = logger or logging.getLogger(
@@ -218,6 +250,69 @@ class BaseVenue:
 
     def allows_entry_at(self, now: datetime | pd.Timestamp) -> bool:
         return self.session_for(now).allows_entry(now)
+
+    # ── data surface (strategies read bars through the venue) ───────────
+    @property
+    def data_source(self) -> DataSourceProtocol | None:
+        """The bars data source (``_BARS_KEY``), or ``None`` before attach.
+
+        Other datatypes are served through :meth:`add_data_source`; ``get_data``
+        dispatches each subscription by its datatype regardless of how the
+        source was attached.
+        """
+        return self._data_sources.get(_BARS_KEY)
+
+    @data_source.setter
+    def data_source(self, source: DataSourceProtocol | None) -> None:
+        """Attach/replace the bars source (the host's attach-after pattern)."""
+        if source is None:
+            self._data_sources.pop(_BARS_KEY, None)
+        else:
+            self._data_sources[_BARS_KEY] = source
+
+    def add_data_source(
+        self,
+        datatype: Datatype | str,
+        source: DataSourceProtocol,
+    ) -> None:
+        """Attach a data source for a datatype other than bars.
+
+        ``datatype`` is a :class:`~quant.data.subscription.Datatype` member or
+        its value string; sources are keyed by that value and ``get_data``
+        routes each subscription to the source registered for its datatype. One
+        source per datatype — a second attach replaces the first (the venue
+        does not fan a datatype across sources).
+        """
+        key = datatype.value if not isinstance(datatype, str) else datatype
+        self._data_sources[key] = source
+
+    def get_data(
+        self,
+        subscription: Subscription,
+        start: str | pd.Timestamp,
+        end: str | pd.Timestamp,
+        *,
+        use_cache: bool = True,
+        adjustment: str | None = None,
+    ) -> pd.DataFrame:
+        """Fulfill a subscription's window through the venue's data source.
+
+        The single strategy-facing read: strategies call
+        ``venue.get_data(subscription, start, end)`` and never scrape a handler.
+        The read dispatches to the source registered for the subscription's
+        datatype and raises when no source serves it — a missing data root is
+        a wiring bug, not a valid read of nothing.
+        """
+        source = self._data_sources.get(subscription.datatype.value)
+        if source is None:
+            raise ValueError(
+                f"venue {self.id!r} has no data source for datatype "
+                f"{subscription.datatype.value!r}; attach one with "
+                "add_data_source(datatype, source) before reading."
+            )
+        return source.get_data(
+            subscription, start, end, use_cache=use_cache, adjustment=adjustment
+        )
 
     # ── internals ───────────────────────────────────────────────────────
     def _build_session(self, on: date) -> SessionDay:

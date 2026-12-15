@@ -8,8 +8,8 @@ It is the opposite of a heavyweight trading framework: no platform, no event-loo
 
 The hard part of quant is not finding a signal — it is knowing your backtest tells the truth, and keeping a strategy honest between backtest and live. Qi engineers for that specifically:
 
-- **One decision pipeline** (`process_strategy`) runs identical in backtest and live; only the executor differs. Backtest↔live drift is structurally impossible.
-- **Deterministic engine** — a golden, two-process replay test proves an identical decision sequence for identical inputs.
+- **One decision pipeline** (`StrategyBase.run`) runs identical in backtest and live; only the venue (its data source + execution client) differs. Backtest↔live drift is structurally impossible.
+- **Deterministic pipeline** — a golden, two-process replay test proves an identical decision sequence for identical inputs.
 - **Adjusted-bar invariant** — signals run on adjusted bars; raw close is backtest-only.
 - **Lean primitives you extend** — `quant.observability` is spans + an emitter; shadow signals, reconcile, dashboards are things you build on top.
 

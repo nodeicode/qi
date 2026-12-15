@@ -1,26 +1,33 @@
+import asyncio
 import datetime
 import unittest
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
+from quant.core import Delivered, StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
-from quant.live.protocols import LiveStrategyProtocol
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
-from quant.strategies.base import Strategy
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import closed_bar_asof
 from quant.venue import AlpacaVenue
 from quant.venue.alpaca import AlpacaAccount
 
 # Alpaca is stubbed per-test by the autouse fixture in tests/live/conftest.py.
 
 _SPY = EquityInstrument(symbol="SPY", venue="alpaca")
+
+# Discovery window for the deterministic get_data grid (the venue trims every
+# read to the bars it holds).
+_PROBE_START = pd.Timestamp("2000-01-01")
+_PROBE_END = pd.Timestamp("2030-12-31")
 
 
 class _SeamExecutionClient:
@@ -122,7 +129,7 @@ class DummyConfig(BaseStrategyConfig):
     venue: str = "alpaca"
 
 
-class DummyStrategy(Strategy, LiveStrategyProtocol):
+class DummyStrategy(StrategyBase):
     """Declarative live strategy: BUY when flat; exit when ``exit_on`` is set.
 
     ``decide`` is the single author body — it sizes entries from the instrument
@@ -143,8 +150,21 @@ class DummyStrategy(Strategy, LiveStrategyProtocol):
         self.exit_on = False
         super().__init__()
 
-    def decide(self, events, portfolio) -> list:
-        bars = events.bars("SPY")
+    async def fetch(self, venue: Any, *, stop=None, run_start=None):
+        """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
+        get_data-driven walk the backtest fetch uses, so live and backtest
+        read identically."""
+        sub = Subscription(self.config.instruments[0], Datatype.BARS, "1m")
+        grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
+        if grid is None or grid.empty:
+            return
+        for ts in grid.sort_index().index:
+            closed = closed_bar_asof(ts, "1m")
+            window = venue.get_data(sub, closed - pd.Timedelta(days=1), closed)
+            yield Delivered(window, ts, "1m")
+
+    def decide(self, data, portfolio) -> list:
+        bars = data
         if bars is None or bars.empty:
             return []
         close = float(bars["Close"].iloc[-1])
@@ -195,7 +215,9 @@ def _stub_bars(now):
     return df
 
 
-def _build_trader(strategy: DummyStrategy) -> tuple[UnifiedTrader, _Broker, dict]:
+def _build_trader(
+    strategy: DummyStrategy,
+) -> tuple[UnifiedTrader, _Broker, MagicMock]:
     """Build a broker-backed trader + rewire the alpaca venue (broker account
     + deterministic bars). Returns (trader, broker, mock_data_handler)."""
     broker = _Broker()
@@ -242,7 +264,8 @@ class TestUnifiedTraderE2E(unittest.TestCase):
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
         mock_dh.get_data.return_value = _stub_bars(now)
 
-        trader.process_strategy(strategy, now)
+        venue = trader.venue_for[strategy.name]
+        asyncio.run(strategy.run(venue))
 
         assert broker.submit_count == 1
         assert broker.positions.get("SPY", 0) > 0
@@ -257,61 +280,20 @@ class TestUnifiedTraderE2E(unittest.TestCase):
         trader, broker, mock_dh = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
         mock_dh.get_data.return_value = _stub_bars(now)
+        venue = trader.venue_for[strategy.name]
 
-        trader.process_strategy(strategy, now)  # entry
+        asyncio.run(strategy.run(venue))  # entry
         assert broker.positions.get("SPY", 0) > 0
 
         # Toggle the manage exit and advance to the next due bar minute.
         strategy.exit_on = True
         now2 = now + datetime.timedelta(minutes=1)
         mock_dh.get_data.return_value = _stub_bars(now2)
-        trader.process_strategy(strategy, now2)
+        asyncio.run(strategy.run(venue))  # exit pass
 
         assert broker.positions.get("SPY", 0) == 0  # broker-side closed
         pf = _fresh_portfolio(trader, now2 + datetime.timedelta(minutes=1))
         assert pf.open_positions("DummyStrategy_paper") == []
-
-
-class TestCadenceScheduling(unittest.TestCase):
-    """Verify the reshaped path schedules by per-subscription cadence + dedup."""
-
-    def test_same_closed_bar_dedup_skips_second_call(self) -> None:
-        """Two ticks within the same closed 1m bar only run the body once."""
-        strategy = DummyStrategy()
-        trader, _broker, mock_dh = _build_trader(strategy)
-        now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
-        with patch.object(strategy, "decide", wraps=strategy.decide) as spy:
-            trader.process_strategy(strategy, now)
-            trader.process_strategy(strategy, now + datetime.timedelta(seconds=30))
-        assert spy.call_count == 1  # no-op on the repeated bar
-
-    def test_new_closed_bar_runs_body_again(self) -> None:
-        """A tick on the next closed bar runs the author body again."""
-        strategy = DummyStrategy()
-        trader, _broker, mock_dh = _build_trader(strategy)
-        now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
-        with patch.object(strategy, "decide", wraps=strategy.decide) as spy:
-            trader.process_strategy(strategy, now)
-            trader.process_strategy(strategy, now + datetime.timedelta(minutes=1))
-        assert spy.call_count == 2
-
-    def test_manage_exit_fires_on_due_bar(self) -> None:
-        """A manage-pass exit is decided once the subscription cadence advances
-        even though the entry gate no longer produces an order (position open)."""
-        strategy = DummyStrategy()
-        trader, broker, mock_dh = _build_trader(strategy)
-        now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
-
-        trader.process_strategy(strategy, now)  # entry
-        assert broker.submit_count == 1
-
-        strategy.exit_on = True
-        trader.process_strategy(strategy, now + datetime.timedelta(minutes=1))
-        assert broker.submit_count == 2  # the exit order reached the broker
-        assert broker.positions.get("SPY", 0) == 0
 
 
 if __name__ == "__main__":

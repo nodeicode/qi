@@ -1,12 +1,13 @@
 """
 Tests for UnifiedTrader._apply_config_update — live config reconciliation.
 
-Covers:
-  - Config-removed strategy is dropped from self.strategies and self.engines
-  - Config-added strategy is wired into all state dicts (engines / caches / positions)
+Covers (worker-orchestrator surface):
+  - Config-removed strategy is dropped from self.strategies, its venue binding
+    and its running worker are torn down
+  - Config-added strategy is wired into strategies / venue bindings and its
+    worker is started
   - Override-changed strategy is mutated in place (same instance kept)
-  - Stale scheduling timestamps cleared on add (re-enabled strategy not skipped)
-  - Active positions of a removed strategy are preserved
+  - Remove→re-add starts a fresh worker (no stale run state reused)
   - Base-name extraction is exact (rsplit on "_") — strategies whose base
     is not in the new config are removed, even when another base shares a prefix
   - Removal decision uses raw config, not load_strategies success — a transient
@@ -20,7 +21,7 @@ Covers:
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 # Alpaca is stubbed per-test by the autouse fixture in quant/tests/live/conftest.py.
@@ -33,22 +34,15 @@ from quant.utils.strategy_config import BaseStrategyConfig
 
 @dataclass
 class _StratConfig(BaseStrategyConfig):
-    INTERVAL: str = "1m"
-    MANAGE_INTERVAL: str = "1m"
     PRE_LOAD_DAYS: int = 1
-    OPTION_INTERVAL: str = "1m"
     INITIAL_CAPITAL: float = 1000.0
-    CAPITAL_PER_TRADE: float = 0.10
     MAX_CONCURRENT_POSITIONS: int = 1
     STOP_LOSS_PERCENT: float = 0.05
     TAKE_PROFIT_PERCENT: float = 0.10
-    BREAKEVEN_PROFIT_PERCENT: float = 0.05
     USE_TRAIL_LOSS: bool = False
     MAX_HOLDING_MINUTES: int = 60
     MIN_SIGNAL_CONFIDENCE: float = 0.5
-    MAX_DAY_TRADES: int = 10
     BASE_SLIPPAGE_FACTOR: float = 0.01
-    TICKERS: list = field(default_factory=lambda: ["SPY"])
 
 
 def _make_strategy(full_name: str, *, client: str = "paper") -> MagicMock:
@@ -64,7 +58,9 @@ def _make_trader(initial_strategies):
     """Construct a UnifiedTrader with all external deps mocked.
 
     Returns the trader instance with `initial_strategies` already wired into
-    self.strategies, self.engines, and the state dicts (mirroring __init__).
+    self.strategies and the venue bindings (mirroring __init__). Worker
+    start/stop are mocked so config reconciliation is asserted as pure
+    orchestration (no live threads).
     """
     with (
         patch("quant.live.trader.AlpacaDataHandler") as mock_dh_cls,
@@ -78,6 +74,10 @@ def _make_trader(initial_strategies):
         from quant.live.trader import UnifiedTrader
 
         trader = UnifiedTrader()
+    # Config reconciliation is pure orchestration in these tests — worker
+    # threads are not spawned; start/stop are recorded as mock calls instead.
+    trader._start_worker = MagicMock()  # type: ignore[assignment]
+    trader._stop_worker = MagicMock()  # type: ignore[assignment]
     return trader
 
 
@@ -96,7 +96,7 @@ class TestRemoved:
             trader._apply_config_update({"strategies": []})
 
         assert trader.strategies == []
-        assert "foo_paper" not in trader.engines
+        trader._stop_worker.assert_called_once_with("foo_paper")
 
     def test_removed_strategy_leaves_no_venue_bookkeeping(self) -> None:
         s = _make_strategy("foo_paper")
@@ -106,10 +106,10 @@ class TestRemoved:
             trader._apply_config_update({"strategies": []})
 
         # Positions live on the broker; the trader keeps no removed-strategy
-        # bookkeeping (no mirror dict / venue binding remains).
+        # bookkeeping (no strategy / venue binding / worker remains).
         assert trader.strategies == []
-        assert "foo_paper" not in trader.engines
         assert "foo_paper" not in trader.venue_for
+        trader._stop_worker.assert_called_once_with("foo_paper")
 
 
 class TestAdded:
@@ -130,28 +130,28 @@ class TestAdded:
             trader._apply_config_update(new_config)
 
         assert "bar_paper" in {s.name for s in trader.strategies}
-        assert "bar_paper" in trader.engines
-        assert "bar_paper" in trader.venue_for  # bound to a venue for dispatch
+        assert "bar_paper" in trader.venue_for  # bound to a venue for its run
+        trader._start_worker.assert_called_once_with("bar_paper")
 
-    def test_re_added_strategy_gets_fresh_engine(self) -> None:
-        """A strategy that is removed then re-added must receive a fresh engine,
-        not the stale one from its previous run."""
+    def test_re_added_strategy_gets_fresh_worker(self) -> None:
+        """A strategy that is removed then re-added must get a freshly started
+        worker, never a reuse of its previous run state."""
         s = _make_strategy("foo_paper")
         trader = _make_trader([s])
-        old_engine_id = id(trader.engines["foo_paper"])
 
-        # Step 1 — remove.
+        # Step 1 — remove (worker torn down).
         with patch("quant.live.trader.load_strategies", return_value=[]):
             trader._apply_config_update({"strategies": []})
-        assert "foo_paper" not in trader.engines
+        trader._stop_worker.assert_called_once_with("foo_paper")
+        assert "foo_paper" not in trader.venue_for
 
-        # Step 2 — re-add.
+        # Step 2 — re-add (fresh worker + venue binding).
         new_instance = _make_strategy("foo_paper")
         with patch("quant.live.trader.load_strategies", return_value=[new_instance]):
             trader._apply_config_update({"strategies": [{"name": "foo", "config": {}}]})
 
-        assert "foo_paper" in trader.engines
-        assert id(trader.engines["foo_paper"]) != old_engine_id
+        assert "foo_paper" in trader.venue_for
+        trader._start_worker.assert_called_once_with("foo_paper")
 
 
 class TestOverrides:
@@ -235,7 +235,7 @@ class TestExactBaseMatch:
             trader._apply_config_update(new_config)
 
         assert "ml_tech_range_paper" not in {x.name for x in trader.strategies}
-        assert "ml_tech_range_paper" not in trader.engines
+        trader._stop_worker.assert_called_once_with("ml_tech_range_paper")
 
 
 # ===========================================================================
@@ -258,7 +258,7 @@ class TestRobustness:
             trader._apply_config_update({"strategies": [{"name": "foo", "config": {}}]})
 
         assert "foo_paper" in {x.name for x in trader.strategies}
-        assert "foo_paper" in trader.engines
+        trader._stop_worker.assert_not_called()
 
     def test_malformed_config_entries_ignored(self) -> None:
         s = _make_strategy("foo_paper")
@@ -321,9 +321,6 @@ class TestRobustness:
 
         s = _make_strategy("foo_paper")
         trader = _make_trader([s])
-        # TradingEngine validates strategy configs during trader construction.
-        # Install the deliberately non-BaseStrategyConfig test double only
-        # after that setup has completed.
         trader.strategies[0].config = _StrictConfig()
 
         with (
@@ -364,8 +361,8 @@ class TestRobustness:
         names = {s.name for s in trader.strategies}
         assert "old_paper" not in names
         assert "new_paper" in names
-        assert "old_paper" not in trader.engines
-        assert "new_paper" in trader.engines
+        trader._stop_worker.assert_called_once_with("old_paper")
+        trader._start_worker.assert_called_once_with("new_paper")
         assert "new_paper" in trader.venue_for
         assert "old_paper" not in trader.venue_for
 
@@ -387,8 +384,8 @@ class TestRobustness:
             "stale client instance must be removed"
         )
         assert "quant_range_1d_paper" in names, "new client instance must be added"
-        assert "quant_range_1d_paper2" not in trader.engines
-        assert "quant_range_1d_paper" in trader.engines
+        trader._stop_worker.assert_called_once_with("quant_range_1d_paper2")
+        trader._start_worker.assert_called_once_with("quant_range_1d_paper")
 
     def test_executor_not_a_persistent_attribute(self) -> None:
         """Per-tick executor replaced the persistent self.executor.
@@ -422,7 +419,7 @@ class TestRobustness:
             trader._apply_config_update(new_config)
 
         assert "foo_paper" in {x.name for x in trader.strategies}
-        assert "foo_paper" in trader.engines
+        trader._stop_worker.assert_not_called()
         assert "no valid strategy entries" in caplog.text
 
     def test_null_config_override_treated_as_empty(self) -> None:
@@ -464,14 +461,14 @@ class TestRobustness:
 
 
 # ===========================================================================
-# Line 249 — continue when strategy has no 'config' attribute
+# A kept strategy with no 'config' attribute
 # ===========================================================================
 
 
 class TestKeptStrategyWithoutConfig:
     def test_no_config_attr_skips_override_silently(self) -> None:
-        """When a kept strategy has no 'config' attribute, line 249's
-        `continue` is hit and no AttributeError is raised."""
+        """When a kept strategy has no 'config' attribute, the override pass
+        continues and no AttributeError is raised."""
         s = _make_strategy("foo_paper")
         trader = _make_trader([s])
 
@@ -486,5 +483,5 @@ class TestKeptStrategyWithoutConfig:
         with patch("quant.live.trader.load_strategies", return_value=[s_no_config]):
             trader._apply_config_update(new_config)
 
-        # No error — the continue at line 249 was hit; object still has no config
+        # No error — the continue was hit; object still has no config
         assert not hasattr(s_no_config, "config")

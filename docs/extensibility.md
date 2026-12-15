@@ -3,7 +3,7 @@
 Qi is extended through protocol seams, not forks. Everything below runs against
 the installed SDK. The convention for each recipe: **author (B)** replaces a
 port (strategy / data source / venue / execution client) or builds on a primitive
-(observability); the engine and the accounting spine stay untouched.
+(observability); the decision pipeline and the accounting spine stay untouched.
 
 The listed `uv run python - <<'PY'` blocks are standalone and keyless (synthetic
 bars, no AWS). Each has been run against this tree.
@@ -26,33 +26,55 @@ from quant.strategies.example_equity.strategy import ExampleEquityConfig
 
 ## 1. Add a strategy
 
-A strategy is one class (protocol) + one registry line. Nothing else changes.
+A strategy is one class (``StrategyBase``: ``fetch`` + ``decide``) + one
+registry line. Nothing else changes.
 
 ```bash
 uv run python - <<'PY'
+import pandas as pd
+
 from quant.backtest.backtester import Backtester
+from quant.core import Delivered, StrategyBase
 from quant.data import SyntheticDataHandler, Subscription, Datatype
 from quant.instruments import EquityInstrument
 from quant.order import make_order
-from quant.strategies.base import Strategy
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 from quant.strategies import STRATEGY_REGISTRY
 
-class MyStrategy(Strategy):
+class MyStrategy(StrategyBase):
     name = "my_strategy"
     venue = "backtest"
     instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
-    subscriptions = [Subscription(instrument=instruments[0], datatype=Datatype.BARS, cadence="1d")]
+
     def __init__(self, config):
         self.config = config
         super().__init__()
-    def decide(self, events, portfolio):
-        # One author body: evaluate entries and exits from the closed bars
-        # and the injected read-only portfolio; return typed Order items.
-        bars = events.bars("SPY")
-        if bars.empty:
+        # The bars the fetch reads: the backtester preloads this subscription.
+        self.subscriptions = [
+            Subscription(self.config.instruments[0], Datatype.BARS, "1d")
+        ]
+
+    async def fetch(self, venue, *, stop=None, run_start=None):
+        # Data entry: read the venue-served bar index once, then pull a
+        # trailing window per bar-open stamp and yield one Delivered frame
+        # per decision. The venue trims every read to the bars it holds.
+        sub = self.subscriptions[0]
+        grid = venue.get_data(sub, "2000-01-01", "2030-12-31")
+        if grid is None or grid.empty:
+            return
+        at_least = pd.Timestamp(run_start) if run_start is not None else grid.index.min()
+        for ts in grid.sort_index().index:
+            if ts < at_least:
+                continue
+            window = venue.get_data(sub, ts - pd.Timedelta(days=5), ts)
+            yield Delivered(window, ts, "1d")
+
+    def decide(self, data, portfolio):
+        # One author body: evaluate entries and exits from the delivered
+        # window and the injected read-only portfolio; return typed Orders.
+        if data.empty:
             return []
-        close = float(bars["Close"].iloc[-1])
+        close = float(data["Close"].iloc[-1])
         if not portfolio.open_positions(self.name):
             qty = 100.0  # fixed size for the recipe; size from contract facts in real strategies
             return [make_order(self.instruments[0], "BUY", qty, strategy=self.name)]
@@ -61,10 +83,12 @@ class MyStrategy(Strategy):
 STRATEGY_REGISTRY["my_strategy"] = MyStrategy   # one registry line
 
 cfg = ExampleEquityConfig()
-bt = Backtester(cfg, MyStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
-                data_handler=SyntheticDataHandler())
+bt = Backtester(
+    cfg, MyStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
+    data_handler=SyntheticDataHandler(),
+)
 trades = bt.run_backtest()
-print("trade-log rows:", len(trades))            # 1 (entered, held, forced close)
+print("trade-log rows:", len(trades))            # 1 — entered at the first bar
 PY
 ```
 
@@ -77,12 +101,12 @@ with no fork.
 
 Implement the subscription-based `DataSourceProtocol` (`get_data(subscription,
 start, end) -> DataFrame`) and hand it to the backtester (or a venue); the
-engine stays deterministic as long as bars are adjusted + bar-driven.
+pipeline stays deterministic as long as bars are adjusted + bar-driven.
 
 ```bash
 uv run python - <<'PY'
 from quant.venue.base import DataSourceProtocol
-from quant.data import SyntheticDataHandler, Subscription
+from quant.data import Datatype, SyntheticDataHandler, Subscription
 from quant.instruments import EquityInstrument
 
 src = SyntheticDataHandler()
@@ -95,55 +119,137 @@ print("rows:", len(df))
 PY
 ```
 
-Weave it into a venue and an engine the same way the reference backtest does:
+Feed it to the same runner the reference backtest uses:
 `Backtester(..., data_handler=your_source)` and attach it as a venue's
 `data_source`.
 
-## 2b. Add a custom schedule (replaceable DetermineDue body)
+## 2b. Add a custom schedule (own the cadence in `fetch`)
 
-Declare a pure scheduling rule on the strategy config's `node_bodies` map; the
-engine wraps it into the pinned `DetermineDue` node contract. The rule is a pure
-function of (declared subscriptions, now, venue calendar, last-delivered
-state) — it may implement any uneven/non-calendar schedule but stays bar-driven
-(no data fetches, no wall-clock reads):
+There is no scheduling node to replace: the `fetch` generator the strategy
+writes **is** the schedule. It walks the venue-served bar index and yields one
+`Delivered` frame at whatever instants it chooses — uneven, weekly, or
+non-calendar cadences are all just loop conditions. Producers still own
+timing (no wall-clock reads, no intra-fetch data fetches beyond lookback
+windows), and the venue session gate still bounds the run:
 
 ```bash
 uv run python - <<'PY'
-from quant.core.engine import TradingEngine
-from quant.utils.strategy_config import BaseStrategyConfig
+import pandas as pd
 
-class SessionMarks:
-    """Due at every 30-minute mark (uneven, non-calendar schedule)."""
-    def due(self, subscriptions, now, venue, last_delivered):
-        del venue, last_delivered
-        if now.minute % 30 == 0:
-            return list(subscriptions)
+from quant.backtest.backtester import Backtester
+from quant.core import Delivered, StrategyBase
+from quant.data import SyntheticDataHandler, Subscription, Datatype
+from quant.instruments import EquityInstrument
+from quant.strategies.example_equity.strategy import ExampleEquityConfig
+
+class ThrottledStrategy(StrategyBase):
+    """One decision every three closed bars — an uneven, non-calendar cadence."""
+
+    name = "throttled"
+    venue = "backtest"
+    instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
+
+    def __init__(self, config):
+        self.config = config
+        super().__init__()
+        self.subscriptions = [
+            Subscription(self.config.instruments[0], Datatype.BARS, "1d")
+        ]
+
+    async def fetch(self, venue, *, stop=None, run_start=None):
+        sub = self.subscriptions[0]
+        grid = venue.get_data(sub, "2000-01-01", "2030-12-31")
+        if grid is None or grid.empty:
+            return
+        at_least = pd.Timestamp(run_start) if run_start is not None else grid.index.min()
+        seen = 0
+        for ts in grid.sort_index().index:
+            if ts < at_least:
+                continue
+            seen += 1
+            if seen % 3 != 0:
+                continue                 # one decision per three closed bars
+            window = venue.get_data(sub, ts - pd.Timedelta(days=10), ts)
+            yield Delivered(window, ts, "1d")
+
+    def decide(self, data, portfolio):
+        return []                        # the recipe is about the schedule, not the trades
+
+cfg = ExampleEquityConfig()
+bt = Backtester(
+    cfg, ThrottledStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
+    data_handler=SyntheticDataHandler(),
+)
+bt.run_backtest()
+print("decisions over the window:", len(bt.strategy.records))  # 21
+PY
+```
+
+## 2c. Add a custom frame (non-bar data through `fetch`)
+
+Non-bar data — a sentiment feed, an economic calendar, an account snapshot —
+rides the same seam: ``fetch`` shapes the payloads and wraps bars plus extras
+in the one ``Delivered`` frame ``decide`` reads. The same frame shape runs
+backtest and live identically:
+
+```bash
+uv run python - <<'PY'
+import pandas as pd
+
+from quant.backtest.backtester import Backtester
+from quant.core import Delivered, StrategyBase
+from quant.data import SyntheticDataHandler, Subscription, Datatype
+from quant.instruments import EquityInstrument
+from quant.order import make_order
+from quant.strategies.example_equity.strategy import ExampleEquityConfig
+
+class SentimentStrategy(StrategyBase):
+    """Delivers bars plus a hand-built sentiment value per decision."""
+
+    name = "sentiment"
+    venue = "backtest"
+    instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
+
+    def __init__(self, config):
+        self.config = config
+        super().__init__()
+        self.subscriptions = [
+            Subscription(self.config.instruments[0], Datatype.BARS, "1d")
+        ]
+
+    async def fetch(self, venue, *, stop=None, run_start=None):
+        sub = self.subscriptions[0]
+        grid = venue.get_data(sub, "2000-01-01", "2030-12-31")
+        if grid is None or grid.empty:
+            return
+        at_least = pd.Timestamp(run_start) if run_start is not None else grid.index.min()
+        for ts in grid.sort_index().index:
+            if ts < at_least:
+                continue
+            bars = venue.get_data(sub, ts - pd.Timedelta(days=10), ts)
+            # A non-bar payload shaped by the author, delivered next to the bars.
+            sentiment = (
+                float(bars["Close"].mean() / bars["Close"].iloc[0])
+                if len(bars) > 1 else 1.0
+            )
+            yield Delivered({"bars": bars, "sentiment": sentiment}, ts, "1d")
+
+    def decide(self, data, portfolio):
+        if data["bars"].empty:
+            return []
+        if data["sentiment"] >= 1.02 and not portfolio.open_positions(self.name):
+            return [make_order(self.instruments[0], "BUY", 1.0, strategy=self.name)]
         return []
 
-strategy.config = BaseStrategyConfig(
-    ..., node_bodies={"DetermineDue": SessionMarks()},
+cfg = ExampleEquityConfig()
+bt = Backtester(
+    cfg, SentimentStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
+    data_handler=SyntheticDataHandler(),
 )
-engine = TradingEngine(strategy, data_handler=...)
-# GateBySession stays pinned — the venue session gate still bounds the run.
+trades = bt.run_backtest()
+print("sentiment-gated entries:", len(trades))   # 1
+PY
 ```
-
-## 2c. Add a data adapter (non-subscription data seam)
-
-Contribute data that is not bar-subscription shaped — a sentiment feed,
-economic calendar, or account snapshot — to the typed `Events` surface via a
-config-declared adapter (the ServeData→ShapeEvents seam):
-
-```python
-class SentimentAdapter:
-    def adapt(self, events, portfolio) -> dict[str, pd.DataFrame]:
-        del events, portfolio
-        return {"sentiment": frame}   # readable via events.data("sentiment")
-
-strategy.config = BaseStrategyConfig(..., data_adapters=[SentimentAdapter()])
-```
-
-The same adapter body runs backtest and live and replays identically (it is a
-pure body of its node inputs).
 
 ## 3. Add a venue
 
@@ -176,8 +282,8 @@ PY
 
 Execution is the one parity-sensitive seam. In backtest, fills are simulated
 by the backtest venue's execution client (`BacktestExecutionClient` in
-`quant/venue/backtest.py`) — the single fill engine the shared
-`process_strategy` loop dispatches to. A custom execution flavor subclasses
+`quant/venue/backtest.py`) — the single fill engine `StrategyBase.run`'s
+submit path dispatches to. A custom execution flavor subclasses
 it (or provides its own `submit(order) -> Fill | None`) and wires into a
 `BacktestVenue`:
 
@@ -245,13 +351,13 @@ PY
 
 `SpanName` is the closed key set — producers and consumers share it, so your
 monitor reads the exact rows backtest and live produce (age ∥ duration kept
-distinct). No engine modification needed.
+distinct). No pipeline modification needed.
 
 ## Where each seam lives
 
 | Seam | Contract | Reference |
 |---|---|---|
-| Strategy | `StrategyProtocol` + one registry / entry-point line | `quant.strategies` |
+| Strategy | `StrategyBase` (`fetch`/`decide`/`run`) + one registry / entry-point line | `quant.core` |
 | Data source | `DataSourceProtocol` | `quant.venue.base` |
 | Venue | `Venue` / `BaseVenue`, registered by name | `quant.venue` |
 | Execution client | `submit(order) -> Fill`; backtest fills simulated in `quant.venue.backtest`, live fills reconciled in `quant.venue.live` | `quant.venue` |

@@ -1,9 +1,9 @@
 """
-BacktestDataHandler — adapter exposing the engine's data-handler interface
+BacktestDataHandler — adapter serving the subscription-keyed data surface
 ==========================================================================
 
-The engine's data-handler seam is subscription-based: ``process_strategy``
-serves each declared ``(instrument, datatype, cadence)`` subscription through
+The strategy-read seam is subscription-based: a fetch reads each
+``(instrument, datatype, cadence)`` subscription through
 ``get_data(subscription, start, end)``. The live trader plugs in the broker's
 ``AlpacaDataHandler``; the backtester plugs in this class, which wraps the
 pre-loaded ``df_signals`` / ``df_manage`` DataFrames and returns

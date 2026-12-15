@@ -244,3 +244,52 @@ def test_backtester_resolves_backtest_venue_with_wiring() -> None:
     )
     assert isinstance(bt._venue, BacktestVenue)
     assert bt.venue == "backtest"
+
+
+def test_data_source_registry_dispatches_by_datatype() -> None:
+    """Bars reads dispatch to the registered bars source; other datatype
+    sources attach side by side via ``add_data_source`` and never steal bars."""
+    from quant.data import Datatype, Subscription
+    from quant.instruments import EquityInstrument
+
+    class _Bars:
+        def get_data(self, subscription, start, end, **kw):
+            return pd.DataFrame(
+                {
+                    "Open": [1.0],
+                    "High": [2.0],
+                    "Low": [0.5],
+                    "Close": [1.5],
+                    "Volume": [1],
+                }
+            )
+
+    class _Quotes:
+        def get_data(self, subscription, start, end, **kw):
+            return "quoted"
+
+    venue = BaseVenue()
+    venue.data_source = _Bars()  # attach-after construction pattern
+    venue.add_data_source("quote", _Quotes())  # a second datatype, side by side
+
+    sub = Subscription(EquityInstrument("SPY", venue="backtest"), Datatype.BARS, "1d")
+    out = venue.get_data(sub, "2024-01-01", "2024-01-02")
+    assert list(out.columns) == ["Open", "High", "Low", "Close", "Volume"]
+    assert venue._data_sources["quote"] is not None  # quote root still registered
+
+    venue.data_source = None
+    with pytest.raises(ValueError, match="no data source for datatype 'bars'"):
+        venue.get_data(sub, "2024-01-01", "2024-01-02")
+
+
+def test_get_data_raises_without_a_source() -> None:
+    """A read with no source for the datatype fails loudly — a missing data
+    root is a wiring bug, never a silently empty frame."""
+    from quant.data import Datatype, Subscription
+    from quant.instruments import EquityInstrument
+
+    venue = BaseVenue()
+    sub = Subscription(EquityInstrument("SPY", venue="backtest"), Datatype.BARS, "1d")
+    with pytest.raises(ValueError, match="no data source for datatype 'bars'"):
+        venue.get_data(sub, "2024-01-01", "2024-01-02")
+    assert venue.data_source is None

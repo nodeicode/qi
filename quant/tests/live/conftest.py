@@ -43,18 +43,25 @@ def mock_monitor(request: pytest.FixtureRequest):
     ``UnifiedTrader`` wires the optional emit hook by default (``MONITOR=1``);
     the queue consumer (sidecar) is a developer-built extension, and the
     public tree no longer ships one.  ``emit`` is a ``MagicMock`` that
-    records events for assertions, and the trader still wires
-    ``_monitor_emit`` into ``TradingEngine`` as in prod.
+    records events for assertions, and the trader wires ``_monitor_emit``
+    into each running strategy as in prod.
 
-    ``tests/unit/test_monitor_emit.py`` exercises the real emit module and is
-    excluded from this stub.
+    The log bridge install is stubbed with a truthy mock as well, so trader
+    tests never build a real OpenTelemetry logs provider (and its background
+    export thread). ``tests/live/unit/test_monitor_emit.py`` and
+    ``test_monitor_logs.py`` exercise the real modules and are excluded from
+    both stubs.
     """
-    if request.module.__name__.endswith("test_monitor_emit"):
+    if request.module.__name__.endswith(("test_monitor_emit", "test_monitor_logs")):
         yield None
         return
 
     mock_emit = MagicMock(name="monitor_emit")
-    with patch("quant.live.monitor.emit.emit", mock_emit):
+    mock_log_install = MagicMock(name="log_bridge_install", return_value=True)
+    with (
+        patch("quant.live.monitor.emit.emit", mock_emit),
+        patch("quant.live.monitor.logs.install", mock_log_install),
+    ):
         # Attach for unittest.TestCase methods that cannot take fixtures.
         request.node.monitor_emit = mock_emit
         yield mock_emit
@@ -131,3 +138,11 @@ def pytest_sessionfinish(session, exitstatus) -> None:
             with contextlib.suppress(Exception):
                 handler.close()
             logger.removeHandler(handler)
+
+    # Also stop any OpenTelemetry logs provider a test built directly, so its
+    # background batch-export thread cannot outlive the session and fire on
+    # closed I/O after pytest has returned.
+    with contextlib.suppress(Exception):
+        import quant.live.monitor.logs as monitor_logs
+
+        monitor_logs.reset()

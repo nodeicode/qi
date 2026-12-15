@@ -1,11 +1,11 @@
 """Auxiliary executable for the two-process determinism test.
 
 Runs the offline equity backtest once and prints a canonical JSON fingerprint
-(trades + equity curve + the engine's decision transcript). The decision
-transcript is the deterministic (event stream + author body + venue) record the
-reshaped ``TradingEngine`` writes; ``test_determinism_two_process.py`` launches
-this file in two *separate interpreter processes* and asserts identical output —
-proving the decision sequence depends only on its inputs, not on process state
+(trades + equity curve + the strategy's per-frame decision records). The
+records are the deterministic (fetch + author body + venue) artifact the
+strategy run writes; ``test_determinism_two_process.py`` launches this file in
+two *separate interpreter processes* and asserts identical output — proving
+the decision sequence depends only on its inputs, not on process state
 (random seeds, env, iteration order, wall clock).
 
 Run directly: ``python quant/tests/backtest/_replay_runner.py``
@@ -50,7 +50,7 @@ def run_once() -> dict:
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()
-    transcript = bt.engine.transcript
+    transcript = bt.records
 
     def _iso(v) -> str:
         return pd.Timestamp(v).isoformat()

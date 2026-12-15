@@ -1,11 +1,12 @@
-"""Venue is the order seam (spec `strategy-authoring` / `execution`).
+"""Venue is the order seam.
 
 Verifies the order flow: the author body builds typed ``Order`` objects
-through ``make_order(instrument, …)``, the engine submits them to the declared
-venue's execution client, and the venue's reported fills feed the Portfolio
-the strategy reads. The strategy surface holds only the venue declaration and
-typed seams — no broker SDK is reachable. Covers the backtest execution
-client's market/limit fill semantics and the no-fill (``None``) paths.
+through ``make_order(instrument, …)``, the strategy submits them to the
+declared venue's execution client, and the venue's reported fills feed the
+Portfolio the strategy reads. The strategy surface holds only the venue
+declaration and typed seams — no broker SDK is reachable. Covers the backtest
+execution client's market/limit fill semantics and the no-fill (``None``)
+paths.
 """
 
 from __future__ import annotations
@@ -19,12 +20,11 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from quant.core.engine import TradingEngine
+from quant.core import StrategyBase
 from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Side
-from quant.strategies.base import Strategy
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
 
@@ -32,8 +32,8 @@ _ES = FutureInstrument(symbol="ES", venue="backtest", multiplier=50.0, margin=12
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
-class OrderStrategy(Strategy):
-    """Declares a venue and builds its orders via ``make_order(instrument, …)``."""
+class OrderStrategy(StrategyBase):
+    """Declares a venue, builds its orders, and runs no data-driven loop."""
 
     name = "order_strategy"
     venue = "backtest"
@@ -58,26 +58,33 @@ class OrderStrategy(Strategy):
         venue="backtest",
     )
 
-    def decide(self, events, portfolio) -> list:
-        # No events/portfolio reading here: the body simply decides to act.
+    async def fetch(self, venue, *, stop=None, run_start=None):
+        """No data-driven loop in this file: yields nothing (async generator)."""
+        return
+        yield  # pragma: no cover - marks this as a generator
+
+    def decide(self, data: object, portfolio: object) -> list:
+        # No data/portfolio reading here: the body simply decides to act.
         return [make_order(_ES, "BUY", 8, strategy=self.name)]
 
 
-class _FakeDataHandler:
-    """Enough of the data-handler surface for construction (never fetched)."""
+def _submit_all(venue, decisions: list) -> list:
+    """Submit each decision to the venue's execution client, one fill each.
 
-    def get_data(self, *args, **kwargs):
-        return None
-
-
-def _engine() -> TradingEngine:
-    return TradingEngine(OrderStrategy(), data_handler=_FakeDataHandler())
+    Mirrors the strategy run's submission seam: every typed order is passed
+    through to ``execution_client.submit`` verbatim and the reported fills are
+    collected in order (``None`` for a rejected order).
+    """
+    client = getattr(venue, "execution_client", None)
+    if client is None:
+        return [None] * len(decisions)
+    return [client.submit(item, now=None, cadence=None) for item in decisions]
 
 
 def _spy_client(submitted: list[Order]):
     """A minimal execution client that captures submitted orders.
 
-    Accepts (and ignores) the shared-loop ``now``/``cadence`` kwargs the engine
+    Accepts (and ignores) the submission ``now``/``cadence`` kwargs
     passes through the typed-order seam.
     """
     return type(
@@ -106,9 +113,8 @@ class TestOrderReachesVenue:
 
         submitted: list[Order] = []
         venue = BacktestVenue(execution_client=_spy_client(submitted))
-        engine = _engine()
 
-        engine.submit_decisions(venue, decisions)
+        _submit_all(venue, decisions)
 
         assert len(submitted) == 1
         assert submitted[0].side is Side.BUY
@@ -116,7 +122,7 @@ class TestOrderReachesVenue:
         assert submitted[0].instrument is _ES
         assert submitted[0].strategy == "order_strategy"
 
-    def test_engine_reports_one_fill_per_order(self) -> None:
+    def test_submission_reports_one_fill_per_order(self) -> None:
         strategy = OrderStrategy()
         submissions: list[Order] = []
 
@@ -125,7 +131,7 @@ class TestOrderReachesVenue:
                 submissions.append(order)
                 return None  # a rejected order still consumes the submit slot
 
-        fills = _engine().submit_decisions(
+        fills = _submit_all(
             BacktestVenue(execution_client=_Client()), strategy.decide([], None)
         )
         assert len(fills) == 1 and fills[0] is None
@@ -145,7 +151,7 @@ class TestFillFeedsPortfolio:
         venue = BacktestVenue(execution_client=client)
         order = make_order(_ES, "BUY", 8, strategy="order_strategy")
 
-        fills = _engine().submit_decisions(venue, [order])
+        fills = _submit_all(venue, [order])
         assert len(fills) == 1 and fills[0] is not None
 
         pos = pf.position("backtest", "ES")
@@ -162,7 +168,7 @@ class TestFillFeedsPortfolio:
         )
         order = make_order(_SPY, "SELL", 10, strategy="order_strategy")
 
-        _engine().submit_decisions(BacktestVenue(execution_client=client), [order])
+        _submit_all(BacktestVenue(execution_client=client), [order])
         pos = pf.position("backtest", "SPY")
         assert pos is not None and pos.direction == -1 and pos.qty == 10
 
@@ -188,9 +194,9 @@ def test_strategy_surface_ships_no_broker_import() -> None:
     # strategy declares a venue id and typed seams, never a client import.
     from pathlib import Path
 
-    from quant.strategies import base
+    from quant.core import strategy as strategy_surface
 
-    source = Path(base.__file__).read_text(encoding="utf-8")
+    source = Path(strategy_surface.__file__).read_text(encoding="utf-8")
     assert "import alpaca" not in source
     assert "TradingClient" not in source
     assert "# layering-ok" not in source  # no sanctioned sideways import either
@@ -552,15 +558,15 @@ class TestFillLedger:
     def test_exit_order_submitted_verbatim(self) -> None:
         """An author-built opposite-side order is submitted unchanged.
 
-        The decision surface is orders only: the engine no longer translates a
-        separate exit type, so the author's closing order must reach the venue
-        with the exact side/qty/instrument it specifies.
+        The decision surface is orders only: no separate exit type is
+        translated, so the author's closing order must reach the venue with
+        the exact side/qty/instrument it specifies.
         """
         submissions: list[Order] = []
         venue = BacktestVenue(execution_client=_spy_client(submissions))
         built = make_order(_ES, Side.SELL, 1, strategy="order_strategy", tag="exit")
 
-        _engine().submit_decisions(venue, [built])
+        _submit_all(venue, [built])
 
         assert len(submissions) == 1
         sub = submissions[0]

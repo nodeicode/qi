@@ -12,12 +12,9 @@ running equity) and speaks two surfaces:
 
 * the typed-order seam — ``submit(order)`` simulates a fill from the closed
   bar's tradable price (limit-crossing rules), and
-* the engine-facing duck surface the shared ``process_strategy`` loop drives
-  (``should_run`` / ``record_run`` / ``data_end_dt`` /
-  ``get_precomputed_signal`` / ``enter`` / ``exit`` / lifecycle hooks, plus
-  ``force_close_remaining`` for end-of-run), so fills price on closed
-  tradable bars, honor the entry/exit timing rules, and record into the same
-  ledger that ``Backtester.compute_equity_curve`` /
+* the run-ledger surface fed by ``submit`` and the end-of-run ``force_close_remaining``,
+  so fills price on closed tradable bars, honor the entry/exit timing rules,
+  and record into the same ledger that ``Backtester.compute_equity_curve`` /
   ``calculate_performance_metrics`` read.
 """
 
