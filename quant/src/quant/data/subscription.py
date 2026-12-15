@@ -87,4 +87,3 @@ class Subscription:
             self.datatype,
             self.cadence,
         )
-
