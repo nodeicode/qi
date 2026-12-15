@@ -317,7 +317,7 @@ class StrategyBase:
             }
         )
 
-    def _emit_fill(self, fill: Fill, now: object) -> None:
+    def _emit_fill(self, fill: Fill, now: pd.Timestamp) -> None:
         """Stream one venue-reported fill to the monitor the instant it lands.
 
         A fill is rarer than a frame, so this per-fill event adds no work to
@@ -327,13 +327,16 @@ class StrategyBase:
         """
         if self._monitor_emit is None:
             return
+        record = _fill_record(fill)
+        if record is None:
+            return
         self._monitor_emit(
             {
                 # Framing keys land LAST so the fill row's own ``strategy``
                 # (stamped on the Fill by the venue client) can never overwrite
                 # the event's filtering tag — this row filters with the same
                 # logger-name tag as decision rows.
-                **_fill_record(fill),
+                **record,
                 "kind": "fill",
                 "strategy": self._log.name,
                 "now": _iso(now),
