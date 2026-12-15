@@ -9,20 +9,18 @@ gate → author body → submit typed ``Order`` s to the venue → append a
 deterministic decision record — and stream that record to the monitor the
 instant it is generated (a no-op without an emit hook).
 
-The delivery model is event-driven pub/sub owned by the data side:
+The delivery model is producer-driven, owned by the data side:
 
-* **Producer side** — the venue's settle machinery emits a ``Settled*`` item
-  the instant data closes (live) or replays the same settled sequence
-  deterministically (backtest). Producers own timing; there is no clock on the
-  consumer path.
-* **Consumer side** — ``fetch`` is an async generator that awaits the channels
-  it subscribed to and yields frames. The strategy never polls and never reads
-  a clock; it reacts.
+* **Producer side** — the venue's data source serves closed data on request;
+  backtest replays the same served sequence deterministically. Producers own
+  timing; there is no clock on the consumer path.
+* **Consumer side** — ``fetch`` is an async generator that reads windows
+  through the venue and yields frames. The strategy never polls and never
+  reads a clock; it reacts.
 
-The venue is the only object a strategy touches. Data is named naturally —
-``venue.subscribe(instrument, kind="bars", cadence=...)`` and
-``venue.get_data(instrument, start, end, cadence=...)`` — never as a ``Feed``
-identity. The ``Subscription`` key stays a data-layer internal.
+The venue is the only object a strategy touches. Data is read through the
+venue's data source via ``venue.get_data(subscription, start, end)`` — the
+one subscription-keyed read — never by reaching into a handler directly.
 
 Construction validates the declarative surface: callable ``fetch`` and
 ``decide`` (naming what is missing), a ``BaseStrategyConfig`` instance, and a
@@ -194,10 +192,10 @@ class StrategyBase:
     ) -> AsyncIterator[Delivered]:
         """Data entry: subscribe to the data channels and yield frames.
 
-        The strategy's async generator. It subscribes to whatever the strategy
-        wants via the venue (`venue.subscribe`) plus point reads
-        (`venue.get_data` / `venue.get_quote`), and yields one `Delivered`
-        frame per decision at whatever cadence/schedule the strategy chooses —
+        The strategy's async generator. It reads whatever windows it wants via
+        the venue's data source (`venue.get_data(subscription, start, end)`)
+        and yields one `Delivered` frame per decision at whatever
+        cadence/schedule the strategy chooses —
         explicitly NOT bar-driven unless the strategy opts in. A raising body
         aborts the run (there is no per-frame containment above the loop).
         Must be overridden; the base yields nothing and construction rejects
