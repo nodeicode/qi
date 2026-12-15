@@ -36,17 +36,22 @@ The live trader MUST obtain broker clients, served data, order placement, the po
 
 ### Requirement: Live trader gates the tick on the venue session
 
-The live trader MUST gate whether a strategy's tick runs on the session state of that strategy's venue (market open / entry window), using the venue session surface the decision engine also uses. It MUST NOT maintain a separate, venue-agnostic session tracker.
+The session gate MUST live in the pipeline, per frame: `StrategyBase._session_allows`
+gates each delivered frame on the venue's session calendar (`venue.is_open_at`),
+bypassed for daily-or-longer cadences that represent a whole trading session.
+There is no separate `MarketSchedule`; a frame with no cadence is allowed — its
+producer decided the timing.
 
 #### Scenario: Closed venue skips dispatch
-- **GIVEN** a strategy whose venue reports the market closed at `now`
-- **WHEN** the trader runs a tick at `now`
-- **THEN** the strategy is not dispatched until its venue reports open
+- **GIVEN** a venue whose session is closed
+- **WHEN** an intraday frame is delivered
+- **THEN** the frame is skipped and produces no decision record
 
 #### Scenario: Per-strategy venue session drives entry
-- **GIVEN** two strategies on venues with different trading windows
-- **WHEN** each runs at a time its own venue is open
-- **THEN** each strategy is dispatched according to its own venue's session
+- **GIVEN** a strategy whose venue answers `is_open_at`
+- **WHEN** a frame is delivered inside the session
+- **THEN** the frame dispatches and entries may run; the gate is the venue's
+  calendar, applied per frame, not a separate trader-side schedule
 
 ### Requirement: Live trader recovers state from the venue's account access
 
@@ -89,3 +94,66 @@ The live trader module MUST place framework imports at module level; a function-
 - **GIVEN** an import that exists to defer an optional dependency
 - **WHEN** the module is inspected
 - **THEN** the import is inline and carries a comment naming the deferred dependency
+
+### Requirement: One worker thread per strategy runs strategy.run
+
+The trader MUST supervise one `asyncio.run(strategy.run(venue, stop=...))` per
+strategy in its own daemon worker thread — the strategy's own `fetch` loop
+drives its cadence; there is no shared engine tick. Because a live `fetch`
+delivers the bars it can serve and returns when caught up (it MUST NOT replay
+the served history or block waiting for the next bar), the worker MUST
+re-invoke `run` until the stop event is set, with a bounded wait between passes
+so a caught-up tail cannot spin. A live `fetch` MUST start at the newest closed
+bar on a fresh boot and at a strategy-held watermark afterwards, so each pass
+picks up only newly closed bars and never decides the same bar twice. The
+supervisor loop only polls the config backend and sleeps; a worker that dies
+MUST log loudly and is not silently restarted.
+
+A venue id that cannot be constructed as a live venue MUST fail at boot with an
+actionable message naming the fix, never a bare constructor error.
+
+#### Scenario: Strategies drive themselves
+- **GIVEN** a trader with two strategies
+- **WHEN** it starts
+- **THEN** one worker thread per strategy runs `strategy.run(venue,
+  stop=...)`, re-invoking it until stopped, and stopping the trader sets each
+  worker's stop event and joins it
+
+#### Scenario: A live pass delivers only newly closed bars
+- **GIVEN** a live data source holding a long bar history
+- **WHEN** the strategy's `fetch` runs for the first time and again after a new
+  bar closes
+- **THEN** the first pass starts at the newest closed bar (not the history) and
+  the second pass delivers only bars past the watermark
+
+#### Scenario: A non-live venue id fails with an actionable message
+- **GIVEN** a strategy config declaring a venue id that is not a live venue
+- **WHEN** the trader builds its venues
+- **THEN** boot fails with a message naming the constraint and the fix, not a
+  bare constructor `TypeError`
+
+### Requirement: No supervisor heartbeat or supervisor telemetry
+
+The supervisor MUST emit no heartbeat and no telemetry of its own; each
+strategy's worker rows (spans + decision records) carry the monitor plane's
+view. The supervisor loop is a config poll and a sleep, nothing more.
+
+#### Scenario: The supervisor loop stays quiet
+- **GIVEN** a running supervisor with monitoring enabled
+- **WHEN** a loop cycle elapses
+- **THEN** no monitor event is emitted by the supervisor itself
+
+### Requirement: Strategy records and stdlib log lines ship to OpenTelemetry in real time
+
+Each strategy's per-frame decision record MUST be emitted the instant it is
+made, and stdlib log lines from the trader/strategy loggers MUST be bridged to
+OpenTelemetry log records via an in-repo logging handler attached at boot —
+both non-blocking (the SDK's batch processor drains on its own thread) and
+both no-ops without the `quant[otel]` extra. The metrics lane carries
+timings; the logs lane carries records.
+
+#### Scenario: A decision appears in logs immediately
+- **GIVEN** a live strategy with monitoring enabled
+- **WHEN** a frame is dispatched
+- **THEN** the decision record reaches the OpenTelemetry log lane at dispatch
+  time, and the trader's standard log lines reach the same lane

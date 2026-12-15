@@ -2,7 +2,11 @@
 
 ## Purpose
 
-The execution seam: the one interface (`ExecutorProtocol`) both environments implement, so the engine never touches broker specifics. Backtest simulates fills per asset class; live places and tracks real orders; both expose the same scheduling and position surface, and both implement the same per-asset-class contract so adding an asset class means adding one executor pair.
+The execution seam: the venue's execution client — the one `submit(order)`
+interface both environments implement — so the pipeline never touches broker
+specifics. Backtest simulates fills; live places and tracks real orders; both
+share the same typed-`Order` surface, so the pipeline is identical and only the
+fill source differs at the venue.
 
 ## Requirements
 
@@ -23,72 +27,78 @@ THEN the round-tripped order equals the original, and the venue/portfolio seams 
 The driver (backtester on the backtest root; trader on the live root) MUST
 resolve `config.venue` (a registered venue id) to a `Venue` instance wired
 with its `data_source` and `execution_client` (`quant/venue/base.py` +
-`quant/venue/_registry.py`), and pass that venue to `process_strategy`.
-Backtest resolves the backtest venue (deterministic fills); live resolves
-the registered live venue (broker-bound). An unknown venue id MUST fail
+`quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`.
+Backtest resolves the backtest venue (deterministic fills); live resolves the
+registered live venue (broker-bound). An unknown venue id MUST fail
 construction loudly.
 
 #### Scenario: Backtest resolves the backtest venue
-GIVEN a strategy declaring `venue="backtest"`
-WHEN the backtester constructs the run
-THEN it resolves the backtest venue (deterministic simulated fills) and passes it to `process_strategy`
+- **GIVEN** a strategy declaring `venue="backtest"`
+- **WHEN** the backtester constructs the run
+- **THEN** it resolves the backtest venue (deterministic simulated fills) and
+  drives `StrategyBase.run` with it
 
 #### Scenario: Live resolves the registered live venue
-GIVEN a strategy declaring a registered live venue id
-WHEN the trader constructs the run
-THEN it resolves that venue's execution client (broker-bound, gated) and passes it to `process_strategy`
+- **GIVEN** a strategy declaring a registered live venue id
+- **WHEN** the trader constructs the run
+- **THEN** it resolves that venue's execution client (broker-bound, gated) and
+  drives `StrategyBase.run` with the venue
 
 #### Scenario: Unknown venue id rejected
-GIVEN a strategy declaring a venue id that is not registered
-WHEN the driver resolves it
-THEN construction fails loudly with the available venue ids
+- **GIVEN** a strategy declaring a venue id that is not registered
+- **WHEN** the driver resolves it
+- **THEN** construction fails loudly with the available venue ids
 
 ### Requirement: Executor protocol contract
 
-The engine-centric `ExecutorProtocol` surface (`should_run`, `data_end_dt`,
-`get_precomputed_signal`, `enter`, `exit`, lifecycle hooks, `record_run`;
-`quant/core/protocols.py`) MUST be deleted. Backtest and live MUST each
-expose a venue execution client that accepts typed `Order`s and reports
-fills; scheduling comes from the strategy's declared subscriptions; the
-engine loop records the decision transcript.
+Orders MUST flow through the venue's execution client: `StrategyBase._submit`
+routes every returned typed `Order` to `venue.execution_client.submit(order,
+*, now=..., cadence=...)`, forwarding the delivery instant and cadence so the
+venue can clock/price a fill in tradable space — the fill clock is venue-owned
+in backtest and live. A venue without an execution client MUST report `None`
+(logged, never silently recorded as a fill). The backtest client simulates
+fills; the live client routes actual orders — the two differ only at this
+seam; the pipeline is decoupled from broker APIs.
 
 #### Scenario: Engine decoupled from broker APIs
-GIVEN engine decision code
-WHEN it needs scheduling, positions, or orders
-THEN it talks only to the venue (its execution client and data source) — never to a broker SDK directly
+- **GIVEN** a strategy run through a venue
+- **WHEN** orders are submitted
+- **THEN** the pipeline only ever talks to `venue.execution_client` — no
+  broker SDK type or executor object is injected separately
 
 #### Scenario: Both environments implement the protocol
-GIVEN the backtest venue and the live venue
-WHEN the execution-client methods are enumerated
-THEN both implement each one with environment-appropriate semantics over the typed-order contract
+- **GIVEN** a backtest execution client and a live execution client
+- **WHEN** each submits the same typed order
+- **THEN** both accept the same `Order` shape over `submit`, and only the fill
+  source (simulated vs broker) differs
 
 #### Scenario: Engine never sees an executor
-GIVEN the reshaped `process_strategy`
-WHEN a decision produces an order
-THEN the engine submits it to the venue's execution client — no `ExecutorProtocol` exists on the path
+- **GIVEN** a dispatched frame with returned orders
+- **WHEN** the pipeline submits them
+- **THEN** each order reaches the venue's execution client with the frame's
+  now/cadence, and the reported fill (or `None`) lands on the decision record
 
 ### Requirement: Backtest fills
 
 Backtest fills MUST be simulated inside the backtest venue's execution
-client (`quant/venue/backtest.py`), reshaping the machinery from
-`ExecutorRouter`/`EquityExecutor`/`BacktestExecContext`
-(`quant/backtest/executors/*`): fills price on closed tradable bars, honor
-entry/exit timing rules, are gated (entry window, direction, session), and
-record into the run ledger from which the equity curve and performance
-metrics (`Backtester.compute_equity_curve` /
-`calculate_performance_metrics`) are computed. At end of run the backtest
-venue MUST force-close any remaining open positions (replacing
-`ExecutorRouter.force_close_remaining`).
+client (`quant/venue/backtest.py`), the single backtest fill engine:
+fills price on closed tradable bars, honor entry/exit timing rules, are
+gated (entry window, direction, session), and record into the run ledger
+from which the equity curve and performance metrics
+(`Backtester.compute_equity_curve` / `calculate_performance_metrics`) are
+computed. At end of run the backtest venue MUST force-close any remaining
+open positions.
 
 #### Scenario: Fill prices in tradable space
-GIVEN a backtest order for a signal bar
-WHEN the fill is simulated
-THEN it prices on the tradable close of the closed signal bar while the author body ran on adjusted bars
+- **GIVEN** a backtest order for a signal bar
+- **WHEN** the fill is simulated
+- **THEN** it prices on the tradable close of the closed signal bar while the
+  author body ran on adjusted bars
 
 #### Scenario: Gated order not filled
-GIVEN an order outside the gate (entry window, direction, or session)
-WHEN submitted to the backtest venue
-THEN no fill is simulated and the decision transcript records the rejection
+- **GIVEN** an order outside the gate (entry window, direction, or session)
+- **WHEN** submitted to the backtest venue
+- **THEN** no fill is simulated and the decision record reports the rejection
 
 ### Requirement: Live orders through venue-bound clients
 
@@ -137,21 +147,23 @@ THEN the loop never inspects raw broker fields (`qty`, `filled_qty`,
 ### Requirement: Parity contract
 
 Backtest and live MUST agree on decision-relevant semantics: both run the
-identical transformed `process_strategy` path, interpret the same typed
-events and orders, and share the same position schema. Where fills
-legitimately differ (slippage, partial fills), the divergence MUST be
+identical `StrategyBase.run` over the same delivered frame stream, interpret
+the same typed events and orders, and share the same position schema. Where
+fills legitimately differ (slippage, partial fills), the divergence MUST be
 attributable to the venue's execution client, not to decisions, and
 observable (reported) rather than silent.
 
 #### Scenario: Divergence attributable to execution
-GIVEN the same strategy in backtest and live
-WHEN outcomes differ
-THEN the difference is explainable by the venue's fill simulation vs real order flow, and the monitor (when enabled) can surface it as execution-side, not decision-side
+- **GIVEN** a divergence between backtest and live outcomes
+- **WHEN** the parity test diagnoses it
+- **THEN** the divergence is attributed to the execution client's fills, not
+  to `StrategyBase.run`
 
 #### Scenario: Only the venue differs
-GIVEN the same strategy, config, and event stream
-WHEN processed in backtest and live
-THEN both drive the same body through the same entry point, and outcomes differ only by the venue's fills
+- **GIVEN** the same strategy driven by both venues
+- **WHEN** decisions are compared
+- **THEN** the decision records are identical up to the fills the venues price
+  differently, and the pipeline path itself differs nowhere else
 
 ### Requirement: Executor conformance for custom implementations
 
@@ -177,19 +189,20 @@ THEN it fails loudly rather than silently risking drift between research and pro
 defaulting to empty) as a passive channel for venue-defined structure (e.g.
 composite leg definitions, net-price semantics). The contents MUST round-trip
 verbatim through the canonical order schema, and MUST NOT be interpreted by
-the engine, portfolio, or decision transcript; standard single-instrument
-execution never sets it.
+the pipeline, portfolio, or the deterministic decision record; standard
+single-instrument execution never sets it.
 
 #### Scenario: Addon data round-trips byte-identically
-GIVEN an order carrying a venue-defined addon_data payload
-WHEN it is serialized and deserialized through the canonical order schema
-THEN the round-tripped order equals the original including the payload
+- **GIVEN** an order carrying a venue-defined addon_data payload
+- **WHEN** it is serialized and deserialized through the canonical order
+  schema
+- **THEN** the round-tripped order equals the original including the payload
 
 #### Scenario: Default empty for standard single-instrument orders
-GIVEN an order built for standard single-instrument execution
-WHEN it is serialized and deserialized
-THEN the order round-trips unchanged with an empty add-on channel, and the
-decision transcript is identical with or without the payload
+- **GIVEN** an order built for standard single-instrument execution
+- **WHEN** it is serialized and deserialized
+- **THEN** the order round-trips unchanged with an empty add-on channel, and
+  the decision record is identical with or without the payload
 
 ### Requirement: Venue-owned fill style for composite orders
 
