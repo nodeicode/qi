@@ -70,3 +70,34 @@ schedule around a closed market.
    registry) or the `quant.strategies` entry-point group — one line, no fork.
 
 See `example_equity/strategy.py` and `docs/extensibility.md`.
+
+## Quote-driven strategies (options, spreads, any quoted leg)
+
+A strategy whose fills price from quotes rather than from bar closes uses the
+same loop; three seams make it work, and they are standard rather than
+per-strategy inventions:
+
+| Need | Seam | Owned by |
+|---|---|---|
+| Two-sided quotes at a fill instant | `quant.data.QuoteSource.resolve(instrument, asof)` — one at-or-before row per typed instrument; a miss aborts that fill | primitive (`quant/data/options.py`) |
+| Real history for research/backtest | `OptionBarQuoteSource` — the on-disk per-contract CBBO cache | primitive (shipped source) |
+| Spot at a fill clock | `quant.utils.fills.tradable_close_before(bars, clock)` — last bar closed by the clock | primitive (util) |
+| Which contracts to warm | `StrategyBase.quote_universe(bars)` — the candidate legs, declared once; the backtest venue prefetches them off the decision path | hook (base) + strategy supplies the list |
+| Multi-leg / grouped order lifecycle | the strategy's own execution client subclassed onto `BacktestExecutionClient` | strategy |
+
+The rule of thumb: *pricing* and *quote selection* are primitives (every strategy
+must agree on them); *geometry and group semantics* are the strategy's (each
+spread has its own). A strategy package therefore ships the class that declares
+its universe plus the execution client that owns its instrument lifecycle, and
+prices everything through `quant.data` + `quant.utils`.
+
+## Deployment checklist
+
+- `config.live()` returns the venue variant of the same config (same knobs, live
+  venue); the strategy code path is unchanged.
+- Every decision-time knob is a config field — no constants hidden in the body —
+  so it can be overridden for a paper run or a sweep.
+- Gates are causal: no bar stamped at or after the fill clock is read, and any
+  trailing statistic is `shift(1)` on its own index.
+- The backtest is pinned on **real** quotes (a golden ledger), not only on a stub
+  surface, before the strategy is considered deployable.
