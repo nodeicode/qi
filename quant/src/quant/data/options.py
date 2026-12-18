@@ -69,14 +69,16 @@ def _utc_ns(value) -> int:
     return int(utc.value)
 
 
-def _quote_stamp_ns(frame: pd.DataFrame) -> np.ndarray | None:
-    """A quote frame's stamp column as sorted int64 UTC-ns (``None`` if absent).
+def _quote_stamp_ns(frame: pd.DataFrame) -> np.ndarray:
+    """A quote frame's stamp column as sorted int64 UTC-ns.
 
     Building this once per contract lets every fill-time lookup be a binary
-    search instead of a datetime comparison over the whole row frame.
+    search instead of a datetime comparison over the whole row frame. A frame
+    with no rows yields an empty array, so callers never branch on ``None`` for
+    a contract the cache simply does not hold.
     """
     if frame is None or frame.empty or "timestamp" not in frame.columns:
-        return None
+        return np.zeros(0, dtype=np.int64)
     stamps = frame["timestamp"]
     dtype = stamps.dtype
     if isinstance(dtype, pd.DatetimeTZDtype):
@@ -489,7 +491,7 @@ class OptionBarQuoteSource:
         # Last looked-up contract, so a repeated lookup (a leg priced at entry
         # and again at exit) skips rebuilding its cache key.
         self._last_lookup: (
-            tuple[tuple[str, str, str, float], pd.DataFrame, np.ndarray | None] | None
+            tuple[tuple[str, str, str, float], pd.DataFrame, np.ndarray] | None
         ) = None
 
     @property
@@ -513,7 +515,7 @@ class OptionBarQuoteSource:
         if not isinstance(instrument, OptionInstrument) or asof is None:
             return _empty_quote_frame()
         frame, ts_ns = self._contract_series(instrument)
-        if frame.empty or ts_ns is None:
+        if frame.empty or ts_ns.size == 0:
             return _empty_quote_frame()
         cutoff_ns = _utc_ns(asof)
         # ``side="right"`` returns the count of rows stamped at or before the
@@ -540,7 +542,7 @@ class OptionBarQuoteSource:
         if not isinstance(instrument, OptionInstrument):
             return _empty_quote_frame()
         frame, ts_ns = self._contract_series(instrument)
-        if frame.empty or ts_ns is None:
+        if frame.empty or ts_ns.size == 0:
             return _empty_quote_frame()
         lo = int(np.searchsorted(ts_ns, _utc_ns(start), side="left"))
         hi = int(np.searchsorted(ts_ns, _utc_ns(end), side="right"))
@@ -550,7 +552,7 @@ class OptionBarQuoteSource:
 
     def _contract_series(
         self, instrument: OptionInstrument
-    ) -> tuple[pd.DataFrame, np.ndarray | None]:
+    ) -> tuple[pd.DataFrame, np.ndarray]:
         """The cached quote series for one contract plus its int64 UTC-ns stamps.
 
         The read happens once per contract and both halves are memoized
@@ -563,7 +565,7 @@ class OptionBarQuoteSource:
             return last[1], last[2]
         ticker, opt_type, expiration, strike = key_facts
         frame = _empty_quote_frame()
-        ts_ns: np.ndarray | None = None
+        ts_ns: np.ndarray = np.zeros(0, dtype=np.int64)
         for interval in self._intervals:
             memo_key = (*key_facts, interval)
             cached = self._frames.get(memo_key)

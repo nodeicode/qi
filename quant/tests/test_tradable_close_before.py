@@ -34,7 +34,9 @@ def test_refuses_to_read_a_bar_the_clock_cannot_see() -> None:
     bars = _bars()
     # The very first stamp is not closed before itself: no known close, no spot.
     assert tradable_close_before(bars, pd.Timestamp("2026-01-05 14:30")) is None
-    assert tradable_close_before(bars.iloc[0:0], pd.Timestamp("2026-01-05 15:00")) is None
+    assert (
+        tradable_close_before(bars.iloc[0:0], pd.Timestamp("2026-01-05 15:00")) is None
+    )
 
 
 def test_prefers_the_raw_close_when_the_frame_carries_it() -> None:
