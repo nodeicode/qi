@@ -67,6 +67,25 @@ def tradable_close_at(row: pd.Series) -> float:
     return float(tradable_close(row_series).iloc[0])
 
 
+def tradable_close_before(bars: pd.DataFrame, clock) -> float | None:
+    """Tradable close of the last bar that has completed before *clock*.
+
+    A bar stamped *t* covers ``[t, t+interval)``, so the last bar strictly
+    stamped before *clock* is the last one whose close the clock can see. This is
+    the spot a quote-driven decision must anchor on: reading a bar stamped at or
+    after the clock would price a level the fill could not yet know, so a frame
+    with no completed bar returns ``None`` rather than peeking at the next one.
+    """
+    frame = pd.DataFrame(bars).sort_index()
+    if frame.empty:
+        return None
+    prior = frame[frame.index < pd.Timestamp(clock)]
+    if prior.empty:
+        return None
+    spot = tradable_close_at(prior.iloc[-1])
+    return float(spot) if spot is not None and spot > 0 else None
+
+
 def apply_slippage(
     config: BaseStrategyConfig,
     raw_price: float,
