@@ -18,8 +18,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple, overload
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 from .._times import from_ns
@@ -700,6 +702,24 @@ class ArrowIpcCache:
     ) -> bool:
         return not self.missing_ranges(key, start, end, outcomes=outcomes)
 
+    def _covered_in(
+        self,
+        conn: sqlite3.Connection,
+        key_id: int,
+        start_ns: int,
+        end_ns: int,
+        outcomes: Iterable[str] = ("data", "empty"),
+    ) -> bool:
+        """Whether *key_id*'s coverage fully spans ``[start_ns, end_ns]``.
+
+        The connection-scoped form of :meth:`is_covered`: a reader that has
+        already resolved a key and its partitions asks the coverage question on
+        the connection it holds instead of opening another one.
+        """
+        now_ns = self._ns(pd.Timestamp.now(tz="UTC"))
+        segments = self._covered_segments(conn, key_id, now_ns, outcomes)
+        return not any(True for _ in self._coverage_gaps(segments, start_ns, end_ns))
+
     def coverage_envelope(
         self, key: CacheKey
     ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
@@ -723,7 +743,11 @@ class ArrowIpcCache:
         return from_ns(int(row["start_ns"])), from_ns(int(row["end_ns"]))
 
     def _collect_active_span(
-        self, key_id: int, start_ns: int, end_ns: int
+        self,
+        conn: sqlite3.Connection,
+        key_id: int,
+        start_ns: int,
+        end_ns: int,
     ) -> list[pa.Table] | None:
         """Read active partition files overlapping a key/range, resyncing on race.
 
@@ -739,8 +763,7 @@ class ArrowIpcCache:
             "AND max_ts_ns >= ? AND min_ts_ns <= ? ORDER BY partition_date"
         )
         for _attempt in range(_RACE_RESYNC_ATTEMPTS):
-            with self._connect() as conn:
-                rows = conn.execute(query, (key_id, start_ns, end_ns)).fetchall()
+            rows = conn.execute(query, (key_id, start_ns, end_ns)).fetchall()
             tables: list[pa.Table] = []
             ok = True
             for row in rows:
@@ -770,45 +793,144 @@ class ArrowIpcCache:
         columns: Iterable[str] | None = None,
     ) -> CacheRead | None:
         start_ns, end_ns = self._ns(start), self._ns(end)
+        # One catalog connection answers every question this read asks (key
+        # identity, the active partitions, and the coverage claim). Opening a
+        # connection per question costs more than the queries themselves once a
+        # backtest does thousands of reads, and none of the answers depend on the
+        # others changing.
         with self._connect() as conn:
             key_id = self._key_id(conn, key, create=False)
             if key_id is None:
                 return None
-        tables = self._collect_active_span(key_id, start_ns, end_ns)
-        if tables is None:
-            # Every read attempt raced a concurrent supersede: this is an
-            # explicit miss that must not be treated as covered, so callers
-            # fetch or retry instead of trusting partial data. The next read
-            # observes the settled, fully-published state.
-            return CacheRead(self._empty_like(), False)
-        if not tables:
-            # No partition materialized: only a span whose coverage is entirely
-            # empty-outcome is a legitimate covered empty (a no-quote day never
-            # writes a file). If data-outcome coverage exists without any file
-            # (e.g. a partition validate() deactivated), this is a miss, not a
-            # covered empty — never serve loss as an empty cache hit.
-            return CacheRead(
-                self._empty_like(),
-                self.is_covered(key, start, end, outcomes=("empty",)),
+            tables = self._collect_active_span(conn, key_id, start_ns, end_ns)
+            if tables is None:
+                # Every read attempt raced a concurrent supersede: this is an
+                # explicit miss that must not be treated as covered, so callers
+                # fetch or retry instead of trusting partial data. The next read
+                # observes the settled, fully-published state.
+                return CacheRead(self._empty_like(), False)
+            if not tables:
+                # No partition materialized: only a span whose coverage is
+                # entirely empty-outcome is a legitimate covered empty (a
+                # no-quote day never writes a file). If data-outcome coverage
+                # exists without any file (e.g. a partition validate()
+                # deactivated), this is a miss, not a covered empty — never serve
+                # loss as an empty cache hit.
+                return CacheRead(
+                    self._empty_like(),
+                    self._covered_in(
+                        conn, key_id, start_ns, end_ns, outcomes=("empty",)
+                    ),
+                )
+            covered = self._covered_in(conn, key_id, start_ns, end_ns)
+        table = (
+            tables[0]
+            if len(tables) == 1
+            else pa.concat_tables(tables, promote_options="default")
+        )
+        # Everything below stays in Arrow: the window filter is a compute pass
+        # over shared buffers and the column projection is a view, so a read
+        # hands back the decoded table itself rather than re-encoding it through
+        # pandas. Converting to pandas here and back was the single largest cost
+        # of a cached backtest — the frames it produced were already sorted,
+        # unique and UTC-normalized, so the round trip rebuilt the exact table
+        # it started from at a per-row pandas price.
+        #
+        # Sort and de-duplication are NOT redone here because the write path
+        # already guarantees them: ``_normalise_table`` sorts by the timestamp
+        # column and drops duplicate row identities before commit, and
+        # ``_build_day_groups`` only ever re-partitions that normalized table, so
+        # every partition file is sorted and carries a globally unique identity
+        # (partitions are read in ``partition_date`` order). A spec whose
+        # identity is broader than its timestamp cannot rely on that, so it takes
+        # the normalizing path instead.
+        if tuple(spec.identity_columns) == (spec.timestamp_column,):
+            table = self._window_table(table, spec.timestamp_column, start_ns, end_ns)
+        else:
+            table = self._normalise_window(
+                table, spec, start_ns, end_ns, columns=columns
             )
-        table = pa.concat_tables(tables, promote_options="default")
+            columns = None
+        if columns is not None:
+            selected = [name for name in columns if name in table.column_names]
+            table = table.select(selected)
+        return CacheRead(table, covered)
+
+    @staticmethod
+    def _stamp_ns_view(column: pa.ChunkedArray) -> np.ndarray | None:
+        """A timestamp column's values as an int64 UTC-ns view (``None`` if not).
+
+        The cast reinterprets the existing buffer rather than rebuilding it, so
+        the returned array shares memory with the cached table.
+        """
+        if not pa.types.is_timestamp(column.type):
+            return None
+        if column.type.tz not in (None, "UTC"):
+            return None
+        utc = (
+            column
+            if column.type.tz == "UTC"
+            else column.cast(pa.timestamp(column.type.unit, tz="UTC"))
+        )
+        ns = utc.cast(pa.timestamp("ns", tz="UTC"))
+        return np.asarray(pc.cast(ns, pa.int64()).to_numpy(zero_copy_only=False))
+
+    def _window_table(
+        self,
+        table: pa.Table,
+        timestamp_column: str,
+        start_ns: int,
+        end_ns: int,
+    ) -> pa.Table:
+        """Restrict a table to ``[start_ns, end_ns]`` on its stamp column."""
+        stamp_ns = self._stamp_ns_view(table.column(timestamp_column))
+        if stamp_ns is None:
+            # Non-timestamp stamp (or a foreign timezone): normalize through
+            # pandas, which is the one path that can reinterpret it.
+            frame = self._table_to_frame(table)
+            ts = pd.to_datetime(frame[timestamp_column], utc=True)
+            mask = ts.to_numpy(dtype="datetime64[ns]").astype("int64")
+            keep = (mask >= start_ns) & (mask <= end_ns)
+            return table.filter(pa.array(keep))
+        keep = (stamp_ns >= start_ns) & (stamp_ns <= end_ns)
+        if keep.all():
+            return table
+        if not keep.any():
+            return table.slice(0, 0)
+        return table.filter(pa.array(keep))
+
+    def _normalise_window(
+        self,
+        table: pa.Table,
+        spec: DatasetSpec,
+        start_ns: int,
+        end_ns: int,
+        *,
+        columns: Iterable[str] | None = None,
+    ) -> pa.Table:
+        """Window a table whose row identity spans more than its timestamp.
+
+        Keeps the full normalize (sort + de-duplicate by identity) because the
+        write path's guarantee is stated per identity column, not per timestamp;
+        the fast path above applies only when the two coincide.
+        """
         frame = self._table_to_frame(table)
-        ts = pd.to_datetime(frame[spec.timestamp_column], utc=True)
-        # tz-aware storage may be at us precision; ``to_numpy(dtype="int64")``
-        # would then emit microseconds. Cast to ns first (lossless) for exact
-        # UTC-ns comparison against coverage bounds.
+        stamps = frame[spec.timestamp_column]
+        if isinstance(stamps.dtype, pd.DatetimeTZDtype):
+            ts = (
+                stamps if str(stamps.dtype.tz) == "UTC" else stamps.dt.tz_convert("UTC")
+            )
+        else:
+            ts = pd.to_datetime(stamps, utc=True)
         ts_ns = ts.to_numpy(dtype="datetime64[ns]").astype("int64")
         frame = frame[(ts_ns >= start_ns) & (ts_ns <= end_ns)]
         frame = frame.sort_values(spec.timestamp_column).drop_duplicates(
             list(spec.identity_columns), keep="last"
         )
         if columns is not None:
-            selected = [column for column in columns if column in frame.columns]
+            selected = [name for name in columns if name in frame.columns]
             frame = frame[selected]
-        return CacheRead(
-            pa.Table.from_pandas(frame, preserve_index=False),
-            self.is_covered(key, start, end),
-        )
+        return pa.Table.from_pandas(frame, preserve_index=False)
 
     # ------------------------------------------------------------- references
     def put_reference(
