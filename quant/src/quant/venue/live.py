@@ -34,8 +34,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from quant.order import Order, OrderPriceType
+import pandas as pd
+
+from quant.data.options import (
+    CbboQuoteMissingError,
+    QuoteSource,
+    format_alpaca_symbol,
+    resolve_option_quotes,
+)
+from quant.instruments.option import OptionInstrument
+from quant.order import Order, OrderLeg, OrderPriceType
 from quant.portfolio import Fill, Portfolio, Side
+from quant.utils.time import is_session_eod_bar_utc, session_et_date
 from quant.venue.base import Venue
 
 if TYPE_CHECKING:
@@ -105,6 +115,19 @@ def broker_fill_resolver(
     )
 
 
+def _order_id_of(submitted: object) -> str:
+    """The broker order id from an ``Order | dict`` response (either shape)."""
+    if isinstance(submitted, dict):
+        # An ``object``-narrowed dict has unknown keys; the key type is pinned
+        # here (same inline convention as ``AlpacaVenue._pos_value``).
+        return str(
+            submitted.get("id", "")  # type: ignore[invalid-argument-type]
+            or submitted.get("order_id", "")  # type: ignore[invalid-argument-type]
+            or ""
+        )
+    return str(getattr(submitted, "id", "") or "")
+
+
 class LiveExecutionClient:
     """Live execution client: gated submission + partial-fill reconciliation.
 
@@ -128,6 +151,7 @@ class LiveExecutionClient:
             Callable[[str, Order, TradingClient], FillReport] | None
         ) = broker_fill_resolver,
         price_source: Callable[[Order], float | None] | None = None,
+        option_quote_source: QuoteSource | None = None,
     ) -> None:
         self.venue: Venue | None = venue
         # Shared collections are kept by reference (when passed) so the trader's
@@ -140,6 +164,8 @@ class LiveExecutionClient:
         self._lock = lock or threading.RLock()
         self._fill_resolver = fill_resolver
         self._price_source = price_source
+        # Live option-quote surface (injected, else resolved off the venue).
+        self._injected_quote_source = option_quote_source
         # order_id -> FillReport: reconciled (incl. partial) fill outcomes.
         self._reports: dict[str, FillReport] = {}
 
@@ -185,6 +211,11 @@ class LiveExecutionClient:
                 order.quantity,
             )
             return None
+        # A multi-leg combo order routes to the MLEG path: the whole combo is
+        # placed as a single all-or-nothing broker order (parity with the
+        # backtest venue, where the same legs gate and fill as one combo).
+        if order.legs:
+            return self._submit_combo(order, now, reference_price)
         try:
             return self._place_and_reconcile(order, now, reference_price)
         except Exception:
@@ -359,6 +390,247 @@ class LiveExecutionClient:
             order.instrument.symbol,
         )
         return next(iter(self._clients.values()), None)
+
+    # ── combo live execution (single MLEG order for the submitted legs) ───
+    def _option_quote_source(self) -> QuoteSource | None:
+        """The live quote surface (injected, else from the venue).
+
+        An explicitly injected ``QuoteSource`` wins; otherwise the bound
+        live venue's own surface (built off its data handler's option data
+        client) is asked. ``None`` means no surface — an option order cannot
+        be priced or placed (it aborts, never fabricates a quote).
+        """
+        if self._injected_quote_source is not None:
+            return self._injected_quote_source
+        getter = getattr(self.venue, "option_quote_source", None)
+        if getter is not None:
+            source = getter()
+            if source is not None:
+                return source
+        return None
+
+    def _utc_now(self) -> pd.Timestamp:
+        """Current wall clock as a tz-aware UTC stamp (the live quote as-of)."""
+        return pd.Timestamp(datetime.datetime.now(datetime.UTC))
+
+    def _submit_combo(
+        self, order: Order, now: object, reference_price: float | None
+    ) -> Fill | None:
+        """Place one combo as a single all-or-nothing MLEG order.
+
+        The combo's submitted ``OrderLeg`` entries are placed **as-is** —
+        strike selection and the entry credit-band gate are decide-owned, so
+        the live venue never re-centers or re-gates; it only confirms every
+        submitted leg has a live quote row (a missing leg aborts, never
+        fabricates) and places exactly ONE MLEG order for the whole combo.
+        Each leg's share of that single reconciled fill is applied to the
+        portfolio — a combo either fills whole or not at all, so a strategy's
+        backtest and live fills share the same whole-group contract.
+        """
+        addon = order.addon_data or {}
+        # Leg roles are producer-owned metadata on the submitted order: the
+        # executor fills whatever legs it is handed and never invents a role or
+        # a strike, so a combo without a matching role label per leg is not
+        # placeable.
+        roles = [str(r) for r in (addon.get("roles") or [])]
+        legs = list(order.legs)
+        if not legs or len(legs) != len(roles):
+            return None
+        if not all(isinstance(leg.instrument, OptionInstrument) for leg in legs):
+            return None
+        source = self._option_quote_source()
+        if source is None:
+            self._log.warning("[combo] no live option-quote surface; aborting entry")
+            return None
+        spot = (
+            float(reference_price)
+            if reference_price and float(reference_price) > 0
+            else 0.0
+        )
+        asof = self._utc_now()
+        try:
+            # The resolution call is the missing-leg check itself: it raises
+            # when any submitted leg has no quote row, so the combo aborts
+            # before any broker placement when the surface is incomplete.  The
+            # comprehension's isinstance filter narrows the base
+            # ``Instrument`` type for the strict type-checker; every leg is an
+            # option instrument by construction (asserted above).
+            resolve_option_quotes(
+                [
+                    leg.instrument
+                    for leg in legs
+                    if isinstance(leg.instrument, OptionInstrument)
+                ],
+                asof,
+                quote_source=source,
+            )
+        except CbboQuoteMissingError:
+            self._log.info("[combo] missing live quote leg at %s; aborting entry", asof)
+            return None
+        fills = self._place_combo_mleg(order, legs, roles, spot, now)
+        return fills.get(roles[0])
+
+    def _place_combo_mleg(
+        self,
+        order: Order,
+        traded: list[OrderLeg],
+        roles: list[str],
+        spot: float,
+        now: object,
+    ) -> dict[str, Fill]:
+        """Submit one MLEG combo and reconcile it into per-leg fills.
+
+        The legs are placed as a single market combo; the reconciled net
+        price is stamped on every leg's ``Fill`` so the portfolio holds the
+        whole spread from one broker order.  Returns ``role -> Fill`` for every
+        traded leg.
+        """
+        from alpaca.trading.enums import PositionIntent  # noqa: PLC0415
+        from alpaca.trading.requests import (  # noqa: PLC0415
+            OptionLegRequest,
+            OrderClass,
+            OrderRequest,
+            OrderSide,
+            OrderType,
+            TimeInForce,
+        )
+
+        ticker = str(getattr(order.instrument.underlying, "symbol", "SPY"))
+        client = self._client_for_order(order)
+        if client is None:
+            raise RuntimeError(f"no broker client to place combo for {ticker}")
+        leg_requests: list[OptionLegRequest] = []
+        for leg in traded:
+            inst = leg.instrument
+            if (
+                not isinstance(inst, OptionInstrument)
+                or inst.expiration is None
+                or inst.strike is None
+                or inst.option_kind is None
+            ):
+                raise TypeError("combo leg lacks a full option instrument")
+            short = leg.side is Side.SELL
+            leg_requests.append(
+                OptionLegRequest(
+                    symbol=format_alpaca_symbol(
+                        ticker,
+                        float(inst.strike),
+                        str(inst.expiration),
+                        str(inst.option_kind.value),
+                    ),
+                    ratio_qty=1,
+                    side=OrderSide.SELL if short else OrderSide.BUY,
+                    position_intent=(
+                        PositionIntent.SELL_TO_OPEN
+                        if short
+                        else PositionIntent.BUY_TO_OPEN
+                    ),
+                )
+            )
+        req = OrderRequest(
+            symbol=ticker,
+            qty=max(1, int(order.quantity)),
+            side=OrderSide.SELL,
+            type=OrderType.MARKET,
+            time_in_force=TimeInForce.DAY,
+            order_class=OrderClass.MLEG,
+            legs=leg_requests,
+        )
+        submitted = client.submit_order(req)
+        order_id = _order_id_of(submitted)
+        if not order_id:
+            raise RuntimeError(f"broker returned no order id for combo {ticker}")
+        report = (
+            self._fill_resolver(order_id, order, client)
+            if self._fill_resolver is not None
+            else FillReport(
+                order_id, "FILLED", order.quantity, order.quantity, 0.0, None
+            )
+        )
+        self._reports[order_id] = report
+        if report.filled_qty <= 0:
+            raise RuntimeError(f"combo order {order_id} reported no fill")
+        price = report.avg_price
+        if price is None:
+            price = spot if spot > 0 else None
+        if price is None or float(price) <= 0:
+            raise RuntimeError(
+                f"combo order {order_id} filled without a positive price"
+            )
+        price = float(price)
+        ratio = (
+            float(report.filled_qty) / float(order.quantity)
+            if order.quantity and float(order.quantity) > 0
+            else 1.0
+        )
+        fills: dict[str, Fill] = {}
+        for role, leg in zip(roles, traded, strict=False):
+            fills[role] = Fill(
+                venue=order.venue,
+                symbol=leg.instrument.symbol,
+                side=leg.side,
+                qty=float(leg.quantity) * ratio,
+                price=price,
+                strategy=order.strategy,
+                instrument=leg.instrument,
+                timestamp=now,
+                order_id=order_id,
+                addon_data=dict(order.addon_data or {}) | {"role": role},
+            )
+            if self._portfolio is not None:
+                self._portfolio.apply_fill(fills[role])
+        return fills
+
+    def _is_expired(self, inst: OptionInstrument, now: object) -> bool:
+        """True when an option position has reached expiry (date or EOD).
+
+        Expiry-day settlement mirrors the backtest venue: an option settled the
+        day after its expiration date, or on the expiry day's final bar (at/after
+        the 15:30 ET EOD session).
+        """
+        exp = inst.expiration
+        if not exp:
+            return False
+        today = session_et_date(now)
+        if str(exp) < today:
+            return True
+        if str(exp) == today:
+            return is_session_eod_bar_utc(now)
+        return False
+
+    def settle_expired(self, now: object | None = None) -> list[str]:
+        """Flat every open option position whose expiry has been reached.
+
+        Live accounts are broker-authoritative and Alpaca auto-settles expired
+        contracts, so this only progresses the local Qi ``Portfolio`` projection
+        (the next ``reconstruct_portfolio`` would drop the same contracts). For
+        each open option position past expiry (next-day, or on the expiry day's
+        EOD bar) a zero-valued closing Fill is booked so the leg leaves the open
+        set; returns the settled option symbols.
+        """
+        if self._portfolio is None or now is None:
+            return []
+        settled: list[str] = []
+        for pos in list(self._portfolio.open_positions()):
+            inst = pos.instrument
+            if not isinstance(inst, OptionInstrument):
+                continue
+            if not self._is_expired(inst, now):
+                continue
+            close = Fill(
+                venue=pos.venue,
+                symbol=pos.symbol,
+                side=Side.BUY if pos.signed_qty < 0 else Side.SELL,
+                qty=abs(pos.signed_qty),
+                price=0.0,
+                strategy=pos.strategy,
+                instrument=inst,
+                timestamp=now,
+                addon_data={"reason": "expiry_settlement"},
+            )
+            self._portfolio.apply_fill(close)
+            settled.append(pos.symbol)
+        return settled
 
     def _venue_or_none(self) -> Venue | None:
         """The live venue currently bound (swap-able for a session stub)."""

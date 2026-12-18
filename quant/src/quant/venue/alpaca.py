@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from quant.data.options import QuoteSource
 from quant.portfolio import Fill, Portfolio, Side
 from quant.venue.base import (
     DEFAULT_CLOSE,
@@ -279,6 +280,7 @@ class AlpacaVenue(BaseVenue):
         account: object | None = None,
         calendar: CalendarProtocol | None = None,
         execution_client: ExecutionClientProtocol | None = None,
+        option_quote_source: QuoteSource | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         log = logger or logging.getLogger(f"{__name__}.{self.__class__.__name__}")
@@ -312,11 +314,42 @@ class AlpacaVenue(BaseVenue):
                 logger=log,
             )
         )
+        # Injected live quote surface (None falls back to the data
+        # handler's own data clients via ``option_quote_source``).
+        self._option_quote_source = option_quote_source
         # Account-read memoization: one broker read per tick (keyed by ``now``)
         # shared by every strategy on this venue, guarded against the trader's
         # concurrent dispatch threads.
         self._portfolio_lock = threading.Lock()
         self._portfolio_cache_ts: object | None = None
+
+    def option_quote_source(self) -> QuoteSource | None:
+        """Live quote surface wired through the venue's data handler.
+
+        Wraps the data handler's ``OptionHistoricalDataClient`` (plus its
+        ``stock_client`` when present) in the Alpaca quote source so the live
+        execution client prices fills off the same consolidated quote surface
+        the backtest venue reads — the source branches on each typed
+        instrument's asset class. Live quotes are real-time and backtest
+        quotes are injected, but both venues resolve the same canonical quote
+        shape (parity by contract). Returns ``None`` when no data handler /
+        option client is attached or an explicit source was injected instead.
+        """
+        if self._option_quote_source is not None:
+            return self._option_quote_source
+        # The venue's data source for the alpaca id is ``AlpacaDataHandler``,
+        # which owns the live ``OptionHistoricalDataClient`` + ``stock_client``
+        # (data-only auth from the venue's injected ledger).
+        client = getattr(self.data_source, "option_historical_client", None)
+        if client is None:
+            return None
+        from quant.data.options import AlpacaQuoteSource  # noqa: PLC0415
+
+        return AlpacaQuoteSource(
+            client,
+            stock_client=getattr(self.data_source, "stock_client", None),
+            logger=self._logger,
+        )
 
     def reconstruct_portfolio(self, now: object | None = None) -> Portfolio | None:
         """Re-materialise the Qi ``Portfolio`` from the broker account.
