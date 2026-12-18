@@ -52,7 +52,7 @@ class ConformingDataHandler:
 
     def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
         del use_cache, adjustment
-        assert subscription.datatype is Datatype.BARS
+        assert subscription.datatype == Datatype.BARS
         idx = pd.to_datetime(["2024-01-02 14:00", "2024-01-03 14:00"])
         return pd.DataFrame(
             {

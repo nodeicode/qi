@@ -749,3 +749,73 @@ def test_stock_get_missing_partition_propagates_miss(tmp_path) -> None:
     empty_cache.update_coverage("SPY", "1m", start, end)  # empty outcome
     df = empty_cache.get("SPY", start, end, "1m")
     assert df is not None and df.empty  # empty-covered is a legit empty, not a miss
+
+
+def test_read_window_returns_the_decoded_table(tmp_path) -> None:
+    """A read hands back the decoded Arrow table, not a pandas round trip.
+
+    The read path normalizes nothing it did not write: ``_normalise_table``
+    already sorted and de-duplicated at commit, so the rows come back in write
+    order with the window applied. ``covered`` still reports the coverage claim.
+    """
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+    cache.commit_timeseries(_key(), spec, _table(), [(start, end)])
+
+    result = cache.read_range(_key(), spec, start, end)
+    assert result is not None
+    assert isinstance(result.table, pa.Table)
+    assert result.covered is True
+    assert result.table.column_names == ["timestamp", "close"]
+    stamps = result.table.column("timestamp").cast(pa.timestamp("ns", tz="UTC"))
+    values = stamps.to_pylist()
+    assert values == sorted(values)
+    assert len(values) == len(set(values))
+
+
+def test_read_window_excludes_rows_outside_the_bounds(tmp_path) -> None:
+    """The window is closed on both ends and cuts exactly the rows outside it."""
+    cache = ArrowIpcCache(tmp_path)
+    spec = SimpleDatasetSpec("bars")
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=4)
+    cache.commit_timeseries(_key(), spec, _table(periods=5), [(start, end)])
+
+    middle = cache.read_range(
+        _key(), spec, start + timedelta(minutes=1), end - timedelta(minutes=1)
+    )
+    assert middle is not None
+    assert middle.table.num_rows == 3
+    assert middle.table.column("close").to_pylist() == [1.0, 2.0, 3.0]
+
+    outside = cache.read_range(
+        _key(), spec, end + timedelta(minutes=10), end + timedelta(minutes=20)
+    )
+    assert outside is not None
+    assert outside.table.num_rows == 0
+
+
+def test_read_with_a_broader_row_identity_still_windows(tmp_path) -> None:
+    """A spec whose identity spans more than its timestamp keeps the normalize.
+
+    Such a series cannot rely on the write path making the timestamp globally
+    unique, so it takes the normalizing read instead of the Arrow fast path —
+    same rows in, same rows out.
+    """
+    cache = ArrowIpcCache(tmp_path)
+    fast_spec = SimpleDatasetSpec("bars")
+    wide_spec = SimpleDatasetSpec("bars", identity_columns=("timestamp", "close"))
+    start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    end = start + timedelta(minutes=2)
+    table = _table()
+    cache.commit_timeseries(_key(), fast_spec, table, [(start, end)])
+
+    fast = cache.read_range(_key(), fast_spec, start, end)
+    wide = cache.read_range(_key(), wide_spec, start, end)
+    assert fast is not None and wide is not None
+    assert wide.table.num_rows == fast.table.num_rows == 3
+    assert (
+        wide.table.column("close").to_pylist() == fast.table.column("close").to_pylist()
+    )
