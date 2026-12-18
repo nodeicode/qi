@@ -81,3 +81,21 @@ def test_unknown_strategy_lists_available_names(stub_plugin: None) -> None:
     assert "nope" in message
     assert "example_equity" in message
     assert STUB_NAME in message
+
+
+def test_strategy_resolves_from_import_path(stub_plugin: None) -> None:
+    """A ``module.path:ClassName`` reference imports directly — no registration."""
+    from my_stub_strategy import StubStrategy  # type: ignore[import-not-found]
+
+    assert get_strategy(f"{STUB_MODULE}:StubStrategy") is StubStrategy
+
+
+@pytest.mark.parametrize("bad", ["no_colon", ":ClassOnly", "module:Bad:Extra"])
+def test_import_path_rejects_malformed_reference(bad: str) -> None:
+    with pytest.raises(ValueError, match=r"module\.path:ClassName"):
+        get_strategy(bad)
+
+
+def test_import_path_reports_missing_attribute() -> None:
+    with pytest.raises(ValueError, match="has no attribute"):
+        get_strategy(f"{STUB_MODULE}:NotAClass")

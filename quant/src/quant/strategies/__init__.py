@@ -18,6 +18,7 @@ Unknown names raise a ``ValueError`` listing the names that are available.
 
 from __future__ import annotations
 
+from importlib import import_module
 from importlib.metadata import entry_points
 
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
@@ -52,19 +53,49 @@ def _available_strategies() -> list[str]:
     return sorted(names)
 
 
-def get_strategy(name: str):
-    """Resolve the strategy class registered under ``name``.
+def _importable_strategy(path: str):
+    """Import a strategy class from a ``module.path:ClassName`` reference.
 
-    Resolution order: the built-in registry first, then the
-    ``quant.strategies`` entry-point group (any installed plugin distribution).
-    An unknown name raises a ``ValueError`` listing the available names.
+    The import string is the same extension contract the live config uses: a
+    strategy shipped in any importable package resolves without editing this
+    registry, adding an entry point, or reinstalling this distribution — the
+    config carries the path. A malformed path or a missing attribute raises
+    rather than silently falling back to a name lookup.
     """
+    module_name, _, class_name = path.partition(":")
+    if not module_name or not class_name or ":" in class_name:
+        raise ValueError(
+            f"Importable strategy must be 'module.path:ClassName', got {path!r}"
+        )
+    module = import_module(module_name)
+    try:
+        strategy = getattr(module, class_name)
+    except AttributeError:
+        raise ValueError(
+            f"module {module_name!r} has no attribute {class_name!r}"
+        ) from None
+    if not isinstance(strategy, type):
+        raise TypeError(f"{path!r} must name a class, got {type(strategy).__name__}")
+    return strategy
+
+
+def get_strategy(name: str):
+    """Resolve a strategy class by name or by ``module.path:ClassName``.
+
+    Resolution order: an import path (anything containing ``:``) is imported
+    directly; otherwise the built-in registry, then the ``quant.strategies``
+    entry-point group (any installed plugin distribution). An unknown name
+    raises a ``ValueError`` listing the available names.
+    """
+    if ":" in name:
+        return _importable_strategy(name)
     strategy = STRATEGY_REGISTRY.get(name)
     if strategy is None:
         strategy = _entry_point_strategy(name)
     if strategy is None:
         available = ", ".join(_available_strategies())
         raise ValueError(
-            f"Strategy '{name}' not found. Available strategies: {available}"
+            f"Strategy '{name}' not found. Available strategies: {available} "
+            "(or pass 'module.path:ClassName' to import one directly)"
         )
     return strategy
