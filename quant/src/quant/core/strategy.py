@@ -38,6 +38,7 @@ from typing import Any
 
 import pandas as pd
 
+from quant.instruments import Instrument
 from quant.observability import MonitorEmit, Span, SpanName
 from quant.order import Order
 from quant.portfolio import Portfolio
@@ -207,6 +208,20 @@ class StrategyBase:
         raise NotImplementedError(
             f"Strategy {type(self).__name__!r} must implement fetch(venue)"
         )
+
+    def quote_universe(self, bars: pd.DataFrame) -> list[Instrument]:
+        """Instruments this strategy may need quoted during a run.
+
+        A quote-driven strategy knows every contract it could trade before the
+        first decision, because its candidate legs are a pure function of the
+        served bars and its config. Returning them here lets the backtest venue
+        warm the quote source once, off the decision path, instead of paying a
+        history read per lookup. The default is empty: a strategy that prices
+        nothing from quotes (equities, bars-only) has nothing to declare, and a
+        venue without a quote surface ignores the list.
+        """
+        del bars
+        return []
 
     def decide(self, data: object, portfolio: object) -> list[Order]:
         """Author body: generate entries and evaluate positions for exits.

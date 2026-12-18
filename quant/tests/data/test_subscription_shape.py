@@ -33,7 +33,7 @@ def _bars(df: pd.DatetimeIndex) -> pd.DataFrame:
 def test_bars_subscription_resolves_identical_shape_on_both_roots() -> None:
     instrument = EquityInstrument(symbol="SPY", venue="paper")
     sub = Subscription(instrument=instrument, datatype="bars", cadence="1d")
-    assert sub.datatype is Datatype.BARS
+    assert sub.datatype == Datatype.BARS
     assert sub.key() == ("paper", "SPY", Datatype.BARS, "1d")
 
     start, end = "2023-06-01", "2023-07-01"
@@ -164,3 +164,38 @@ def test_normalize_fast_path_keeps_missing_column_raise() -> None:
     )
     with pytest.raises(KeyError, match="Volume"):
         normalize_bars_frame(missing)
+
+
+def test_custom_datatype_needs_no_core_edit() -> None:
+    """A new data kind is just a string: no enum member or core change required."""
+    instrument = EquityInstrument(symbol="SPY", venue="paper")
+    sub = Subscription(instrument=instrument, datatype="quote", cadence="1m")
+
+    assert sub.datatype == "quote"
+    assert sub.key() == ("paper", "SPY", "quote", "1m")
+    # The shipped name still normalizes through the same open field.
+    assert Subscription(instrument, Datatype.BARS, "15m").datatype == "bars"
+
+
+def test_custom_datatype_routes_to_its_registered_source() -> None:
+    """A venue serves any datatype for which a source is attached — no enum gate."""
+    from quant.venue.backtest import BacktestVenue
+
+    frames: dict[str, pd.DataFrame] = {}
+
+    class _Source:
+        def get_data(
+            self, subscription, start, end, *, use_cache=True, adjustment=None
+        ):
+            del subscription, start, end, use_cache, adjustment
+            return frames["quote"]
+
+    venue = BacktestVenue()
+    venue.add_data_source("quote", _Source())
+    sub = Subscription(
+        instrument=EquityInstrument(symbol="SPY", venue="backtest"),
+        datatype="quote",
+        cadence="1m",
+    )
+    frames["quote"] = pd.DataFrame({"bid": [1.0], "ask": [1.1]})
+    assert venue.get_data(sub, "2026-01-01", "2026-01-02").equals(frames["quote"])

@@ -12,6 +12,7 @@ different concern from the bar/entry-time math hosted here.
 from __future__ import annotations
 
 import datetime
+import functools
 import zoneinfo
 from typing import ClassVar, Literal, Protocol, overload
 
@@ -95,12 +96,51 @@ INTERVAL_ALIASES: dict[str, str] = {
 DAILY_BAR_INTERVAL = "1d"
 
 
+def session_et_time(ts) -> tuple[int, int, pd.Timestamp]:
+    """(hour, minute, date) in America/New_York for a UTC-naive (or aware) stamp.
+
+    Naive stamps are the engine/data convention for UTC wall clock. Returns
+    the ET hour/minute and the tz-naive ET date so a venue can express session
+    boundaries (e.g. EOD force-close after 15:30 ET) without doing tz math
+    inline in the decision path.
+    """
+    et = pd.Timestamp(ts)
+    if et.tz is None:
+        et = et.tz_localize("UTC").tz_convert(_ET)
+    else:
+        et = et.tz_convert(_ET)
+    return et.hour, et.minute, et.normalize().tz_localize(None)
+
+
+def is_session_eod_bar_utc(ts, eod_hour: int = 15, eod_minute: int = 30) -> bool:
+    """True when *ts* (UTC-naive/aware) falls at/after the ET EOD session hour.
+
+    The default (>= 15:30 ET) matches the final 15m bar of the US-equity
+    session, the point after which an intraday strategy treats the trading day
+    as finished (e.g. to force-close positions that cannot be carried overnight).
+    """
+    hour, minute, _ = session_et_time(ts)
+    return hour * 100 + minute >= int(eod_hour) * 100 + int(eod_minute)
+
+
+def session_et_date(ts) -> str:
+    """ET session date (YYYY-MM-DD) of a UTC-naive/aware stamp."""
+    _, _, et_date = session_et_time(ts)
+    return et_date.strftime("%Y-%m-%d")
+
+
 _INTRADAY_MINUTE = ("1m", "5m", "15m", "30m", "60m")
 _INTRADAY_HOUR = ("1h", "2h", "4h")
 
 
+@functools.cache
 def _interval_timedelta(interval: str) -> datetime.timedelta:
-    """Parse ``1m`` / ``15m`` / ``1h`` / ``1d`` into a timedelta."""
+    """Parse ``1m`` / ``15m`` / ``1h`` / ``1d`` into a timedelta.
+
+    Cached: this runs on every bar-clock conversion in a backtest, and the
+    interval is a constant of the run, so re-parsing the string per bar is pure
+    repeat work.  The mapping is a pure function of the string.
+    """
     try:
         unit = interval[-1].lower()
         value = int(interval[:-1])
@@ -116,8 +156,9 @@ def _interval_timedelta(interval: str) -> datetime.timedelta:
     return datetime.timedelta(minutes=60)
 
 
+@functools.cache
 def _interval_floor_freq(interval: str) -> str:
-    """Pandas offset alias for flooring bar open stamps."""
+    """Pandas offset alias for flooring bar open stamps (cached: see above)."""
     unit = interval[-1].lower()
     value = int(interval[:-1])
     if unit == "m":
@@ -158,8 +199,18 @@ def closed_bar_asof(end_dt, interval: str) -> pd.Timestamp:
         # or keep ET-normalized date as UTC-naive date midnight.
         return pd.Timestamp(day.date())
 
-    freq = _interval_floor_freq(interval)
-    return (end - delta).floor(freq)
+    base = end - delta
+    if end.tzinfo is None:
+        # A naive stamp is UTC wall clock, and ``.floor`` on one rounds down to
+        # the same wall clock, so flooring in integer nanoseconds is the same
+        # result. The nanosecond path avoids building a floor index per call,
+        # and this runs once per bar of a backtest. Every interval this parses
+        # divides the UTC epoch exactly, so whole multiples of the interval
+        # below align with the offset alias ``.floor`` would use.
+        step_ns = int(delta.total_seconds()) * 1_000_000_000
+        if step_ns > 0:
+            return pd.Timestamp((base.value // step_ns) * step_ns)
+    return base.floor(_interval_floor_freq(interval))
 
 
 def bar_close_utc(bar_open, interval: str) -> pd.Timestamp:

@@ -16,6 +16,14 @@ running equity) and speaks two surfaces:
   so fills price on closed tradable bars, honor the entry/exit timing rules,
   and record into the same ledger that ``Backtester.compute_equity_curve`` /
   ``calculate_performance_metrics`` read.
+
+Option orders price from an injected ``QuoteSource``: a single option leg fills
+at its real consolidated quote mid, never at its underlying's close. A
+multi-leg (combo) order is not fillable by this plain client — it reports no
+fill rather than partially filling an order whose whole-group semantics it
+cannot honor; a strategy that needs combo execution supplies its own execution
+client on top of this one. ``addon_data`` on an order is carried verbatim onto
+the fills it produces so producers can tag their own records.
 """
 
 from __future__ import annotations
@@ -26,7 +34,13 @@ from datetime import time
 
 import pandas as pd
 
+from quant.data.options import (
+    CbboQuoteMissingError,
+    QuoteSource,
+    resolve_option_quotes,
+)
 from quant.instruments.base import Instrument
+from quant.instruments.option import OptionInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
@@ -41,6 +55,26 @@ from quant.venue.base import (
 )
 
 
+def _slice_manage_frame(
+    df_manage: pd.DataFrame,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Slice the manage frame to a time window (whole frame when unbounded)."""
+    if not isinstance(df_manage, pd.DataFrame) or df_manage.empty:
+        return df_manage
+    idx = df_manage.index
+    if start is not None and end is not None:
+        mask = (idx >= start) & (idx <= end)
+    elif start is not None:
+        mask = idx >= start
+    elif end is not None:
+        mask = idx <= end
+    else:
+        return df_manage
+    return df_manage[mask]
+
+
 class BacktestExecutionClient:
     """Backtest fill engine: typed ``Order`` -> simulated fill + run ledger.
 
@@ -53,6 +87,13 @@ class BacktestExecutionClient:
     rules (``T+I+DATA_DELAY`` with slippage), and record into the injected
     run ledger (positions, ``trade_log``, ``running_equity``) from which the
     backtester computes the equity curve and performance metrics.
+
+    An option leg is never priced from its underlying tradable close: every
+    option fill (entry, intraday exit, force-close) reads the real two-sided
+    quote-surface row for that leg at the fill stamp.  A leg the quote source
+    cannot price aborts the fill — the caller decides whether to defer the
+    close and settle the position later; a caller that supplies its own
+    execution client owns that settlement policy.
 
     The ledger lists are injected by reference, so ``Backtester`` keeps its
     own ``trade_log`` / positions attributes and reads the run's results back
@@ -82,6 +123,7 @@ class BacktestExecutionClient:
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
+        quote_source: QuoteSource | None = None,
     ) -> None:
         self.config = config
         self.ticker = ticker
@@ -112,8 +154,21 @@ class BacktestExecutionClient:
         self._price_source: Callable[[Order], float | None] = price_source or (
             lambda _order: None
         )
+        # Injected quote surface for option fill pricing.
+
+        self._quote_source: QuoteSource | None = quote_source
         # Fill-clock cadence default (overridden per submission by the engine).
         self._cadence: str = "1h"
+
+    @property
+    def quote_source(self) -> QuoteSource | None:
+        """The injected option-quote surface the fill path prices from.
+
+        Readable by the strategy's fetch so the decision surface and the
+        fill-time surface always come from the same source inside a hermetic run
+        (also wired to the live venue).
+        """
+        return self._quote_source
 
     # ── Ledger sync (Backtester reads these after the run) ────────────────
     @property
@@ -138,6 +193,27 @@ class BacktestExecutionClient:
         except (TypeError, ValueError):
             return 0
 
+    def _option_fill_price(self, order: Order, fill_time: pd.Timestamp) -> float | None:
+        """Real quote mid for a single option-leg *order*, or ``None``.
+
+        An ``OptionInstrument`` fills at the mid of its own two-sided quote at
+        the fill stamp (never at its underlying's close). ``None`` when the
+        instrument is not an option, no quote source is configured, or no usable
+        at-or-before row exists — the caller then reports no fill.
+        """
+        inst = order.instrument
+        if not isinstance(inst, OptionInstrument):
+            return None
+        if inst.expiration is None or inst.option_kind is None or inst.strike is None:
+            return None
+        try:
+            quote = resolve_option_quotes(
+                [inst], fill_time, quote_source=self._quote_source
+            )[inst]
+        except CbboQuoteMissingError:
+            return None
+        return quote.mid if quote.mid > 0 else None
+
     # ── entry/exit fill simulation (typed-order seam) ────────────────────
     def submit(
         self,
@@ -152,16 +228,27 @@ class BacktestExecutionClient:
         Two pricing paths share one seam. With a tick timestamp (*now*), the
         fill is priced on the tradable (raw) close of the first closed bar at/
         after the fill clock ``T+I+DATA_DELAY`` (``calculate_fill_time``) — the
-        author body ran on adjusted bars while execution is in tradable space
-        with per-side slippage. Without a clock (direct seam calls), the fill
+        author body ran on adjusted bars while execution is in tradable space.
+        An option leg prices from its own real consolidated quote mid instead
+        of the underlying close. Without a clock (direct seam calls), the fill
         prices at the injected ``price_source`` with the same limit-crossing
-        rule. Both paths route through ``_apply_fill``, so every applied fill
-        books its realized dollar PnL (via ``Instrument.pnl``) immediately and
-        a full close also appends the trade-log entry; an order with no
-        resolvable positive price (or an unfilled limit), or with no attached
-        portfolio to apply to, reports ``None``. ``reference_price`` is
-        accepted for shared-loop parity with the live client and unused here.
+        rule.  An order with no resolvable positive price (or an unfilled
+        limit) reports ``None``; an opening order spins up a Position in the
+        portfolio, an opposing order closes/reduces it and settles a trade-log
+        entry when the position closes.  ``reference_price`` is accepted for
+        shared-loop parity with the live client and unused here.
         """
+        if order.legs:
+            # Multi-leg orders need whole-group semantics this plain client
+            # cannot honor; filling the primary leg alone would be a silent
+            # lie, so report no fill and leave combo execution to a strategy
+            # that supplies its own execution client on top of this one.
+            self._log.warning(
+                "[%s] multi-leg order unsupported by the plain backtest "
+                "execution client — skipped",
+                order.strategy,
+            )
+            return None
         # Qty floor aligned with the live seam: any positive quantity fills
         # (fractional shares included); a non-positive magnitude is rejected
         # here (the Order boundary already rejects negative / non-finite
@@ -181,7 +268,7 @@ class BacktestExecutionClient:
                 return None  # pricing a tick fill requires the strategy config
             cadence = cadence or self._cadence or "1h"
             fill_time = calculate_fill_time(now_ts, cadence, self._data_delay())
-            df_entry = self._slice_manage(start=fill_time)
+            df_entry = _slice_manage_frame(self.df_manage, start=fill_time)
             if df_entry.empty:
                 return None
             try:
@@ -197,11 +284,21 @@ class BacktestExecutionClient:
                 return None
             if raw_market <= 0:
                 return None
-            direction = 1 if order.side is Side.BUY else -1
-            market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
-            fill_price = self._resolve_fill_price(order, market)
-            if fill_price is None or fill_price <= 0:
-                return None
+            if isinstance(order.instrument, OptionInstrument):
+                # A standalone option leg always prices from the real CBBO
+                # surface; a leg the quote source cannot price aborts (no
+                # underlying-close fallback — an option is not its underlying).
+                fill_price = self._option_fill_price(order, fill_time)
+                if fill_price is None or fill_price <= 0:
+                    return None
+            else:
+                direction = 1 if order.side is Side.BUY else -1
+                market = apply_slippage(
+                    fill_config, raw_market, direction, is_entry=True
+                )
+                fill_price = self._resolve_fill_price(order, market)
+                if fill_price is None or fill_price <= 0:
+                    return None
             fill = Fill(
                 venue=order.venue,
                 symbol=order.instrument.symbol,
@@ -211,6 +308,7 @@ class BacktestExecutionClient:
                 strategy=order.strategy,
                 instrument=order.instrument,
                 timestamp=fill_time,
+                addon_data=dict(order.addon_data or {}),
             )
             return self._apply_fill(order, fill)
 
@@ -231,6 +329,7 @@ class BacktestExecutionClient:
             price=fill_price,
             strategy=order.strategy,
             instrument=order.instrument,
+            addon_data=dict(order.addon_data or {}),
         )
         return self._apply_fill(order, fill)
 
@@ -260,7 +359,9 @@ class BacktestExecutionClient:
         """
         if self.portfolio is None:
             return None
-        key = (order.venue, order.instrument.symbol)
+        # The portfolio keys off the FILL's instrument (a re-centered composite
+        # leg fills a different strike than the submitted order proposes).
+        key = fill.key
         existing = self.portfolio.position(*key)
         if existing is None:
             # Opening fill: no prior position, nothing realized to book.
@@ -391,9 +492,15 @@ class BacktestExecutionClient:
                 position.symbol,
             )
             return
-        side_dir = 1 if side is Side.BUY else -1
-        market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
-        fill_price = self._resolve_fill_price(order, market)
+        if isinstance(instrument, OptionInstrument):
+            # An option leg always prices a close from the real CBBO surface; a
+            # leg the quote source cannot price at this exit stamp is left open (an
+            # option is not its underlying, so no underlying-close fallback).
+            fill_price = self._option_fill_price(order, exit_time)
+        else:
+            side_dir = 1 if side is Side.BUY else -1
+            market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
+            fill_price = self._resolve_fill_price(order, market)
         if fill_price is None or fill_price <= 0:
             return
         fill = Fill(
@@ -405,6 +512,7 @@ class BacktestExecutionClient:
             strategy=order.strategy,
             instrument=instrument,
             timestamp=exit_time,
+            addon_data=dict(order.addon_data or {}),
         )
         self._apply_fill(order, fill)
 
@@ -421,7 +529,7 @@ class BacktestExecutionClient:
 
     # ── End-of-run ─────────────────────────────────────────────────────────
     def force_close_remaining(self) -> None:
-        """Close any positions still active at the end of the backtest."""
+        """Force-close any positions still active at the end of the backtest."""
         if self.portfolio is None:
             return
         open_positions = [
@@ -432,28 +540,6 @@ class BacktestExecutionClient:
         self._log.info("Force-closing %d remaining position(s).", len(open_positions))
         for pos in list(open_positions):
             self._force_close(pos)
-
-    # ── Shared helpers ─────────────────────────────────────────────────────
-    def _slice_manage(
-        self,
-        start: str | pd.Timestamp | None = None,
-        end: str | pd.Timestamp | None = None,
-    ) -> pd.DataFrame:
-        """Slice manage-resolution data for a time window."""
-        if self.df_manage.empty:
-            return self.df_manage
-
-        idx = self.df_manage.index
-
-        if start is not None and end is not None:
-            mask = (idx >= start) & (idx <= end)
-        elif start is not None:
-            mask = idx >= start
-        elif end is not None:
-            mask = idx <= end
-        else:
-            return self.df_manage
-        return self.df_manage[mask]
 
 
 class BacktestVenue(BaseVenue):

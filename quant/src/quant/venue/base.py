@@ -283,7 +283,7 @@ class BaseVenue:
         source per datatype — a second attach replaces the first (the venue
         does not fan a datatype across sources).
         """
-        key = datatype.value if not isinstance(datatype, str) else datatype
+        key = str(datatype)
         self._data_sources[key] = source
 
     def get_data(
@@ -303,11 +303,11 @@ class BaseVenue:
         datatype and raises when no source serves it — a missing data root is
         a wiring bug, not a valid read of nothing.
         """
-        source = self._data_sources.get(subscription.datatype.value)
+        source = self._data_sources.get(subscription.datatype)
         if source is None:
             raise ValueError(
                 f"venue {self.id!r} has no data source for datatype "
-                f"{subscription.datatype.value!r}; attach one with "
+                f"{subscription.datatype!r}; attach one with "
                 "add_data_source(datatype, source) before reading."
             )
         return source.get_data(

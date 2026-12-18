@@ -70,7 +70,7 @@ class BacktestDataHandler:
         subscription once; ``get_data`` then serves index windows from the
         buffer with no re-fetch or re-parse per bar.
         """
-        if subscription.datatype is not Datatype.BARS:
+        if subscription.datatype != Datatype.BARS:
             raise ValueError(
                 f"BacktestDataHandler seeds bars buffers only, got {subscription.datatype}"
             )
@@ -99,7 +99,7 @@ class BacktestDataHandler:
         current bar, so a mid-session cutoff never includes a bar that has not
         yet closed — the same closed-bar rule the live fetch path applies.
         """
-        if subscription.datatype is not Datatype.BARS:
+        if subscription.datatype != Datatype.BARS:
             raise ValueError(
                 f"BacktestDataHandler ships bars only, got {subscription.datatype}"
             )

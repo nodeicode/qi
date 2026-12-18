@@ -172,7 +172,7 @@ class MemBarsAggregator:
         The live edge equals ``all`` (adjustment rewrites history, never the
         tail), so a subscription buffer maps to the ``"all"`` key.
         """
-        if subscription.datatype is not Datatype.BARS:
+        if subscription.datatype != Datatype.BARS:
             raise ValueError(f"MemBars streams bars only, got {subscription.datatype}")
         return (subscription.instrument.symbol.upper(), subscription.cadence, "all")
 

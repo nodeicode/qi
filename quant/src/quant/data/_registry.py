@@ -97,6 +97,10 @@ def _builtin(name: str) -> Callable[..., Any] | None:
         from quant.data.data_handler import AlpacaDataHandler  # noqa: PLC0415
 
         return AlpacaDataHandler
+    if name == "option_quotes":
+        from quant.data.options import OptionBarQuoteHandler  # noqa: PLC0415
+
+        return OptionBarQuoteHandler
     return None
 
 
@@ -111,7 +115,7 @@ def _entry_point(name: str) -> Callable[..., Any] | None:
 def _available() -> list[str]:
     """Sorted data-source names from the registry, built-ins, and entry points."""
     names = set(_REGISTRY)
-    names |= {"alpaca", "backtest"}
+    names |= {"alpaca", "backtest", "option_quotes"}
     names.update(ep.name for ep in entry_points(group=DATASOURCE_ENTRY_POINT_GROUP))
     return sorted(names)
 

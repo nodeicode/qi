@@ -1004,7 +1004,7 @@ class AlpacaDataHandler:
         engine's ``get_historical_data`` path share one source of truth with
         the same canonical column shape.
         """
-        if subscription.datatype is not Datatype.BARS:
+        if subscription.datatype != Datatype.BARS:
             raise ValueError(
                 f"AlpacaDataHandler ships bars only, got {subscription.datatype}"
             )
