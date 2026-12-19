@@ -2,12 +2,14 @@
 
 The port generalizes from ``get_historical_data(ticker, start, end, interval)``
 to a per-``(instrument, datatype, cadence)`` **subscription** that a strategy
-declares and the data handler fulfills. ``bars`` is the shipped datatype.
-``Subscription`` carries the typed ``Instrument`` (not a bare ticker), the
-datatype, and the cadence string, with a canonical ``key`` so backtest replay
-and the live stream fulfil the *same* buffer. ``BARS_COLUMNS`` and
-``normalize_bars_frame`` pin the canonical OHLCV shape both roots must emit so
-research-to-live parity holds by construction.
+declares and the data handler fulfills. ``bars`` is the engine's decision
+datatype; ``quotes``, ``spreads``, ``option_chain``, and ``order_book`` are the
+research/execution inputs carried by the same typed surface. ``Subscription``
+carries the typed ``Instrument`` (not a bare ticker), the datatype, and the
+cadence string, with a canonical ``key`` so backtest replay and the live stream
+fulfil the *same* buffer. ``BARS_COLUMNS`` and ``normalize_bars_frame`` pin the
+canonical OHLCV shape both roots must emit so research-to-live parity holds by
+construction; the other datatypes pin their shapes in ``market_data``.
 """
 
 from __future__ import annotations
@@ -25,9 +27,21 @@ BARS_COLUMNS: tuple[str, ...] = ("Open", "High", "Low", "Close", "Volume")
 
 
 class Datatype(StrEnum):
-    """Typed data kinds the port ships. ``BARS`` is the v1 datatype."""
+    """Typed market-data kinds a subscription can request.
+
+    ``BARS`` is the OHLCV time series the engine consumes directly. The other
+    kinds are research/execution inputs: ``QUOTES`` (top of book),
+    ``SPREADS`` (a multi-leg spread priced from its legs), ``OPTION_CHAIN`` (a
+    contract cross-section), and ``ORDER_BOOK`` (depth rows). Providers declare
+    which kinds they publish; requesting an unpublished kind raises a
+    capability error rather than returning a mis-shaped frame.
+    """
 
     BARS = "bars"
+    QUOTES = "quotes"
+    SPREADS = "spreads"
+    OPTION_CHAIN = "option_chain"
+    ORDER_BOOK = "order_book"
 
 
 def normalize_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -57,8 +71,9 @@ class Subscription:
     """A strategy-declared ``(instrument, datatype, cadence)`` data request.
 
     ``instrument`` is the typed instrument (symbol + venue); ``datatype`` is a
-    :class:`Datatype` (``bars`` today); ``cadence`` is the bar interval string
-    (``"1d"`` / ``"1h"`` / ``"15m"`` / ``"1m"``). ``key`` is the canonical
+    :class:`Datatype`; ``cadence`` is the bar interval string (``"1d"`` /
+    ``"1h"`` / ``"15m"`` / ``"1m"``) for time-series kinds, or a descriptive
+    cadence such as ``"snapshot"`` for a cross-section. ``key`` is the canonical
     identity used to key subscription buffers across backtest replay and the
     live stream.
     """

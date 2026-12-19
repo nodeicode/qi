@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from quant.data._times import parse_naive_utc
+from quant.data.market_data import UnsupportedDatatypeError
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
 
 
@@ -55,7 +56,7 @@ class SyntheticDataHandler:
         the live handler emit.
         """
         if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
+            raise UnsupportedDatatypeError(
                 f"SyntheticDataHandler ships bars only, got {subscription.datatype}"
             )
         # Canonicalize the caller's bounds the same way the live handler does:

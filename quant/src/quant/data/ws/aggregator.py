@@ -56,7 +56,9 @@ class MemBarsAggregator:
 
     _MEM_COLS = _MEM_COLS
 
-    def __init__(self, notify: threading.Event | None = None) -> None:
+    def __init__(
+        self, notify: threading.Event | None = None, *, rth_filter: bool = True
+    ) -> None:
         # key = (ticker, interval, adjustment) — the same triple get_historical_data
         # resolves, so the fast path needs no mapping.
         self._n: dict[tuple[str, str, str], int] = {}
@@ -70,6 +72,10 @@ class MemBarsAggregator:
         self._buckets: dict[tuple[str, str], dict[str, Any]] = {}
         # raised on every write so read-side waiters need not poll.
         self.notify = notify
+        # US-equity regular-hours filter. Futures and futures options trade
+        # outside 09:30-16:00 ET; the data handler disables the mask for such a
+        # basket so their bars are not silently dropped at finalize.
+        self.rth_filter = rth_filter
         # synced-frame cache: key -> (n_synced, DataFrame | None).  The read
         # boundary slices this instead of rebuilding the full frame from arrays
         # every time; appends (arrays only) invalidate it lazily by count.
@@ -365,7 +371,7 @@ class MemBarsAggregator:
             # Missing minutes → drop the bucket, never fabricate a bar.
             return
         ts = pd.Timestamp(cur["ts"], unit="ns")
-        if not self._is_rth(ts):
+        if self.rth_filter and not self._is_rth(ts):
             # Extended-hours buckets are dropped (get_historical_data output is
             # RTH-only; parity is preserved by dropping here as well).
             return

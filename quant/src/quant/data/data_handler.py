@@ -19,8 +19,20 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
+from quant.data.market_data import (
+    DataCapabilityError,
+    MarketDataCapabilities,
+    OptionChainQuery,
+    normalize_option_chain_frame,
+    normalize_order_book_frame,
+    normalize_quote_frame,
+)
+from quant.data.providers.alpaca import AlpacaMarketDataProvider
+from quant.data.providers.databento import DatabentoMarketDataProvider
+from quant.data.spreads import SpreadSpec, compose_spread_quotes
 from quant.data.subscription import Datatype, Subscription
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
+from quant.instruments import AssetClass, Instrument
 from quant.utils.time import (
     _ET,
     INTERVAL_ALIASES,
@@ -98,6 +110,9 @@ class AlpacaDataHandler:
         rate_limit_per_min: int = 200,
         clients: dict | None = None,
         logger: logging.Logger | None = None,
+        dataset_by_venue: dict[str, str] | None = None,
+        quote_schema: str = "bbo-1s",
+        book_schema: str = "mbp-10",
     ):
         # Data handler is data-only: broker auth lives on the venue's ``clients``
         # ledger, injected here only for option-data reads (e.g. expirations).
@@ -138,12 +153,39 @@ class AlpacaDataHandler:
             secret_key=os.getenv("ALPACA_API_SECRET", ""),
         )
 
+        # One provider adapter answers quotes/chains/books; bars stay on the
+        # cache + MemBars path above because their settled-bar semantics are
+        # part of the engine contract, not a vendor call.
+        if self.provider == "databento":
+            self._market_provider = DatabentoMarketDataProvider(
+                getattr(self, "databento_client", None),
+                dataset_by_venue=dataset_by_venue,
+                quote_schema=quote_schema,
+                book_schema=book_schema,
+                logger=self.logger,
+            )
+        else:
+            self._market_provider = AlpacaMarketDataProvider(
+                self.stock_client, self.option_historical_client, logger=self.logger
+            )
+
+        # Session filter flag for the live store: equity RTH only. Futures and
+        # futures options trade nearly 24h, so applying the equity mask would
+        # silently drop their bars. ``reconcile_streams`` updates this from the
+        # declared subscription union before a stream starts.
+        self._mem_rth = True
+
         # Initialize StockDataCache; the provider is part of the cache identity
         # so an Alpaca-populated cache can never satisfy a Databento request
-        # (and vice versa) from the shared machine-level root.
+        # (and vice versa) from the shared machine-level root. Databento spans
+        # several datasets (equities, CME, OPRA), so the dataset is appended to
+        # the identity below: the ticker "ES" must not serve Eversource bars
+        # for a CME future.
+        self._cache_dir = cache_dir
         self._cache = StockDataCache(
             cache_dir=cache_dir, provider=self.provider, verbose=True
         )
+        self._caches: dict[str, StockDataCache] = {self.provider: self._cache}
 
         # Rate Limiting
         self.rate_limit_per_min = rate_limit_per_min
@@ -163,6 +205,23 @@ class AlpacaDataHandler:
         # The currently-active stream basket (symbols, interval): the diff
         # target for `reconcile_streams`, so an unchanged basket is a no-op.
         self._active_bar_stream: tuple[tuple[str, ...], str | None] | None = None
+
+    def capabilities(self) -> MarketDataCapabilities:
+        """Declare the datatypes the active provider can publish."""
+        return self._market_provider.capabilities()
+
+    def _cache_for(self, dataset: str | None) -> StockDataCache:
+        """Return the cache facade for *dataset* (one identity per dataset)."""
+        if self.provider != "databento" or not dataset:
+            return self._cache
+        key = f"databento:{dataset}"
+        cache = self._caches.get(key)
+        if cache is None:
+            cache = StockDataCache(
+                cache_dir=self._cache_dir, provider=key, verbose=True
+            )
+            self._caches[key] = cache
+        return cache
 
     def seed_mem_bars(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
         """Seed one adjustment key from a REST frame (warmup hook). Off the decision
@@ -223,6 +282,10 @@ class AlpacaDataHandler:
             return "serve"
         if needed == cov1 + _interval_timedelta(interval):
             return "wait"
+        if not self._mem_rth:
+            # Futures/futures-options sessions are not the US equity RTH
+            # window; only the next-bucket boundary is a real stream edge.
+            return "miss"
         try:
             nxt = _SESSION.next_open_after(
                 cov1
@@ -245,7 +308,14 @@ class AlpacaDataHandler:
             return "miss"
 
     def _mem_ensure_head(
-        self, ticker: str, interval: str, adjustment: str, s0, cov0
+        self,
+        ticker: str,
+        interval: str,
+        adjustment: str,
+        s0,
+        cov0,
+        *,
+        dataset: str | None = None,
     ) -> pd.Timestamp | None:
         """Return the store head to slice from for a request starting at *s0*
         (healing the store when the disk holds head rows the memory lacks), or
@@ -267,13 +337,14 @@ class AlpacaDataHandler:
             if seen == cov0 and healed:
                 return cov0
         ci = f"{interval}_raw" if adjustment == "raw" else interval
-        head = self._cache.get(ticker, s0, cov0, ci)
+        head = self._cache_for(dataset).get(ticker, s0, cov0, ci)
         disk_head = head if head is not None else pd.DataFrame()
         disk_had_head = not disk_head.empty
         if disk_had_head:
             disk_head = self._finalize_equity_index(
                 disk_head.rename(columns=_BARS_RENAME),
                 interval,
+                rth=self._mem_rth,
             )
             disk_had_head = not disk_head.empty
             if disk_had_head and not (disk_head.index < cov0).any():
@@ -325,6 +396,13 @@ class AlpacaDataHandler:
         """
         tickers = sorted({str(sub.instrument.symbol).upper() for sub in subscriptions})
         intervals = sorted({str(sub.cadence).lower() for sub in subscriptions})
+        # A basket is RTH-filtered only when every streamed instrument is an
+        # equity or equity option. Any futures leg turns the filter off for the
+        # whole basket (extended hours are preferable to dropping futures data).
+        self._mem_rth = all(
+            self._is_equity_session(sub.instrument) for sub in subscriptions
+        )
+        self._bars.rth_filter = self._mem_rth
         supported = [i for i in intervals if i in self._STREAM_INTERVALS]
         interval = supported[0] if supported else None
         desired = (tuple(tickers), interval)
@@ -433,6 +511,8 @@ class AlpacaDataHandler:
         adjustment: str = "all",
         use_cache: bool = False,
         cache_interval: str | None = None,
+        dataset: str | None = None,
+        stype_in: str | None = None,
     ) -> pd.DataFrame:
         """Helper to fetch data from the configured provider."""
         adjustment = adjustment.lower()
@@ -448,12 +528,20 @@ class AlpacaDataHandler:
         req_end = _ns_end.tz_localize("UTC")
 
         if self.provider == "databento":
-            df = self._fetch_from_databento(ticker, start, end, interval)
-            # Databento caching logic
+            df = self._fetch_from_databento(
+                ticker,
+                start,
+                end,
+                interval,
+                dataset=dataset,
+                stype_in=stype_in,
+            )
+            # Databento caching logic (one cache identity per dataset).
+            cache = self._cache_for(dataset)
             if use_cache and cache_interval:
                 if not df.empty:
-                    self._cache.put(ticker, req_start, req_end, cache_interval, df)
-                self._cache.update_coverage(ticker, cache_interval, req_start, req_end)
+                    cache.put(ticker, req_start, req_end, cache_interval, df)
+                cache.update_coverage(ticker, cache_interval, req_start, req_end)
             return df
 
         # Alpaca logic
@@ -616,6 +704,18 @@ class AlpacaDataHandler:
         {"1m", "5m", "15m", "30m", "60m", "1h", "2h", "4h"}
     )
 
+    @staticmethod
+    def _is_equity_session(instrument: Instrument) -> bool:
+        """True when *instrument* trades the US equity RTH session."""
+        if instrument.asset_class is AssetClass.EQUITY:
+            return True
+        if instrument.asset_class is AssetClass.OPTION:
+            underlying = instrument.underlying
+            return (
+                underlying is not None and underlying.asset_class is AssetClass.EQUITY
+            )
+        return False
+
     def _filter_market_hours(self, df: pd.DataFrame, interval: str) -> pd.DataFrame:
         """Filter intraday data to regular US market hours (9:30-16:00 ET).
 
@@ -636,15 +736,19 @@ class AlpacaDataHandler:
         _et_min = _et_hour * 60 + _et_minute
         return df[(_et_min >= 570) & (_et_min < 960)]  # 9:30-16:00 ET
 
-    def _finalize_equity_index(self, df: pd.DataFrame, interval: str) -> pd.DataFrame:
-        """Apply RTH filter and return intraday indexes as UTC-naive.
+    def _finalize_equity_index(
+        self, df: pd.DataFrame, interval: str, *, rth: bool = True
+    ) -> pd.DataFrame:
+        """Apply the optional RTH filter and return intraday indexes as UTC-naive.
 
         Daily bars keep vendor timezone (typically UTC-aware) so strategies can
         map to ET session dates via ``to_et_session_midnight``.  Intraday bars
         are normalized to UTC-naive (naive == UTC wall clock) at the handler
-        boundary so consumers do not re-localize.
+        boundary so consumers do not re-localize. ``rth=False`` keeps the full
+        futures/24-hour session while still applying the timestamp contract.
         """
-        df = self._filter_market_hours(df, interval)
+        if rth:
+            df = self._filter_market_hours(df, interval)
         if df.empty or interval not in self._INTRADAY_INTERVALS:
             return df
         if not isinstance(df.index, pd.DatetimeIndex):
@@ -678,6 +782,10 @@ class AlpacaDataHandler:
         interval: str,
         use_cache=True,
         adjustment="all",
+        *,
+        dataset: str | None = None,
+        stype_in: str | None = None,
+        rth: bool = True,
     ) -> pd.DataFrame:
         """
         Get historical data with caching support.
@@ -689,6 +797,9 @@ class AlpacaDataHandler:
             interval: Data interval (1m, 5m, 15m, 1h, 1d)
             use_cache: Whether to use cached data (default: True)
             adjustment: 'all' (split/div adjusted) or 'raw' (unadjusted)
+            dataset: Databento dataset override (futures/options routing)
+            stype_in: Databento input symbology override (raw/continuous/parent)
+            rth: Apply the US equity regular-hours filter to intraday bars
 
         Returns:
             DataFrame with historical price data
@@ -731,7 +842,12 @@ class AlpacaDataHandler:
                 # next real bar the stream is about to bank, else fall to REST below.
                 if _mode == "serve" and s0 <= _cov1:
                     _head = self._mem_ensure_head(
-                        ticker, interval, adjustment, s0, _cov0
+                        ticker,
+                        interval,
+                        adjustment,
+                        s0,
+                        _cov0,
+                        dataset=dataset,
                     )
                     if _head is not None and _head <= s1:
                         _out = self._bars.window(_key, _head, s1)
@@ -764,7 +880,12 @@ class AlpacaDataHandler:
                             break
                         if _needed <= _cov1 and s0 <= _cov1:
                             _head = self._mem_ensure_head(
-                                ticker, interval, adjustment, s0, _cov0
+                                ticker,
+                                interval,
+                                adjustment,
+                                s0,
+                                _cov0,
+                                dataset=dataset,
                             )
                             if _head is not None and _head <= s1:
                                 _out = self._bars.window(_key, _head, s1)
@@ -808,17 +929,16 @@ class AlpacaDataHandler:
             cache_interval = f"{interval}_raw"
 
         if use_cache:
+            cache = self._cache_for(dataset)
             # Check coverage first
-            cov_min, cov_max = self._cache.get_coverage(ticker, cache_interval)
+            cov_min, cov_max = cache.get_coverage(ticker, cache_interval)
 
             req_start_utc, req_end_utc = parse_naive_utc(start_dt, end_dt)
 
             # Arrow coverage is segment-based.  A min/max envelope can hide an
             # interior provider failure, so repair every actual gap before the
             # legacy head/tail fast path considers this range complete.
-            uncovered = self._cache.missing_ranges(
-                ticker, start_dt, end_dt, cache_interval
-            )
+            uncovered = cache.missing_ranges(ticker, start_dt, end_dt, cache_interval)
             interior_gap = (
                 bool(uncovered)
                 and cov_min is not None
@@ -843,20 +963,20 @@ class AlpacaDataHandler:
                         adjustment,
                         use_cache=True,
                         cache_interval=cache_interval,
+                        dataset=dataset,
+                        stype_in=stype_in,
                     )
-                repaired = self._cache.get_superset(
-                    ticker, start_dt, end_dt, cache_interval
-                )
+                repaired = cache.get_superset(ticker, start_dt, end_dt, cache_interval)
                 if repaired is None:
                     raise HistoricalDataCoverageError(
                         f"Cache coverage remains incomplete for {ticker} "
                         f"[{start}, {end}] after gap repair"
                     )
                 if repaired.empty:
-                    return self._finalize_equity_index(repaired, interval)
+                    return self._finalize_equity_index(repaired, interval, rth=rth)
                 repaired = repaired.rename(columns=_BARS_RENAME)
                 repaired["symbol"] = ticker
-                return self._finalize_equity_index(repaired, interval)
+                return self._finalize_equity_index(repaired, interval, rth=rth)
 
             # If we have coverage
             if cov_min and cov_max:
@@ -878,7 +998,7 @@ class AlpacaDataHandler:
                     # miss (every retry raced a concurrent supersede, or the
                     # day's partition is missing) — fetch and re-cache instead
                     # of serving empty as a covered cache hit.
-                    df = self._cache.get(ticker, start_dt, end_dt, cache_interval)
+                    df = cache.get(ticker, start_dt, end_dt, cache_interval)
                     if df is None:
                         df = self._fetch_api_data(
                             ticker,
@@ -888,6 +1008,8 @@ class AlpacaDataHandler:
                             adjustment,
                             use_cache=True,
                             cache_interval=cache_interval,
+                            dataset=dataset,
+                            stype_in=stype_in,
                         )
                     if df is None:
                         df = pd.DataFrame()
@@ -902,7 +1024,7 @@ class AlpacaDataHandler:
                             interval,
                             len(df),
                         )
-                    return self._finalize_equity_index(df, interval)
+                    return self._finalize_equity_index(df, interval, rth=rth)
 
                 # Partial coverage
                 df_head = pd.DataFrame()
@@ -922,6 +1044,8 @@ class AlpacaDataHandler:
                         adjustment,
                         use_cache=True,
                         cache_interval=cache_interval,
+                        dataset=dataset,
+                        stype_in=stype_in,
                     )
 
                 if needs_tail:
@@ -937,10 +1061,12 @@ class AlpacaDataHandler:
                         adjustment,
                         use_cache=True,
                         cache_interval=cache_interval,
+                        dataset=dataset,
+                        stype_in=stype_in,
                     )
 
                 # Return combined from cache - since we just fetched/cached the missing parts
-                df_mid = self._cache.get(ticker, start_dt, end_dt, cache_interval)
+                df_mid = cache.get(ticker, start_dt, end_dt, cache_interval)
 
                 # Prepare parts for robust merge
                 parts = []
@@ -967,7 +1093,7 @@ class AlpacaDataHandler:
                     combined = combined[~combined.index.duplicated(keep="last")]
                     combined = combined.sort_index()
                     combined["symbol"] = ticker
-                    return self._finalize_equity_index(combined, interval)
+                    return self._finalize_equity_index(combined, interval, rth=rth)
                 else:
                     # Fallthrough if get returns None/Empty but we fetched ???
                     # This might happen if fetch returned empty DF (no data for that period).
@@ -983,10 +1109,12 @@ class AlpacaDataHandler:
             adjustment,
             use_cache=use_cache,
             cache_interval=cache_interval,
+            dataset=dataset,
+            stype_in=stype_in,
         )
 
         # Note: Cache is updated inside _fetch_api_data if use_cache is True
-        return self._finalize_equity_index(df, interval)
+        return self._finalize_equity_index(df, interval, rth=rth)
 
     def get_data(
         self,
@@ -996,26 +1124,208 @@ class AlpacaDataHandler:
         *,
         use_cache: bool = True,
         adjustment: str | None = None,
+        feed: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription for ``[start, end]``.
+        """Fulfill any typed subscription for ``[start, end]``.
 
-        Routes the subscription's instrument symbol and cadence into the
-        existing live fetch/cache path so a ``bars`` subscription and the
-        engine's ``get_historical_data`` path share one source of truth with
-        the same canonical column shape.
+        Bars keep their existing fetch/cache/MemBars path; the other datatypes
+        route to the active provider adapter and return the canonical shape for
+        that datatype. ``SPREADS`` is not a single-instrument request — use
+        :meth:`get_spreads` with a :class:`SpreadSpec` so the legs are explicit.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"AlpacaDataHandler ships bars only, got {subscription.datatype}"
+        datatype = Datatype(subscription.datatype)
+        instrument = subscription.instrument
+        if self.provider == "alpaca" and (
+            instrument.asset_class is AssetClass.FUTURE
+            or (
+                instrument.asset_class is AssetClass.OPTION
+                and instrument.underlying is not None
+                and instrument.underlying.asset_class is AssetClass.FUTURE
             )
-        return self.get_historical_data(
-            ticker=subscription.instrument.symbol,
-            start=start,
-            end=end,
-            interval=subscription.cadence,
-            use_cache=use_cache,
-            adjustment=adjustment or "all",
+        ):
+            raise DataCapabilityError(
+                "Alpaca publishes no futures or futures-options market data; "
+                "use DatabentoDataHandler"
+            )
+        if datatype is Datatype.BARS:
+            if (
+                self.provider == "alpaca"
+                and instrument.asset_class is AssetClass.OPTION
+            ):
+                return self._get_option_bars(
+                    instrument.symbol,
+                    start,
+                    end,
+                    subscription.cadence,
+                )
+            dataset, stype_in = self._provider_route(instrument)
+            return self.get_historical_data(
+                ticker=instrument.symbol,
+                start=start,
+                end=end,
+                interval=subscription.cadence,
+                use_cache=use_cache,
+                adjustment=adjustment or "all",
+                dataset=dataset,
+                stype_in=stype_in,
+                rth=self._is_equity_session(instrument),
+            )
+        if datatype is Datatype.QUOTES:
+            return self.get_quotes(subscription, start, end, feed=feed, latest=False)
+        if datatype is Datatype.ORDER_BOOK:
+            return self.get_order_book(subscription, start, end, feed=feed)
+        if datatype is Datatype.OPTION_CHAIN:
+            # A chain is requested for an underlying; if the subscription names
+            # one contract, resolve to its underlying rather than chaining the
+            # contract itself.
+            underlying = (
+                instrument.underlying
+                if instrument.asset_class is AssetClass.OPTION
+                and instrument.underlying is not None
+                else instrument
+            )
+            query = OptionChainQuery(underlying=underlying, start=start, end=end)
+            return self.get_option_chain(query, feed=feed)
+        if datatype is Datatype.SPREADS:
+            raise DataCapabilityError(
+                "a spreads subscription needs explicit legs; call "
+                "get_spreads(SpreadSpec(...), start, end) instead of get_data"
+            )
+        raise DataCapabilityError(f"unsupported datatype {datatype!r}")
+
+    def _get_option_bars(self, ticker: str, start, end, interval: str) -> pd.DataFrame:
+        """Fetch historical option bars from Alpaca's option data client.
+
+        Option bars use the same canonical OHLCV shape as equity bars but a
+        different Alpaca client. They bypass the stock cache because the cache
+        key is equity-shaped; a caller that needs repeatable option research
+        should persist the returned frame itself.
+        """
+        from alpaca.data.requests import OptionBarsRequest  # noqa: PLC0415
+
+        interval = self._normalize_interval(interval)
+        timeframe = self._map_interval_to_timeframe(interval)
+        start_ts, end_ts = parse_naive_utc(start, end)
+        response = self.option_historical_client.get_option_bars(
+            OptionBarsRequest(
+                symbol_or_symbols=ticker,
+                timeframe=timeframe,
+                start=start_ts.tz_localize("UTC"),
+                end=end_ts.tz_localize("UTC"),
+            )
         )
+        try:
+            bars = response[ticker]
+        except (KeyError, TypeError):
+            bars = []
+        if not bars:
+            return self._finalize_equity_index(pd.DataFrame(), interval)
+        frame = pd.DataFrame(
+            [
+                {
+                    "timestamp": bar.timestamp,
+                    "Open": bar.open,
+                    "High": bar.high,
+                    "Low": bar.low,
+                    "Close": bar.close,
+                    "Volume": bar.volume,
+                }
+                for bar in bars
+            ]
+        ).set_index("timestamp")
+        return self._finalize_equity_index(frame, interval)
+
+    def get_quotes(
+        self,
+        subscription: Subscription,
+        start,
+        end,
+        *,
+        feed: str | None = None,
+        latest: bool = False,
+    ) -> pd.DataFrame:
+        """Return top-of-book quotes in canonical quote shape.
+
+        ``latest=True`` asks for a snapshot; providers without historical
+        option quotes (Alpaca) require it for option instruments and raise a
+        capability error otherwise.
+        """
+        if Datatype(subscription.datatype) is not Datatype.QUOTES:
+            raise ValueError(
+                f"get_quotes expects a quotes subscription, got {subscription.datatype}"
+            )
+        frame = self._market_provider.quotes(
+            subscription.instrument, start, end, feed=feed, latest=latest
+        )
+        return normalize_quote_frame(frame)
+
+    def get_order_book(
+        self,
+        subscription: Subscription,
+        start,
+        end,
+        *,
+        depth: int = 1,
+        feed: str | None = None,
+    ) -> pd.DataFrame:
+        """Return depth-of-book rows in canonical long shape."""
+        if Datatype(subscription.datatype) is not Datatype.ORDER_BOOK:
+            raise ValueError(
+                "get_order_book expects an order-book subscription, got "
+                f"{subscription.datatype}"
+            )
+        frame = self._market_provider.order_book(
+            subscription.instrument, start, end, depth=depth, feed=feed
+        )
+        return normalize_order_book_frame(frame)
+
+    def get_option_chain(
+        self,
+        query: OptionChainQuery | Instrument,
+        *,
+        feed: str | None = None,
+    ) -> pd.DataFrame:
+        """Return one option-chain cross-section for an underlying instrument."""
+        if isinstance(query, Instrument):
+            query = OptionChainQuery(underlying=query)
+        frame = self._market_provider.option_chain(query, feed=feed)
+        return normalize_option_chain_frame(frame)
+
+    def get_spreads(
+        self,
+        spec: SpreadSpec,
+        start,
+        end,
+        *,
+        feed: str | None = None,
+        latest: bool = False,
+    ) -> pd.DataFrame:
+        """Price *spec* from its legs' canonical quotes over ``[start, end]``.
+
+        The spread is composed locally so Alpaca (legs only) and Databento
+        (native spread instruments) return the same shape. A native spread
+        symbol can still be requested as a single quote subscription when the
+        provider publishes it; this method is the provider-independent view.
+        """
+        leg_frames = [
+            (
+                leg,
+                self._market_provider.quotes(
+                    leg.instrument, start, end, feed=feed, latest=latest
+                ),
+            )
+            for leg in spec.legs
+        ]
+        return compose_spread_quotes(leg_frames)
+
+    def _provider_route(self, instrument: Instrument) -> tuple[str | None, str | None]:
+        """Databento dataset/symbology for *instrument* (None for Alpaca)."""
+        if isinstance(self._market_provider, DatabentoMarketDataProvider):
+            return (
+                self._market_provider.dataset_for(instrument),
+                self._market_provider.stype_for(instrument),
+            )
+        return None, None
 
     def _interval_to_schema(self, interval: str) -> str:
         """Convert interval string to Databento schema."""
@@ -1046,9 +1356,21 @@ class AlpacaDataHandler:
         )
 
     def _fetch_from_databento(
-        self, ticker: str, start: str, end: str, interval: str
+        self,
+        ticker: str,
+        start: str,
+        end: str,
+        interval: str,
+        *,
+        dataset: str | None = None,
+        stype_in: str | None = None,
     ) -> pd.DataFrame:
-        """Fetch historical data from Databento."""
+        """Fetch historical bars from Databento.
+
+        ``dataset`` / ``stype_in`` are resolved from the typed instrument by
+        ``get_data``; the ticker-based entry point keeps the original Nasdaq
+        default for callers that have not adopted typed instruments.
+        """
         schema = self._interval_to_schema(interval)
         client = getattr(self, "databento_client", None)
         if client is None:
@@ -1067,12 +1389,12 @@ class AlpacaDataHandler:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 data = client.timeseries.get_range(
-                    dataset="XNAS.ITCH",
+                    dataset=dataset or "XNAS.ITCH",
                     symbols=ticker,
                     schema=schema,
                     start=start,
                     end=end,
-                    stype_in="raw_symbol",
+                    stype_in=stype_in or "raw_symbol",
                 )
 
             df = data.to_df()
@@ -1132,10 +1454,11 @@ class AlpacaDataHandler:
         Args:
             older_than_days: If provided, only clear cache files older than this many days
         """
-        if older_than_days is not None:
-            self._cache.cleanup_old_entries(days_old=older_than_days)
-        else:
-            self._cache.clear_cache()
+        for cache in self._caches.values():
+            if older_than_days is not None:
+                cache.cleanup_old_entries(days_old=older_than_days)
+            else:
+                cache.clear_cache()
 
     def get_option_expirations(
         self, ticker: str, exp_gte: str, exp_lte: str, limit: int = 10
@@ -1172,3 +1495,18 @@ class AlpacaDataHandler:
         except Exception as e:
             self.logger.warning("Alpaca expiration lookup failed for %s: %s", ticker, e)
         return []
+
+
+class DatabentoDataHandler(AlpacaDataHandler):
+    """Databento-backed live handler with the same typed data surface.
+
+    The bar/fast-path implementation is shared with :class:`AlpacaDataHandler`
+    because cache and settled-bar semantics are provider-independent; only the
+    active provider adapter (dataset routing, symbology, schemas) changes. Use
+    this class by name when a strategy needs futures, options on futures,
+    historical option quotes, or Level-2 depth.
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("provider", "databento")
+        super().__init__(*args, **kwargs)
