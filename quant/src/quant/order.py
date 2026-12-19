@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import math
+import typing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -57,6 +58,16 @@ def _inst_to_schema(inst: Instrument) -> dict:
     return {"__cls__": type(inst).__name__, "fields": fields}
 
 
+def _enum_type(hint: object) -> type[enum.Enum] | None:
+    """The enum member type inside *hint* (directly or as a union argument)."""
+    if isinstance(hint, type) and issubclass(hint, enum.Enum):
+        return hint
+    for arg in typing.get_args(hint):
+        if isinstance(arg, type) and issubclass(arg, enum.Enum):
+            return arg
+    return None
+
+
 def _inst_from_schema(schema: dict) -> Instrument:
     """Rebuild a typed instrument from ``_inst_to_schema``'s canonical dict."""
     cls_name = schema["__cls__"]
@@ -66,14 +77,21 @@ def _inst_from_schema(schema: dict) -> Instrument:
         raise ValueError(
             f"Unsupported instrument class in order schema: {cls_name!r}"
         ) from None
+    # Resolve the concrete field types so archived ``StrEnum`` values (stored as
+    # their ``.value`` string) are restored to the typed member. Without this a
+    # round-tripped option instrument carries ``option_kind="call"`` instead of
+    # ``OptionKind.CALL`` — equal-by-value but not by identity, which breaks the
+    # ``is OptionKind.CALL`` branches in execution code.
+    hints = typing.get_type_hints(cls)
     fields: dict[str, Any] = {}
     for key, value in schema["fields"].items():
         if isinstance(value, dict) and "__cls__" in value:
             fields[key] = _inst_from_schema(value)
         else:
+            enum_type = _enum_type(hints.get(key))
+            if enum_type is not None and not isinstance(value, enum_type):
+                value = enum_type(value)
             fields[key] = value
-    # The field values are heterogeneous; strings stand in for StrEnum members
-    # (archived via ``.value``) that the concrete dataclass constructor restores.
     return cls(**fields)
 
 

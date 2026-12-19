@@ -33,23 +33,28 @@ class Datatype(StrEnum):
 def normalize_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Project *df* onto the canonical bars shape.
 
-    Returns a frame with exactly ``BARS_COLUMNS`` in canonical order. Timestamps
-    are left as the handler produced them (both roots emit naive-UTC that the
-    engine feeds ``decide``); asserting the columns here is what makes the
-    backtest/live shapes agree by construction.
+    Returns a frame with exactly ``BARS_COLUMNS`` in canonical order, plus
+    ``Raw_Close`` when the feed supplied it. Timestamps are left as the handler
+    produced them (both roots emit naive-UTC that the engine feeds ``decide``);
+    asserting the columns here is what makes the backtest/live shapes agree by
+    construction.
 
-    A frame already carrying ``BARS_COLUMNS`` in canonical order is returned
-    unchanged: both shipped handlers serve exactly this shape, so projecting
-    would allocate a redundant per-read copy on the decision path. Non-canonical
-    frames (legacy shapes, reordering, missing columns) still normalize or
-    raise.
+    ``Raw_Close`` is carried because signals run on adjusted bars while
+    execution prices in the unadjusted (tradable) space; a feed that publishes
+    both columns keeps them together so the fill path does not have to re-fetch
+    the same window. A frame already carrying the canonical projection is
+    returned unchanged (no redundant per-read copy); non-canonical frames
+    (legacy shapes, reordering, missing columns) still normalize or raise.
     """
-    if tuple(df.columns) == BARS_COLUMNS:
+    columns = list(BARS_COLUMNS)
+    if "Raw_Close" in df.columns:
+        columns.append("Raw_Close")
+    if tuple(df.columns) == tuple(columns):
         return df
     missing = [c for c in BARS_COLUMNS if c not in df.columns]
     if missing:
         raise KeyError(f"bars frame missing canonical columns: {missing}")
-    return df[list(BARS_COLUMNS)]
+    return df[columns]
 
 
 @dataclass(frozen=True)

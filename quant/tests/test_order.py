@@ -226,3 +226,22 @@ def test_order_rejects_invalid_side(side) -> None:
     inst = EquityInstrument(symbol="SPY", venue="paper")
     with pytest.raises(ValueError, match="Side"):
         Order(side=side, quantity=1, instrument=inst)  # type: ignore[arg-type]
+
+
+def test_instrument_enum_fields_survive_the_schema_round_trip() -> None:
+    """A round-tripped option keeps its typed ``OptionKind`` (identity, not str)."""
+    underlying = EquityInstrument(symbol="SPY", venue="paper")
+    leg = OptionInstrument(
+        symbol="C500",
+        venue="paper",
+        underlying=underlying,
+        strike=500.0,
+        expiration="2026-01-16",
+        option_kind=OptionKind.CALL,
+        multiplier=100.0,
+    )
+    order = Order(side=Side.BUY, quantity=1, instrument=leg)
+    rebuilt = Order.from_schema(order.to_schema())
+    assert rebuilt.instrument == leg
+    assert rebuilt.instrument.option_kind is OptionKind.CALL
+    assert rebuilt.instrument.underlying == underlying

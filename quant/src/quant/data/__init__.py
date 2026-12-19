@@ -17,6 +17,15 @@ from quant.data._registry import (
     get_datasource,
     register_datasource,
 )
+from quant.data.quotes import (
+    QUOTE_COLUMNS,
+    Quote,
+    QuoteMissingError,
+    QuoteSource,
+    empty_quote_frame,
+    newest_quote,
+    resolve_quotes,
+)
 from quant.data.subscription import (
     BARS_COLUMNS,
     Datatype,
@@ -27,12 +36,19 @@ from quant.data.synthetic_data_handler import SyntheticDataHandler
 
 __all__ = [
     "BARS_COLUMNS",
+    "QUOTE_COLUMNS",
     "Datatype",
+    "Quote",
+    "QuoteMissingError",
+    "QuoteSource",
     "Subscription",
     "SyntheticDataHandler",
     "datasource_offers",
+    "empty_quote_frame",
     "find_sources",
     "get_datasource",
+    "newest_quote",
     "normalize_bars_frame",
     "register_datasource",
+    "resolve_quotes",
 ]
