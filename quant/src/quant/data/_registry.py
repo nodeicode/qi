@@ -3,8 +3,9 @@
 Sources register under one registry and are discovered by name on demand, so
 adding a data backend is a registration rather than a change to call sites.
 Sibling of the venue/config registries: ``get_datasource(name)`` resolves a
-data source by name from the built-in set (``alpaca`` live handler, ``backtest``
-handler) and from any entry point under the ``quant.datasources`` group. The
+data source by name from the built-in set (``alpaca`` / ``databento`` live
+handlers, ``backtest`` handler) and from any entry point under the
+``quant.datasources`` group. The
 built-ins are resolved *lazily* so importing ``quant.data`` never pulls alpaca
 (and never pulls the terminal ``quant.backtest`` package) until a source is
 actually requested. An unknown name raises a ``ValueError`` listing the
@@ -97,6 +98,10 @@ def _builtin(name: str) -> Callable[..., Any] | None:
         from quant.data.data_handler import AlpacaDataHandler  # noqa: PLC0415
 
         return AlpacaDataHandler
+    if name == "databento":
+        from quant.data.data_handler import DatabentoDataHandler  # noqa: PLC0415
+
+        return DatabentoDataHandler
     return None
 
 
@@ -111,7 +116,7 @@ def _entry_point(name: str) -> Callable[..., Any] | None:
 def _available() -> list[str]:
     """Sorted data-source names from the registry, built-ins, and entry points."""
     names = set(_REGISTRY)
-    names |= {"alpaca", "backtest"}
+    names |= {"alpaca", "backtest", "databento"}
     names.update(ep.name for ep in entry_points(group=DATASOURCE_ENTRY_POINT_GROUP))
     return sorted(names)
 

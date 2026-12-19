@@ -24,6 +24,7 @@ import pandas as pd
 
 from quant.core._utils import _trim_incomplete_daily_bar
 from quant.data._times import assert_canonical_index, parse_naive_utc
+from quant.data.market_data import UnsupportedDatatypeError
 from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
 from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
 
@@ -71,7 +72,7 @@ class BacktestDataHandler:
         buffer with no re-fetch or re-parse per bar.
         """
         if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
+            raise UnsupportedDatatypeError(
                 f"BacktestDataHandler seeds bars buffers only, got {subscription.datatype}"
             )
         self._buffers[subscription.key()] = frame if frame.empty else frame.sort_index()
@@ -100,7 +101,7 @@ class BacktestDataHandler:
         yet closed — the same closed-bar rule the live fetch path applies.
         """
         if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
+            raise UnsupportedDatatypeError(
                 f"BacktestDataHandler ships bars only, got {subscription.datatype}"
             )
         df = self._frame_for_subscription(subscription)

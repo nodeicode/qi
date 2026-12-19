@@ -29,7 +29,7 @@ numbering is for counting/indexing, never ranking.
 | 4 | instrument | `quant.instruments` | parity-load-bearing | port (type) / pinned (ontology root) |
 | 5 | observability | `quant.observability` | universal-seam | port (emitter) / pinned (span-key set) |
 | 6 | config | `quant.config` | universal-seam | port |
-| 7 | data | `quant.data` / `DataSourceProtocol` | universal-seam | port |
+| 7 | data | `quant.data` / `DataSourceProtocol` (bars, quotes, spreads, option chains, order books) | universal-seam | port |
 | 8 | engine | `quant.core.strategy` | parity-load-bearing | pinned |
 
 ## What is deliberately NOT a primitive

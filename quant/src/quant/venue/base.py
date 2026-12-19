@@ -42,13 +42,15 @@ class DataSourceProtocol(Protocol):
     """The single data seam both the venue's source and a strategy's handler share.
 
     Fulfills a typed ``(instrument, datatype, cadence)`` subscription over
-    ``[start, end]`` with the canonical ``BARS_COLUMNS`` bar shape on both the
-    backtest and live roots. ``adjustment`` selects the equity-bar space
-    (``"all"`` adjusted / ``"raw"``); handlers for instruments without
-    adjustments accept and ignore it; unsupported datatypes raise. extender
-    implements one method and there is no ticker-based spelling to guess
-    between. This is also re-exported by the engine as
-    :class:`quant.core.protocols.DataHandlerProtocol`.
+    ``[start, end]``. ``bars`` returns the canonical ``BARS_COLUMNS`` OHLCV
+    shape; the other datatypes return their canonical shapes from
+    ``quant.data.market_data`` (quotes, spreads, option chains, order books).
+    ``adjustment`` selects the equity-bar space (``"all"`` adjusted / ``"raw"``);
+    handlers for instruments without adjustments accept and ignore it, and a
+    provider that cannot publish a datatype raises rather than returning a
+    differently-shaped frame. An extender implements one method and there is no
+    ticker-based spelling to guess between. This is also re-exported by the
+    engine as :class:`quant.core.protocols.DataHandlerProtocol`.
     """
 
     def get_data(

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The data layer both environments share: one `DataSourceProtocol` (`get_historical_data(ticker, start, end, interval, ...)`) implemented by a live handler (REST + persistent cache + in-memory fast path) and a backtest handler (read-only views of preloaded frames), so decisions read identical-shaped bars in research and production.
+The data layer both environments share: one `DataSourceProtocol` implemented by a live handler (Alpaca or Databento: REST + persistent cache + in-memory fast path) and a backtest handler (read-only views of preloaded frames), so decisions read identical-shaped data in research and production. `bars` is the decision datatype; `quotes`, `spreads`, `option_chain`, and `order_book` are the research/execution inputs carried by the same typed subscription surface.
 
 ## Requirements
 
@@ -334,3 +334,55 @@ natural surface.
 - **WHEN** a strategy reads that subscription
 - **THEN** `venue.get_data` raises a readable error naming the datatype, and no
   empty frame is returned
+
+### Requirement: Extended market-data datatypes
+
+The data port MUST fulfill `quotes`, `spreads`, `option_chain`, and
+`order_book` subscriptions in addition to `bars`, and every provider MUST
+return the canonical shape for the requested datatype: `QUOTE_COLUMNS` (with
+a tz-naive-UTC `DatetimeIndex`), `ORDER_BOOK_COLUMNS` (long side/level rows),
+`OPTION_CHAIN_COLUMNS` (one row per contract with a canonical `Timestamp`),
+and the leg-priced spread quote. A spread MUST be representable as explicit
+legs (`SpreadSpec`) and priced from each leg's best bid/ask without lookahead.
+A provider MUST declare its capabilities and MUST raise `DataCapabilityError`
+for a datatype/instrument combination it cannot publish rather than returning
+an empty or differently-shaped frame. Databento routing MUST be derived from
+the typed instrument: futures and options on futures use the futures dataset,
+equity options use the options dataset, continuous contracts use continuous
+symbology, and option chains use the parent symbol. Futures and futures-option
+bars MUST NOT be filtered by the US-equity regular-hours mask.
+
+#### Scenario: Quotes return the canonical shape
+GIVEN a `quotes` subscription for an instrument the provider covers
+WHEN the handler fulfills it
+THEN the frame has exactly `QUOTE_COLUMNS` and a tz-naive-UTC index
+
+#### Scenario: Option chain preserves contract identity
+GIVEN an option-chain query for an underlying
+WHEN the handler returns the chain
+THEN each row carries the underlying, contract symbol, expiration, strike, and
+option type, and unpublished fields are NaN rather than missing columns
+
+#### Scenario: Order book is long side/level rows
+GIVEN an order-book subscription with a depth the provider supports
+WHEN the handler fulfills it
+THEN the frame has `ORDER_BOOK_COLUMNS` rows keyed by timestamp, with one row
+per side and level, and unsupported depth raises `DataCapabilityError`
+
+#### Scenario: Spread is priced from its legs
+GIVEN a `SpreadSpec` with long and short legs
+WHEN the handler composes its quote
+THEN selling the spread uses long-leg bids and short-leg asks, buying uses
+long-leg asks and short-leg bids, and no row is emitted before every leg has
+printed
+
+#### Scenario: Futures are routed without the equity session mask
+GIVEN a continuous futures subscription on Databento
+WHEN bars are requested for a 24-hour session
+THEN the futures dataset and continuous symbology are used and extended-hours
+bars are retained
+
+#### Scenario: Unsupported capability fails loudly
+GIVEN an Alpaca order-book request with depth greater than one
+WHEN the handler fulfills it
+THEN it raises `DataCapabilityError` rather than returning a one-level frame
