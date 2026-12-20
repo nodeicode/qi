@@ -272,42 +272,19 @@ class BaseVenue:
 
     def add_data_source(
         self,
-        datatype: Datatype | str | None = None,
-        source: DataSourceProtocol | None = None,
-        *,
-        datatypes: object = None,
+        datatype: Datatype | str,
+        source: DataSourceProtocol,
     ) -> None:
-        """Attach one data source under every datatype it serves.
+        """Attach a data source for a datatype other than bars.
 
-        Two spellings are accepted:
-
-        ``add_data_source(Datatype.QUOTES, source)`` — explicit key; and
-        ``add_data_source(source)`` — the source declares its own coverage via
-        ``source.datatypes`` (a set of :class:`Datatype`/strings).  The second
-        form is what keeps adding a service to one call regardless of how many
-        datatypes it answers.
-
-        Sources are keyed by the datatype value string; ``get_data`` routes
-        each subscription to the source registered for its datatype. One source
-        per datatype — a second attach replaces the first (the venue does not
-        fan a datatype across sources).
+        ``datatype`` is a :class:`~quant.data.subscription.Datatype` member or
+        its value string; sources are keyed by that value and ``get_data``
+        routes each subscription to the source registered for its datatype. One
+        source per datatype — a second attach replaces the first (the venue
+        does not fan a datatype across sources).
         """
-        if source is None and hasattr(datatype, "get_data"):
-            source, datatype = datatype, None  # type: ignore[assignment]
-        if source is None:
-            raise ValueError("add_data_source requires a source")
-        keys = (
-            datatypes if datatypes is not None else getattr(source, "datatypes", None)
-        )
-        if datatype is not None:
-            keys = (datatype,)
-        if not keys:
-            raise ValueError(
-                "add_data_source needs a datatype, datatypes=, or a source that "
-                "declares its own datatypes"
-            )
-        for key in keys:  # type: ignore[union-attr]
-            self._data_sources[str(key)] = source
+        key = datatype.value if not isinstance(datatype, str) else datatype
+        self._data_sources[key] = source
 
     def get_data(
         self,
@@ -326,12 +303,11 @@ class BaseVenue:
         datatype and raises when no source serves it — a missing data root is
         a wiring bug, not a valid read of nothing.
         """
-        datatype = str(subscription.datatype)
-        source = self._data_sources.get(datatype)
+        source = self._data_sources.get(subscription.datatype.value)
         if source is None:
             raise ValueError(
                 f"venue {self.id!r} has no data source for datatype "
-                f"{datatype!r}; attach one with "
+                f"{subscription.datatype.value!r}; attach one with "
                 "add_data_source(datatype, source) before reading."
             )
         return source.get_data(

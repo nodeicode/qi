@@ -31,30 +31,28 @@ class Datatype(StrEnum):
 
 
 def normalize_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Project *df* onto the canonical bars shape.
+    """Order a bars frame's canonical columns first, keeping any extras.
 
-    Returns a frame with exactly ``BARS_COLUMNS`` in canonical order, plus
-    ``Raw_Close`` when the feed supplied it. Timestamps are left as the handler
-    produced them (both roots emit naive-UTC that the engine feeds ``decide``);
-    asserting the columns here is what makes the backtest/live shapes agree by
-    construction.
+    A bars frame MUST carry every ``BARS_COLUMNS`` name — a handler that drops
+    one is broken and raises — and MAY carry any number of additional columns
+    after them. Extras ride along in their own order and are never silently
+    dropped: a feed's ``Raw_Close`` (the unadjusted close execution prices in,
+    since signals read the adjusted one) and any column a future data surface
+    adds both survive without an edit here. Requiring a superset rather than an
+    exact match is what keeps this function from being the list of every column
+    any handler might emit.
 
-    ``Raw_Close`` is carried because signals run on adjusted bars while
-    execution prices in the unadjusted (tradable) space; a feed that publishes
-    both columns keeps them together so the fill path does not have to re-fetch
-    the same window. A frame already carrying the canonical projection is
-    returned unchanged (no redundant per-read copy); non-canonical frames
-    (legacy shapes, reordering, missing columns) still normalize or raise.
+    A frame already in that shape is returned unchanged, so a read on the
+    decision hot path is never a copy. Timestamps are left as the handler
+    produced them (both roots emit naive-UTC that the engine feeds ``decide``).
     """
-    columns = list(BARS_COLUMNS)
-    if "Raw_Close" in df.columns:
-        columns.append("Raw_Close")
-    if tuple(df.columns) == tuple(columns):
-        return df
     missing = [c for c in BARS_COLUMNS if c not in df.columns]
     if missing:
         raise KeyError(f"bars frame missing canonical columns: {missing}")
-    return df[columns]
+    ordered = [*BARS_COLUMNS, *(c for c in df.columns if c not in BARS_COLUMNS)]
+    if tuple(df.columns) == tuple(ordered):
+        return df
+    return df[ordered]
 
 
 @dataclass(frozen=True)

@@ -43,3 +43,8 @@ class OptionInstrument(Instrument):
             raise ValueError("OptionInstrument requires an expiration")
         if self.option_kind is None:
             raise ValueError("OptionInstrument requires an option_kind")
+        if not isinstance(self.option_kind, OptionKind):
+            # A serialized leg carries ``option_kind`` as its value string;
+            # restoring the member here keeps ``option_kind is OptionKind.CALL``
+            # true on every construction path.
+            object.__setattr__(self, "option_kind", OptionKind(self.option_kind))

@@ -15,6 +15,7 @@ from quant.core.strategy import _order_record
 from quant.instruments import (
     EquityInstrument,
     FutureInstrument,
+    InstrumentClass,
     OptionInstrument,
     OptionKind,
 )
@@ -229,7 +230,7 @@ def test_order_rejects_invalid_side(side) -> None:
 
 
 def test_instrument_enum_fields_survive_the_schema_round_trip() -> None:
-    """A round-tripped option keeps its typed ``OptionKind`` (identity, not str)."""
+    """Every enum field of a rebuilt instrument is the member, not its string."""
     underlying = EquityInstrument(symbol="SPY", venue="paper")
     leg = OptionInstrument(
         symbol="C500",
@@ -243,5 +244,23 @@ def test_instrument_enum_fields_survive_the_schema_round_trip() -> None:
     order = Order(side=Side.BUY, quantity=1, instrument=leg)
     rebuilt = Order.from_schema(order.to_schema())
     assert rebuilt.instrument == leg
-    assert rebuilt.instrument.option_kind is OptionKind.CALL
-    assert rebuilt.instrument.underlying == underlying
+    restored = rebuilt.instrument
+    assert isinstance(restored, OptionInstrument)
+    assert restored.option_kind is OptionKind.CALL
+    assert restored.instrument_class is InstrumentClass.OPTION
+    assert restored.underlying == underlying
+    assert isinstance(restored.underlying, EquityInstrument)
+    assert restored.underlying.instrument_class is InstrumentClass.EQUITY
+
+
+def test_a_string_enum_field_is_typed_at_construction() -> None:
+    """Loose text is normalized on construction, not only on deserialization."""
+    leg = OptionInstrument(
+        symbol="C500",
+        venue="paper",
+        underlying=EquityInstrument(symbol="SPY", venue="paper"),
+        strike=500.0,
+        expiration="2026-01-16",
+        option_kind="call",  # type: ignore[arg-type]
+    )
+    assert leg.option_kind is OptionKind.CALL

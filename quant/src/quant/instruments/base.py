@@ -77,6 +77,18 @@ class Instrument:
             raise ValueError("Instrument requires a non-empty symbol")
         if not self.venue:
             raise ValueError("Instrument requires a non-empty venue")
+        # An instrument crosses plain-text boundaries (an order schema, a JSON
+        # payload, a cached CSV), where an enum field is stored as its value
+        # string. Re-typing it on construction is what makes the round trip
+        # lossless: identity checks such as ``instrument_class is
+        # InstrumentClass.OPTION`` read the same before and after, instead of a
+        # value-equal bare string that compares false.
+        if not isinstance(self.asset_class, AssetClass):
+            object.__setattr__(self, "asset_class", AssetClass(self.asset_class))
+        if not isinstance(self.instrument_class, InstrumentClass):
+            object.__setattr__(
+                self, "instrument_class", InstrumentClass(self.instrument_class)
+            )
 
     def key(self) -> tuple[str, str]:
         """Identity key ``(venue, symbol)`` — the position/portfolio keying unit."""
