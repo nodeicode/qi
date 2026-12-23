@@ -55,7 +55,6 @@ never the protocol/engine seam.
 | `quant/src/quant/venue/base.py` | `DataSourceProtocol` — the data primitive's contract (`get_data(...)`) |
 | `quant/src/quant/core/protocols.py` | `DataHandlerProtocol` — re-export of `DataSourceProtocol` |
 | `quant/src/quant/data/subscription.py` | `Subscription` / `Datatype` / `BARS_COLUMNS` / `normalize_bars_frame` |
-| `quant/src/quant/data/quotes.py` | point-in-time quotes: `QUOTE_COLUMNS`, `newest_quote` (at-or-before, no lookahead), `resolve_quotes` (all-or-nothing) |
 | `quant/src/quant/data/data_handler.py` | `AlpacaDataHandler` — live handler: REST (`get_historical_data`) + persistent cache + MemBars fast path |
 | `quant/src/quant/backtest/backtest_data_handler.py` | `BacktestDataHandler` — windowed views of pre-loaded frames |
 | `quant/src/quant/data/synthetic_data_handler.py` | `SyntheticDataHandler` — deterministic offline bars (no network/keys) |
@@ -95,31 +94,12 @@ pre-loaded frames). `adjustment` is tolerated even for instruments with no
 corporate actions, and the tz-naive-UTC index matches all roots for the same
 subscription/range.
 
-## Point-in-time quotes (`quant.data.quotes`)
-
-Bars are read as windows; a quote is read as one instant ("the newest two-sided
-row at or before this fill clock"). That second question has its own one-method
-seam, `QuoteSource.resolve(instrument, asof) -> DataFrame` in canonical
-`QUOTE_COLUMNS` shape, and its own selection rule, `newest_quote` (skip
-non-positive rows, never read a future row, optional age bound, no model-price
-fallback). `resolve_quotes` prices a set of instruments all-or-nothing, so an
-unpriceable leg aborts the fill instead of inventing a number.
-
-A provider is **not** one datatype: the same object may answer both seams when
-it actually has both kinds of data (a live broker serving equity bars plus live
-quotes; a historical store serving quotes only). Nothing in `quant.data.quotes`
-knows which vendor answered, so a fixture or a test double satisfies it just as
-well, and adding a provider never touches the fill path.
-
 ## Extension points
 
 - **New data source** (a provider, a local parquet store, an event replay):
   implement `DataSourceProtocol` (`get_data(subscription, start, end)`) and
   drop it into a venue / engine. The engine stays deterministic as long as
   bars are adjusted + bar-driven.
-- **A provider with quotes**: add `resolve(instrument, asof)` to the same object
-  and thread it where the fill path asks for quotes; the row shape and the
-  at-or-before rule are already fixed by `quant.data.quotes`.
 - **Another live fast path / admission policy** — build on the cache + in-memory
   store behind the protocol; only the handler changes.
 - **Registration/discovery** — as the sibling of the strategy registry, data

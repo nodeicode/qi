@@ -26,13 +26,7 @@ from datetime import time
 
 import pandas as pd
 
-from quant.data.quotes import (
-    QuoteMissingError,
-    QuoteSource,
-    resolve_quotes,
-)
 from quant.instruments.base import Instrument
-from quant.instruments.option import OptionInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
@@ -88,7 +82,6 @@ class BacktestExecutionClient:
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
-        quote_source: QuoteSource | None = None,
     ) -> None:
         self.config = config
         self.ticker = ticker
@@ -119,16 +112,8 @@ class BacktestExecutionClient:
         self._price_source: Callable[[Order], float | None] = price_source or (
             lambda _order: None
         )
-        # Optional quote surface for option fills (a leg is never priced from
-        # its underlying's close). ``None`` means an option fill aborts.
-        self._quote_source: QuoteSource | None = quote_source
         # Fill-clock cadence default (overridden per submission by the engine).
         self._cadence: str = "1h"
-
-    @property
-    def quote_source(self) -> QuoteSource | None:
-        """The injected quote surface option fills price from (or ``None``)."""
-        return self._quote_source
 
     # ── Ledger sync (Backtester reads these after the run) ────────────────
     @property
@@ -152,26 +137,6 @@ class BacktestExecutionClient:
             return max(0, int(getattr(cfg, "DATA_DELAY", 0) or 0))
         except (TypeError, ValueError):
             return 0
-
-    def _option_fill_price(
-        self, instrument: Instrument, fill_time: pd.Timestamp
-    ) -> float | None:
-        """Real quote mid for one option leg, or ``None`` when unpriced.
-
-        An option is not its underlying: it fills from its own two-sided quote
-        at-or-before the fill stamp, never from the underlying bar's close.  A
-        missing quote or absent surface returns ``None`` so the caller reports
-        no fill instead of inventing a price.
-        """
-        if not isinstance(instrument, OptionInstrument):
-            return None
-        try:
-            quote = resolve_quotes(
-                [instrument], fill_time, quote_source=self._quote_source
-            )[instrument]
-        except QuoteMissingError:
-            return None
-        return quote.mid if quote.mid > 0 else None
 
     # ── entry/exit fill simulation (typed-order seam) ────────────────────
     def submit(
@@ -202,10 +167,10 @@ class BacktestExecutionClient:
         # here (the Order boundary already rejects negative / non-finite
         # quantities upstream).
         if order.addon_data.get("legs"):
-            # A multi-leg order needs whole-group execution semantics this
-            # plain client cannot honour; filling only the primary leg would
-            # be a silent partial fill. A strategy that owns combo semantics
-            # supplies its own client on top of this one.
+            # A multi-leg order needs whole-group execution semantics this plain
+            # client cannot honour; filling only the primary leg would be a
+            # silent partial fill. A strategy that owns combo semantics supplies
+            # its own client on top of this one.
             self._log.warning(
                 "[%s] multi-leg order on %s needs a combo execution client — skipped",
                 order.strategy,
@@ -243,19 +208,11 @@ class BacktestExecutionClient:
                 return None
             if raw_market <= 0:
                 return None
-            if isinstance(order.instrument, OptionInstrument):
-                # A standalone option leg prices from its own quote only.
-                fill_price = self._option_fill_price(order.instrument, fill_time)
-                if fill_price is None or fill_price <= 0:
-                    return None
-            else:
-                direction = 1 if order.side is Side.BUY else -1
-                market = apply_slippage(
-                    fill_config, raw_market, direction, is_entry=True
-                )
-                fill_price = self._resolve_fill_price(order, market)
-                if fill_price is None or fill_price <= 0:
-                    return None
+            direction = 1 if order.side is Side.BUY else -1
+            market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
+            fill_price = self._resolve_fill_price(order, market)
+            if fill_price is None or fill_price <= 0:
+                return None
             fill = Fill(
                 venue=order.venue,
                 symbol=order.instrument.symbol,
@@ -316,8 +273,8 @@ class BacktestExecutionClient:
         """
         if self.portfolio is None:
             return None
-        # The fill's instrument is authoritative: a multi-leg producer may
-        # fill a leg whose instrument differs from the order's primary one.
+        # The fill's instrument is authoritative: a multi-leg producer may fill
+        # a leg whose instrument differs from the order's primary one.
         key = fill.key
         existing = self.portfolio.position(*key)
         if existing is None:
@@ -344,8 +301,7 @@ class BacktestExecutionClient:
             # (e.g. a default/reconstructed instrument without a multiplier)
             # leaves the account, running_equity, and trade_log all unchanged
             # instead of applying the fill and then aborting mid-bookkeeping.
-            instrument = fill.instrument or order.instrument
-            pnl = instrument.pnl(basis, float(fill.price), closed_qty, direction)
+            pnl = order.instrument.pnl(basis, float(fill.price), closed_qty, direction)
             self._running_equity += pnl
             # Log every realized portion (partial or full): keeping trade_log
             # in step with running_equity's realized PnL so reported equity
@@ -450,14 +406,9 @@ class BacktestExecutionClient:
                 position.symbol,
             )
             return
-        if isinstance(instrument, OptionInstrument):
-            # An option close prices from its own quote; an unpriced leg stays
-            # open (the caller owns settlement) rather than using the underlying.
-            fill_price = self._option_fill_price(instrument, exit_time)
-        else:
-            side_dir = 1 if side is Side.BUY else -1
-            market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
-            fill_price = self._resolve_fill_price(order, market)
+        side_dir = 1 if side is Side.BUY else -1
+        market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
+        fill_price = self._resolve_fill_price(order, market)
         if fill_price is None or fill_price <= 0:
             return
         fill = Fill(
