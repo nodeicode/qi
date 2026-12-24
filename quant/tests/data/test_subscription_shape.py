@@ -137,8 +137,8 @@ def test_normalize_fast_path_returns_canonical_frame_unchanged() -> None:
     """A frame already in canonical column order is returned without a copy.
 
     The no-copy fast path is the hot-path win for per-read window serving; the
-    projection and the missing-column raise must stay intact for every other
-    frame (legacy shapes, reordering, absent columns).
+    reordering and the missing-column raise must stay intact for every other
+    frame (reordered columns, absent columns).
     """
     b = _bars(pd.date_range("2024-01-02", periods=2, freq="B"))
     assert list(b.columns) == list(BARS_COLUMNS)
@@ -149,11 +149,24 @@ def test_normalize_fast_path_returns_canonical_frame_unchanged() -> None:
     assert list(projected.columns) == list(BARS_COLUMNS)
     assert projected is not reordered
 
-    legacy = b.copy()
-    legacy["AdjClose"] = legacy["Close"]
-    out = normalize_bars_frame(legacy)
-    assert list(out.columns) == list(BARS_COLUMNS)
-    assert "AdjClose" not in out.columns
+
+def test_normalize_keeps_extra_columns_the_feed_publishes() -> None:
+    """A superset frame passes: canonical columns first, extras carried after.
+
+    Carrying extras is what lets the data surface grow (the tradable
+    ``Raw_Close`` today, anything later) without editing the normalizer, so a
+    feed that publishes more than OHLCV keeps it in one read.
+    """
+    b = _bars(pd.date_range("2024-01-02", periods=2, freq="B"))
+    wider = b.copy()
+    wider["Raw_Close"] = wider["Close"]
+    wider["AdjClose"] = wider["Close"]
+
+    out = normalize_bars_frame(wider[["Raw_Close", *BARS_COLUMNS, "AdjClose"]])
+    assert list(out.columns) == [*BARS_COLUMNS, "Raw_Close", "AdjClose"]
+    assert out["Raw_Close"].equals(wider["Raw_Close"])
+    # Already in canonical-plus-extras order: the hot path copies nothing.
+    assert normalize_bars_frame(out) is out
 
 
 def test_normalize_fast_path_keeps_missing_column_raise() -> None:

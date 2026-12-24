@@ -22,10 +22,12 @@ never the protocol/engine seam.
 ## Invariants (do not break without discussion)
 
 1. **One shape for live, backtest, and offline.** Same `Subscription` and
-   `[start, end]` range → every handler returns frames with the same column
-   names (`BARS_COLUMNS`, pinned by `normalize_bars_frame`) and the same
-   timestamp normalization (tz-naive UTC). A handler for an instrument with no
-   corporate-action adjustments accepts and ignores the `adjustment` argument.
+   `[start, end]` range → every handler returns frames carrying the same column
+   names (`BARS_COLUMNS`, enforced by `normalize_bars_frame`: required columns
+   first in canonical order, any extra column the feed publishes kept after
+   them) and the same timestamp normalization (tz-naive UTC). A handler for an
+   instrument with no corporate-action adjustments accepts and ignores the
+   `adjustment` argument.
 2. **Adjusted bars are the decision surface.** Signals run on adjusted bars
    only; `Raw_Close` is backtest-only execution, never readable on the live
    decision path.

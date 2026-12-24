@@ -31,25 +31,28 @@ class Datatype(StrEnum):
 
 
 def normalize_bars_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Project *df* onto the canonical bars shape.
+    """Order a bars frame's canonical columns first, keeping any extras.
 
-    Returns a frame with exactly ``BARS_COLUMNS`` in canonical order. Timestamps
-    are left as the handler produced them (both roots emit naive-UTC that the
-    engine feeds ``decide``); asserting the columns here is what makes the
-    backtest/live shapes agree by construction.
+    A bars frame MUST carry every ``BARS_COLUMNS`` name — a handler that drops
+    one is broken and raises — and MAY carry any number of additional columns
+    after them. Extras ride along in their own order and are never silently
+    dropped: a feed's ``Raw_Close`` (the unadjusted close execution prices in,
+    since signals read the adjusted one) and any column a future data surface
+    adds both survive without an edit here. Requiring a superset rather than an
+    exact match is what keeps this function from being the list of every column
+    any handler might emit.
 
-    A frame already carrying ``BARS_COLUMNS`` in canonical order is returned
-    unchanged: both shipped handlers serve exactly this shape, so projecting
-    would allocate a redundant per-read copy on the decision path. Non-canonical
-    frames (legacy shapes, reordering, missing columns) still normalize or
-    raise.
+    A frame already in that shape is returned unchanged, so a read on the
+    decision hot path is never a copy. Timestamps are left as the handler
+    produced them (both roots emit naive-UTC that the engine feeds ``decide``).
     """
-    if tuple(df.columns) == BARS_COLUMNS:
-        return df
     missing = [c for c in BARS_COLUMNS if c not in df.columns]
     if missing:
         raise KeyError(f"bars frame missing canonical columns: {missing}")
-    return df[list(BARS_COLUMNS)]
+    ordered = [*BARS_COLUMNS, *(c for c in df.columns if c not in BARS_COLUMNS)]
+    if tuple(df.columns) == tuple(ordered):
+        return df
+    return df[ordered]
 
 
 @dataclass(frozen=True)

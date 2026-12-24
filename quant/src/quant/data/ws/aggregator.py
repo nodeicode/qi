@@ -29,7 +29,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
+from quant.data.subscription import (
+    BARS_COLUMNS,
+    Datatype,
+    Subscription,
+    normalize_bars_frame,
+)
 from quant.data.ws.protocols import MinuteBar
 from quant.utils.time import INTERVAL_MINUTES
 
@@ -251,7 +256,13 @@ class MemBarsAggregator:
         """
         key = self._sub_store_key(subscription)
         frame = self.window(key, start, end)
-        return normalize_bars_frame(frame) if not frame.empty else frame
+        # The store frame carries the symbol as a storage convenience; a
+        # subscription read publishes the canonical bars block, because the
+        # subscription already names its instrument and the backtest replay of
+        # the same rows has no such column.
+        if frame.empty:
+            return frame
+        return normalize_bars_frame(frame[list(BARS_COLUMNS)])
 
     # ── write side (single writer enforced by callers) ───────────────────────
     def seed(self, ticker, interval, adjustment, frame, seed_end=None) -> None:
