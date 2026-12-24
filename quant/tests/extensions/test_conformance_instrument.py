@@ -9,10 +9,8 @@ without an underlying/strike) is rejected at the boundary and fails loudly.
 from __future__ import annotations
 
 from quant.instruments import (
-    AssetClass,
     EquityInstrument,
     FutureInstrument,
-    InstrumentClass,
     OptionInstrument,
     OptionKind,
     equity_from_tickers,
@@ -36,15 +34,15 @@ def conforming_option() -> OptionInstrument:
     fut = FutureInstrument(
         symbol="ESZ4",
         venue="cme",
-        asset_class=AssetClass.FUTURE,
-        instrument_class=InstrumentClass.FUTURE,
+        asset_class="FUTURE",
+        instrument_class="FUTURE",
         multiplier=50.0,
     )
     return OptionInstrument(
         symbol="ESZ4 C4000",
         venue="cme",
-        asset_class=AssetClass.OPTION,
-        instrument_class=InstrumentClass.OPTION,
+        asset_class="OPTION",
+        instrument_class="OPTION",
         underlying=fut,
         strike=4000.0,
         expiration="2024-12-20",

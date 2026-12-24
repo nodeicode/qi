@@ -164,16 +164,6 @@ class LiveExecutionClient:
         ``Fill`` bearing the filled quantity. Broker/reconciliation failures
         raise so they surface as errors rather than silent no-ops.
         """
-        if order.addon_data.get("legs"):
-            # Whole-group semantics are strategy-owned; this client places one
-            # broker order per ``Order`` and would otherwise submit only the
-            # primary leg. Refuse rather than partially fill.
-            self._log.warning(
-                "[%s] multi-leg order on %s needs a combo execution client — skipped",
-                order.strategy,
-                order.instrument.symbol,
-            )
-            return None
         allowed, reason = self._gate_allows(order, now)
         if not allowed:
             self._log.info(

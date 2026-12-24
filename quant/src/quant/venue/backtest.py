@@ -166,17 +166,6 @@ class BacktestExecutionClient:
         # (fractional shares included); a non-positive magnitude is rejected
         # here (the Order boundary already rejects negative / non-finite
         # quantities upstream).
-        if order.addon_data.get("legs"):
-            # A multi-leg order needs whole-group execution semantics this plain
-            # client cannot honour; filling only the primary leg would be a
-            # silent partial fill. A strategy that owns combo semantics supplies
-            # its own client on top of this one.
-            self._log.warning(
-                "[%s] multi-leg order on %s needs a combo execution client — skipped",
-                order.strategy,
-                order.instrument.symbol,
-            )
-            return None
         if float(order.quantity) <= 0:
             self._log.warning(
                 "[%s] order %s has qty %s <= 0 — skipped",
@@ -222,7 +211,6 @@ class BacktestExecutionClient:
                 strategy=order.strategy,
                 instrument=order.instrument,
                 timestamp=fill_time,
-                addon_data=dict(order.addon_data or {}),
             )
             return self._apply_fill(order, fill)
 
@@ -243,7 +231,6 @@ class BacktestExecutionClient:
             price=fill_price,
             strategy=order.strategy,
             instrument=order.instrument,
-            addon_data=dict(order.addon_data or {}),
         )
         return self._apply_fill(order, fill)
 
@@ -273,9 +260,7 @@ class BacktestExecutionClient:
         """
         if self.portfolio is None:
             return None
-        # The fill's instrument is authoritative: a multi-leg producer may fill
-        # a leg whose instrument differs from the order's primary one.
-        key = fill.key
+        key = (order.venue, order.instrument.symbol)
         existing = self.portfolio.position(*key)
         if existing is None:
             # Opening fill: no prior position, nothing realized to book.
@@ -420,7 +405,6 @@ class BacktestExecutionClient:
             strategy=order.strategy,
             instrument=instrument,
             timestamp=exit_time,
-            addon_data=dict(order.addon_data or {}),
         )
         self._apply_fill(order, fill)
 
