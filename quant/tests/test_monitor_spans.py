@@ -4,7 +4,10 @@ Guards: (a) ``Span`` records monotonic ns and is a no-op when ``emit=None``;
 (b) ``collect`` buckets nested spans deterministically; (c) the ``@span``
 decorator wraps without masking exceptions; (d) the determinism guard — every
 ``SpanName`` maps into ``SPAN_KEYS`` and the latency-SLO rollup set
-``SLO_SPAN_KEYS ⊆ SPAN_KEYS`` with exactly the two non-SLO spans excluded.
+``SLO_SPAN_KEYS ⊆ SPAN_KEYS`` with exactly the two non-SLO spans excluded;
+(e) with an emit hook the span emits a span *record* as well — its own
+``span_id``, the enclosing span's id as ``parent``, wall-clock bounds and its
+``attributes`` — alongside the unchanged ``{name}_ns`` row.
 
 The span set is the reshaped declarative path's set (``DECIDE`` /
 ``DECISION_SUBMIT`` for the author body + its submission, the loop/latency
@@ -29,6 +32,16 @@ from quant.observability import (
 )
 
 _NON_SLO_KEYS = {"decision_submit_ns", "warmup_total_ns"}
+
+
+def _numeric_rows(events: list[dict]) -> list[dict]:
+    """The ``{name}_ns`` measurement rows (every emitted row but span records)."""
+    return [event for event in events if event.get("kind") != "span"]
+
+
+def _span_rows(events: list[dict]) -> list[dict]:
+    """The span records (``kind == "span"``) an emitted batch carries."""
+    return [event for event in events if event.get("kind") == "span"]
 
 
 def test_span_key_matches_enum_values() -> None:
@@ -79,8 +92,8 @@ def test_span_event_merges_span_key_into_payload_on_exit() -> None:
         new_fill = True
         evt["accepted"] = bool(new_fill)
 
-    assert len(events) == 1
-    (payload,) = events
+    assert len(_numeric_rows(events)) == 1
+    (payload,) = _numeric_rows(events)
     assert payload["kind"] == "decision_submit"
     assert payload["accepted"] is True
     assert "decision_submit_ns" in payload
@@ -102,8 +115,8 @@ def test_span_records_monotonic_ns() -> None:
         while time.perf_counter_ns() - start < 1_000_000:  # ~1ms busy wait
             pass  # ensure a measurable, strictly positive elapsed
 
-    assert len(events) == 1
-    (event,) = events
+    assert len(_numeric_rows(events)) == 1
+    (event,) = _numeric_rows(events)
     assert set(event) == {"decide_ns"}
     assert event["decide_ns"] > 0
     # emitted elapsed equals what was observed inside the block
@@ -164,9 +177,9 @@ def test_decorator_wraps_and_preserves_metadata() -> None:
     assert run.__name__ == "run"
     assert run.__doc__ == "Docstring must survive wrapping."
     assert run(21) == 42
-    assert len(events) == 1
-    assert set(events[0]) == {"decision_submit_ns"}
-    assert events[0]["decision_submit_ns"] > 0
+    assert len(_numeric_rows(events)) == 1
+    assert set(_numeric_rows(events)[0]) == {"decision_submit_ns"}
+    assert _numeric_rows(events)[0]["decision_submit_ns"] > 0
 
 
 def test_decorator_does_not_mask_exceptions() -> None:
@@ -182,5 +195,59 @@ def test_decorator_does_not_mask_exceptions() -> None:
     with pytest.raises(ValueError, match="boom"):
         boom()
     # The span still emitted before the exception propagated.
-    assert len(events) == 1
-    assert set(events[0]) == {"decide_ns"}
+    assert len(_numeric_rows(events)) == 1
+    assert set(_numeric_rows(events)[0]) == {"decide_ns"}
+
+
+def test_span_emits_a_span_record_with_attributes() -> None:
+    """With an emit hook the span also emits its trace record.
+
+    The record carries what a tracer needs — name, wall-clock bounds, its own
+    id, the parent (``None`` for a root) and the caller's attributes — while
+    the ``{name}_ns`` measurement row is unaffected.
+    """
+    events: list[dict] = []
+
+    with Span(
+        SpanName.DECIDE,
+        emit=events.append,
+        attributes={"strategy": "example_equity", "symbol": "SPY"},
+    ):
+        pass
+
+    (row,) = _span_rows(events)
+    assert row["kind"] == "span"
+    assert row["name"] == "decide"
+    assert isinstance(row["span_id"], int)
+    assert row["parent"] is None
+    assert row["end_ns"] >= row["start_ns"] > 0
+    assert row["attributes"] == {"strategy": "example_equity", "symbol": "SPY"}
+
+
+def test_nested_spans_record_their_parent_id() -> None:
+    """The enclosing span is the parent of the span opened inside it."""
+    events: list[dict] = []
+
+    with (
+        Span(SpanName.TICK_ELAPSED, emit=events.append),
+        Span(SpanName.DECIDE, emit=events.append),
+    ):
+        pass
+
+    # Children complete first, so the inner span's row is emitted first.
+    inner, outer = _span_rows(events)
+    assert outer["parent"] is None
+    assert inner["parent"] == outer["span_id"]
+    assert inner["span_id"] != outer["span_id"]
+
+
+def test_span_record_absent_without_emit_hook() -> None:
+    """A span with no emit hook (collect-only) emits no trace record."""
+    events: list[dict] = []
+    bucket: dict[str, int] = {}
+
+    with Span(SpanName.DECIDE, collect=bucket):
+        pass
+
+    assert events == []
+    assert set(bucket) == {"decide_ns"}

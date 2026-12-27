@@ -4,9 +4,10 @@ Everything that is a *record* rather than a measurement — a strategy's
 deterministic per-frame decision row, a trader or strategy log line — is
 shipped here as an OpenTelemetry log record the instant it is produced. The
 metrics lane (``emit.py``) carries the ``qi.*_ns`` timing series; this logs
-lane carries what happened. Both share the ``quant[otel]`` extra, the
-``QI_MONITOR_EXPORTER`` destination, and the absent-extra no-op contract, so a
-live run is observable end to end by default and disabled by ``MONITOR=0``.
+lane carries what happened. Both share the ``quant[otel]`` extra and the
+absent-extra no-op contract, and both are configured by the one call in
+``quant.live.monitor.configure_telemetry`` — so metrics, logs and spans cannot
+disagree about where they go or who they are.
 
 Two entry points cover both producers:
 
@@ -22,10 +23,10 @@ Two entry points cover both producers:
   generated them; each becomes one OTel log record with the row's primitives
   as filtering attributes and the full row as a compact-JSON body.
 
-Export destination mirrors the metrics lane: ``console`` (default) writes
-batches to stdout; ``otlp`` sends to ``OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`` (or
-the standard OTLP env). ``quant[otel]`` absent → :func:`install` returns
-``False`` and :func:`emit` is a no-op; the SDK otherwise behaves identically.
+This module builds no provider: :func:`configure` adopts the ``LoggerProvider``
+``configure_telemetry`` built from the one resolved exporter and ``Resource``.
+Without that call no log record is exported, and ``quant[otel]`` absent means
+:func:`install` returns ``False`` and :func:`emit` is a no-op.
 """
 
 from __future__ import annotations
@@ -43,10 +44,9 @@ logger = logging.getLogger(__name__)
 # provider can be swapped without ``global`` statements, which the strict
 # quality gate rejects. Mirrors ``emit.py``'s lazy-build state machine.
 _state: dict[str, Any] = {
-    "provider": None,  # SDK LoggerProvider, built once on first use
+    "provider": None,  # SDK LoggerProvider handed over by ``configure``
     "sdk_logger": None,  # the base-name SDK Logger created from the provider
     "bridge": None,  # the stdlib handler attached to loggers by ``install``
-    "missing": False,  # True once the OpenTelemetry import failed (warn once)
 }
 
 # Loggers already bridged, keyed by object id: ``install`` may be called from
@@ -73,11 +73,6 @@ _STDLIB_SEVERITY: dict[int, int] = {
 }
 # Fall back to INFO severity for any level not mapped above.
 _DEFAULT_SEVERITY: int = 9
-
-# How long the SDK batch processor waits before exporting a queued batch (ms).
-# Short enough to feel real-time for a bar-driven strategy; large enough that
-# an occasional record is a single queued operation on the hot path.
-_EXPORT_INTERVAL_MS: int = 1_000
 
 # The severity gate for bridged log records, read once at import so the bridge
 # is configured consistently for the process lifetime (the console and file
@@ -126,65 +121,24 @@ class _LogBridgeHandler(logging.Handler):
 
 
 # -----------------------------------------------------------------------------
-# Provider construction (lazy, mirrors emit.py's build-once state machine)
+# Provider adoption (the provider is built by ``configure_telemetry``)
 # -----------------------------------------------------------------------------
-def _build_provider() -> tuple[Any, Any]:
-    """Construct a LoggerProvider + base SDK Logger for the configured exporter.
+def configure(provider: Any | None) -> None:
+    """Adopt *provider* — built once by ``configure_telemetry`` — as the lane.
 
-    ``console`` (default) prints each finished batch to stdout via the SDK's
-    ``ConsoleLogRecordExporter``; ``otlp`` sends through the HTTP OTLP logs
-    exporter to ``OTEL_EXPORTER_OTLP_LOGS_ENDPOINT``. Batches drain on the
-    SDK's own background thread, so producers never block on transport.
+    The provider owns the exporter, the endpoint and the ``Resource``; this
+    module only creates its base SDK Logger from it, so a log record carries
+    the same identity and destination as the metric and span lanes. ``None``
+    clears the lane: records stay local and :func:`install` returns False.
     """
-    from opentelemetry.sdk._logs import LoggerProvider  # noqa: PLC0415
-    from opentelemetry.sdk._logs.export import (  # noqa: PLC0415
-        BatchLogRecordProcessor,
-        ConsoleLogRecordExporter,
+    _state["provider"] = provider
+    _state["sdk_logger"] = (
+        provider.get_logger("qi", "0.1.0") if provider is not None else None
     )
-
-    if os.environ.get("QI_MONITOR_EXPORTER", "console") == "otlp":
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import (  # noqa: PLC0415
-            OTLPLogExporter,
-        )
-
-        exporter: Any = OTLPLogExporter()
-    else:
-        exporter = ConsoleLogRecordExporter()
-    provider = LoggerProvider()
-    # The batch processor's queue is bounded (``max_queue_size``) so an export
-    # stall never grows memory unboundedly: when the queue is full the SDK drops
-    # the oldest and records a dropped counter — fresh-over-stale, the same
-    # overload contract the private sidecar queue enforces, so the producer
-    # never blocks on a stuck exporter.
-    provider.add_log_record_processor(
-        BatchLogRecordProcessor(
-            exporter,
-            schedule_delay_millis=_EXPORT_INTERVAL_MS,
-            max_queue_size=2048,
-        )
-    )
-    return provider.get_logger("qi", "0.1.0"), provider
 
 
 def _ensure_logger() -> Any | None:
-    """The bridge's SDK Logger, building the provider lazily once; None if out."""
-    if _state["sdk_logger"] is not None:
-        return _state["sdk_logger"]
-    if _state["missing"]:
-        return None
-    try:
-        sdk_logger, provider = _build_provider()
-        _state["sdk_logger"] = sdk_logger
-        _state["provider"] = provider
-    except Exception as exc:  # pragma: no cover - environment dependent
-        _state["missing"] = True
-        logger.warning(
-            "[MONITOR] OpenTelemetry log bridge unavailable; log records stay "
-            "local: %s",
-            exc,
-        )
-        _state["sdk_logger"] = None
-        _state["provider"] = None
+    """The configured SDK Logger; None when no logs lane is configured."""
     return _state["sdk_logger"]
 
 
@@ -258,7 +212,8 @@ def reset() -> None:
     """Clear module state so the bridge rebuilds on the next use (tests).
 
     Shuts the provider down first, which flushes and stops the batch-processor
-    thread so a test process never leaks an exporter thread.
+    thread so a test process (or a reconfiguration) never leaks an exporter
+    thread.
     """
     provider = _state["provider"]
     if provider is not None:
@@ -267,8 +222,7 @@ def reset() -> None:
     _state["provider"] = None
     _state["sdk_logger"] = None
     _state["bridge"] = None
-    _state["missing"] = False
     _BRIDGED.clear()
 
 
-__all__ = ["LOG_ROW_KINDS", "emit", "enabled", "install", "reset"]
+__all__ = ["LOG_ROW_KINDS", "configure", "emit", "enabled", "install", "reset"]

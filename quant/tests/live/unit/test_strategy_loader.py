@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import sys
 from dataclasses import dataclass
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -419,3 +420,54 @@ class TestEmptyBookFailsLoudly:
 
         assert result == []
         assert "read-only" in " | ".join(r.message for r in caplog.records)
+
+
+# ===========================================================================
+# Factory seam — a plugin constructs its own strategy
+# ===========================================================================
+
+
+class TestFactorySeam:
+    _PATCH = "quant.live.strategy_loader.get_strategy"
+
+    def test_factory_constructs_with_declared_config_and_client(self) -> None:
+        """The factory receives the class, its declared config and the client."""
+        declared_config = _FakeConfig()
+        calls: list[tuple] = []
+
+        class _PluginStrategy(_FakeStrategy):
+            config = declared_config
+
+            def __init__(self, quote_source: str) -> None:
+                super().__init__()
+                self.quote_source = quote_source
+
+        def factory(StrategyClass, strat_config, client_name):
+            calls.append((StrategyClass, strat_config, client_name))
+            return StrategyClass(quote_source=f"quotes-{client_name}")
+
+        config = {"strategies": [{"name": "PluginStrategy", "clients": ["paper"]}]}
+        with patch(self._PATCH) as mock_get:
+            mock_get.return_value = _PluginStrategy
+            result = load_strategies(config, _make_clients(), _logger, factory=factory)
+
+        (strategy,) = result
+        plugin = cast("Any", strategy)
+        assert calls == [(_PluginStrategy, declared_config, "paper")]
+        assert plugin.quote_source == "quotes-paper"
+        # The loader still stamps the live identity on what the factory built.
+        assert (plugin.name, plugin.env, plugin.client_name) == (
+            "PluginStrategy_paper",
+            "paper",
+            "paper",
+        )
+
+    def test_default_factory_constructs_with_no_arguments(self) -> None:
+        """Without a factory the loader keeps today's ``StrategyClass()``."""
+        config = {"strategies": [{"name": "FakeStrategy", "clients": ["paper"]}]}
+        with patch(self._PATCH) as mock_get:
+            mock_get.return_value = _FakeStrategy
+            result = load_strategies(config, _make_clients(), _logger)
+
+        (strategy,) = result
+        assert cast("Any", strategy).name == "FakeStrategy_paper"
