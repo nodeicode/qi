@@ -139,3 +139,105 @@ def test_emit_keeps_measurement_rows_off_the_logs_lane(monkeypatch):
     emit_mod.emit({"kind": "heartbeat", "main_loop_lag_ns": 5})
     emit_mod.emit({"kind": "decide", "strategy": "example_equity", "decide_ns": 7})
     assert landed == []
+
+
+# ===========================================================================
+# Span rows — real OpenTelemetry spans with the recorded times and links
+# ===========================================================================
+
+
+def _install_tracer():
+    """Configure the lane with a tracer whose exporter records spans in memory."""
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(resource=Resource.create({"service.name": "qi-test"}))
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    emit_mod.configure(meter=None, tracer=provider.get_tracer("test", "0.0.1"))
+    return exporter, provider
+
+
+def _span_row(
+    name: str, span_id: int, *, parent: int | None, start_ns: int, end_ns: int
+) -> dict:
+    return {
+        "kind": "span",
+        "name": name,
+        "start_ns": start_ns,
+        "end_ns": end_ns,
+        "span_id": span_id,
+        "parent": parent,
+        "attributes": {"strategy": "example_equity"},
+    }
+
+
+def test_nested_span_rows_become_a_parent_child_trace():
+    """A child row that arrives first is buffered, then links to its parent,
+    and both spans keep the timestamps the producer recorded."""
+    exporter, provider = _install_tracer()
+    child = _span_row("decide", 2, parent=1, start_ns=1_000_000, end_ns=2_000_000)
+    parent = _span_row(
+        "tick_elapsed", 1, parent=None, start_ns=900_000, end_ns=3_000_000
+    )
+
+    emit_mod.emit(child)  # children complete before their parent
+    assert exporter.get_finished_spans() == ()  # held until the parent is known
+    emit_mod.emit(parent)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(spans) == {"decide", "tick_elapsed"}
+    assert spans["decide"].start_time == 1_000_000
+    assert spans["decide"].end_time == 2_000_000
+    assert spans["decide"].parent.span_id == spans["tick_elapsed"].context.span_id
+    assert spans["tick_elapsed"].parent is None
+    assert spans["decide"].attributes["strategy"] == "example_equity"
+    provider.shutdown()
+
+
+def test_root_span_row_exports_immediately():
+    """A row with no parent is a trace root and needs no buffering."""
+    exporter, provider = _install_tracer()
+    emit_mod.emit(_span_row("decide", 7, parent=None, start_ns=10, end_ns=20))
+    (span,) = exporter.get_finished_spans()
+    assert (span.name, span.start_time, span.end_time) == ("decide", 10, 20)
+    assert span.parent is None
+    provider.shutdown()
+
+
+def test_orphan_span_row_exports_as_a_root():
+    """A row whose parent never arrives is kept as a root, not dropped."""
+    exporter, provider = _install_tracer()
+    emit_mod.emit(_span_row("decide", 2, parent=1, start_ns=10, end_ns=20))
+    emit_mod.reset()  # flush what is still waiting for a parent
+
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "decide"
+    assert span.parent is None
+    provider.shutdown()
+
+
+def test_span_rows_are_not_recorded_as_metrics(monkeypatch):
+    """A span row goes to the tracer lane only — never into a histogram."""
+    reader = _install_meter(monkeypatch)
+    emit_mod.emit(_span_row("decide", 2, parent=None, start_ns=10, end_ns=20))
+    assert _metric_rows(reader) == []
+
+
+def test_emit_ignores_unknown_kind_but_keeps_measurements(monkeypatch):
+    """A plugin's own ``kind`` is not a lane: it records nothing on its own,
+    and its numeric keys still reach the metric series."""
+    reader = _install_meter(monkeypatch)
+    emit_mod.emit({"kind": "plugin_row", "payload": {"ticker": "SPY"}})
+    assert _metric_rows(reader) == []
+
+    emit_mod.emit({"kind": "plugin_row", "plugin_lag_ns": 42})
+    assert (
+        "qi.plugin_lag_ns",
+        {"kind": "plugin_row"},
+        42.0,
+    ) in _metric_rows(reader)

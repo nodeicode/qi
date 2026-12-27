@@ -74,6 +74,9 @@ def test_one_base_endpoint_reaches_all_three_signals() -> None:
     assert exporters["logs"]._endpoint == f"{_BASE}/v1/logs"
     assert exporters["traces"]._endpoint == f"{_BASE}/v1/traces"
 
+    # The tracer lane is handed the configured tracer, so span rows route.
+    assert emit_lane._state["tracer"] is not None
+
     resource = monitor_mod._state["resource"]
     assert resource.attributes["service.name"] == "qi-test"
     assert resource.attributes["deployment.environment"] == "staging"
