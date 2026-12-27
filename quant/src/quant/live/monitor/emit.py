@@ -180,7 +180,7 @@ def _export_span(tracer: Any, event: dict[str, Any]) -> None:
 
 def _export_root(tracer: Any, event: dict[str, Any]) -> None:
     """Export a buffered row whose parent never arrived as a trace root."""
-    root = {**event, "parent": None}
+    root: dict[str, Any] = {**event, "parent": None}
     _export_span(tracer, root)
     _export_waiting_children(tracer, int(root["span_id"]))
 
