@@ -3,8 +3,9 @@
 The logs bridge ships records to OpenTelemetry the instant they are produced:
 structured rows through ``emit`` (the monitor consumer routing
 ``kind="decision"`` events) and stdlib log lines through ``install`` (a
-handler attached to the trader/strategy loggers). When OpenTelemetry is
-unavailable the module is a no-op, ``install()`` returns False, and
+handler attached to the trader/strategy loggers). The provider is built by
+``quant.live.monitor.configure_telemetry`` and handed here by ``configure``;
+until then the module is a no-op, ``install()`` returns False, and
 ``enabled()`` is False.
 """
 
@@ -25,10 +26,10 @@ def _reset_logs_globals():
     logs_mod.reset()
 
 
-def _install_provider(monkeypatch):
-    """Inject a provider backed by a synchronous in-memory exporter.
+def _install_provider():
+    """Configure the lane with a provider over a synchronous in-memory exporter.
 
-    The real provider drains on a background batch thread; tests swap in a
+    The configured provider drains on a background batch thread; tests use a
     ``SimpleLogRecordProcessor`` over ``InMemoryLogRecordExporter`` so each
     bridged record is observable immediately and no thread needs flushing.
     """
@@ -41,9 +42,7 @@ def _install_provider(monkeypatch):
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
-    sdk_logger = provider.get_logger("test", "0.0.1")
-    monkeypatch.setattr(logs_mod, "_build_provider", lambda: (sdk_logger, provider))
-    logs_mod.reset()
+    logs_mod.configure(provider)
     return exporter
 
 
@@ -65,22 +64,17 @@ def test_log_row_kinds_cover_decision_and_fill() -> None:
     assert frozenset({"decision", "fill"}) == logs_mod.LOG_ROW_KINDS
 
 
-def test_noop_without_opentelemetry(monkeypatch) -> None:
-    """Without the otel extra, emit/install are no-ops and enabled() is False."""
-
-    def _fail(*_args, **_kwargs):
-        raise ImportError("opentelemetry not installed")
-
-    monkeypatch.setattr(logs_mod, "_build_provider", _fail)
+def test_unconfigured_lane_is_a_noop() -> None:
+    """Without a configured provider, emit/install are no-ops, enabled() False."""
     logs_mod.emit({"kind": "decision", "now": "2026-01-01T00:00:00"})
     logs_mod.emit({"kind": "decision", "now": "2026-01-01T01:00:00"})
     assert logs_mod.install(logging.getLogger("quant.tests.noop")) is False
     assert logs_mod.enabled() is False
 
 
-def test_structured_emit_records_body_and_attributes(monkeypatch) -> None:
+def test_structured_emit_records_body_and_attributes() -> None:
     """``emit`` produces one log record: filtering attributes + full-JSON body."""
-    exporter = _install_provider(monkeypatch)
+    exporter = _install_provider()
     event = {
         "kind": "decision",
         "strategy": "example_equity",
@@ -99,9 +93,9 @@ def test_structured_emit_records_body_and_attributes(monkeypatch) -> None:
     assert record.attributes["ts"] == "2026-01-01T00:00:00+00:00"
 
 
-def test_install_bridges_stdlib_logging(monkeypatch) -> None:
+def test_install_bridges_stdlib_logging() -> None:
     """``install`` attaches a handler so a ``logger.info`` ships immediately."""
-    exporter = _install_provider(monkeypatch)
+    exporter = _install_provider()
     target = logging.getLogger("quant.tests.bridge")
     target.setLevel(logging.DEBUG)
     assert logs_mod.install(target) is True
@@ -116,9 +110,9 @@ def test_install_bridges_stdlib_logging(monkeypatch) -> None:
     assert rows[0].severity_number.value == 9  # INFO
 
 
-def test_install_is_idempotent(monkeypatch) -> None:
+def test_install_is_idempotent() -> None:
     """Re-installing on the same logger never duplicates the handler."""
-    _install_provider(monkeypatch)
+    _install_provider()
     target = logging.getLogger("quant.tests.bridge_again")
     assert logs_mod.install(target) is True
     first = list(target.handlers)
@@ -126,9 +120,9 @@ def test_install_is_idempotent(monkeypatch) -> None:
     assert target.handlers == first
 
 
-def test_bridge_respects_severity_gate(monkeypatch) -> None:
+def test_bridge_respects_severity_gate() -> None:
     """Records below the bridge level never reach the OTel lane."""
-    exporter = _install_provider(monkeypatch)
+    exporter = _install_provider()
     target = logging.getLogger("quant.tests.bridge_gate")
     target.setLevel(logging.DEBUG)
     logs_mod.install(target)
@@ -138,10 +132,10 @@ def test_bridge_respects_severity_gate(monkeypatch) -> None:
     assert [r.body for r in rows] == ["at the gate"]
 
 
-def test_reset_shuts_provider_down(monkeypatch) -> None:
+def test_reset_shuts_provider_down() -> None:
     """``reset`` clears state and stops the provider (no leaked threads)."""
-    _install_provider(monkeypatch)
-    assert logs_mod.enabled() is True  # force the lazy provider to build
+    _install_provider()
+    assert logs_mod.enabled() is True
     provider = logs_mod._state["provider"]
     assert provider is not None
     logs_mod.reset()

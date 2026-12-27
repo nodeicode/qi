@@ -52,7 +52,9 @@ def mock_monitor(request: pytest.FixtureRequest):
     ``test_monitor_logs.py`` exercise the real modules and are excluded from
     both stubs.
     """
-    if request.module.__name__.endswith(("test_monitor_emit", "test_monitor_logs")):
+    if request.module.__name__.endswith(
+        ("test_monitor_emit", "test_monitor_logs", "test_monitor_configure")
+    ):
         yield None
         return
 

@@ -2,8 +2,9 @@
 
 The hot-path ``emit`` is the built-in OpenTelemetry backend (extra
 ``quant[otel]``): numeric fields become ``qi.*`` histograms with ``kind`` /
-``strategy`` attributes. When OpenTelemetry is unavailable the module is a
-no-op and ``enabled()`` is False, so the SDK behaves identically.
+``strategy`` attributes. The lane is built by
+``quant.live.monitor.configure_telemetry`` and handed here by ``configure``;
+until then the module is a no-op and ``enabled()`` is False.
 """
 
 from __future__ import annotations
@@ -39,25 +40,19 @@ def _metric_rows(reader) -> list[tuple[str, dict, float]]:
 
 
 def _install_meter(monkeypatch):
-    """Return a reader backed by an injected meter via the build hook."""
+    """Configure the lane with a meter backed by an in-memory reader."""
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader])
     meter = provider.get_meter("test", "0.0.1")
-    monkeypatch.setattr(emit_mod, "_build_meter", lambda: (meter, provider))
-    emit_mod.reset()
+    emit_mod.configure(meter=meter)
     return reader
 
 
-def test_emit_noop_without_opentelemetry(monkeypatch):
-    """Without the otel extra, emit is a no-op and enabled() is False."""
-
-    def _fail(*_args, **_kwargs):
-        raise ImportError("opentelemetry not installed")
-
-    monkeypatch.setattr(emit_mod, "_build_meter", _fail)
+def test_unconfigured_emit_is_a_noop():
+    """A process that configures no exporter records nothing and enables nothing."""
     emit_mod.emit({"kind": "signal_evaluated", "ticker": "SPY"})  # must not raise
     emit_mod.emit({"kind": "heartbeat", "main_loop_lag_ns": 12})  # must not raise
     assert emit_mod.enabled() is False
