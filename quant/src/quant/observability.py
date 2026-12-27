@@ -18,8 +18,10 @@ import json
 import sys
 import time
 from collections.abc import Callable
+from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from enum import StrEnum
+from itertools import count
 from typing import Any, Protocol, runtime_checkable
 
 MonitorEvent = dict[str, Any]
@@ -58,6 +60,16 @@ def span_key(name: SpanName) -> str:
     return f"{name!s}_ns"
 
 
+# Span-row identity: a process-wide counter, so a parent link names exactly one
+# span even after the Span object that produced it is gone.
+_SPAN_IDS = count(1)
+
+# The span open on the calling thread/task — the parent of a nested ``Span``.
+# A context variable follows a coroutine across await points without keeping a
+# second, thread-local stack.
+_open_span: ContextVar[int | None] = ContextVar("qi_open_span", default=None)
+
+
 class Span:
     """Time a named block or function with ``time.perf_counter_ns()``.
 
@@ -73,6 +85,13 @@ class Span:
         @span(SpanName.DECISION_SUBMIT)    # decorator form
         def submit_decisions(...): ...
 
+    With an *emit* hook the span also emits a span record — ``kind`` ``span``,
+    its ``name``, wall-clock ``start_ns`` / ``end_ns``, its own ``span_id``,
+    the enclosing span's id as ``parent`` (``None`` for a root) and its
+    *attributes* — so a consumer can build a real trace span off the trading
+    thread. The numeric ``{name_ns}`` row above is unaffected; attach whatever
+    identifies the span with *attributes* rather than inventing new fields.
+
     ``emit is None`` → measured but never recorded (cost is one
     ``perf_counter_ns`` read each side).
     """
@@ -84,15 +103,30 @@ class Span:
         emit: MonitorEmit | None = None,
         collect: dict[str, int] | None = None,
         event: dict[str, Any] | None = None,
+        attributes: dict[str, Any] | None = None,
     ) -> None:
+        self._name = name
         self._key = span_key(name)
         self._emit = emit
         self._collect = collect
         self._event = event
+        self._attributes = attributes
         self._t0: int | None = None
+        self._started_ns: int | None = None
+        self._span_id: int | None = None
+        self._parent: int | None = None
+        self._restore: Token[int | None] | None = None
 
     def __enter__(self) -> Span:
         self._t0 = time.perf_counter_ns()
+        if self._emit is not None:
+            # The exported bounds are wall-clock so a reader can line the span
+            # up with log records; ``elapsed`` stays monotonic above so a clock
+            # step can never skew a duration.
+            self._started_ns = time.time_ns()
+            self._span_id = next(_SPAN_IDS)
+            self._parent = _open_span.get()
+            self._restore = _open_span.set(self._span_id)
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -104,6 +138,36 @@ class Span:
                 self._emit({**self._event, self._key: elapsed})
             else:
                 self._emit({self._key: elapsed})
+        if self._span_id is not None:
+            self._emit_span_record()
+
+    def _emit_span_record(self) -> None:
+        """Emit the span row, releasing the nesting slot it held.
+
+        The nesting slot is released before the emit call so a sink that opens
+        its own span while handling this row records it as a sibling, never as
+        a child of a span that has already ended.
+        """
+        end_ns = time.time_ns()
+        emit, span_id, started = self._emit, self._span_id, self._started_ns
+        parent, restore = self._parent, self._restore
+        self._span_id = None
+        self._restore = None
+        if restore is not None:
+            _open_span.reset(restore)
+        if emit is None or span_id is None or started is None:
+            return
+        emit(
+            {
+                "kind": "span",
+                "name": str(self._name),
+                "start_ns": started,
+                "end_ns": end_ns,
+                "span_id": span_id,
+                "parent": parent,
+                "attributes": dict(self._attributes or {}),
+            }
+        )
 
     def elapsed_ns(self) -> int:
         return (time.perf_counter_ns() - self._t0) if self._t0 is not None else 0

@@ -241,3 +241,26 @@ def test_emit_ignores_unknown_kind_but_keeps_measurements(monkeypatch):
         {"kind": "plugin_row"},
         42.0,
     ) in _metric_rows(reader)
+
+
+def test_span_records_round_trip_into_a_parent_child_trace():
+    """A nested ``Span`` pair reaches the exporter as a parent/child trace.
+
+    The producer emits the rows on the caller's thread; the lane turns them
+    into spans with the recorded links, so a decision is traceable end to end.
+    """
+    from quant.observability import Span, SpanName
+
+    exporter, provider = _install_tracer()
+    with (
+        Span(SpanName.TICK_ELAPSED, emit=emit_mod.emit, attributes={"frame": "1"}),
+        Span(SpanName.DECIDE, emit=emit_mod.emit, attributes={"frame": "1"}),
+    ):
+        pass
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(spans) == {"tick_elapsed", "decide"}
+    assert spans["decide"].parent.span_id == spans["tick_elapsed"].context.span_id
+    assert spans["tick_elapsed"].parent is None
+    assert spans["decide"].attributes["frame"] == "1"
+    provider.shutdown()
