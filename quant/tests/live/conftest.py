@@ -38,19 +38,19 @@ def stub_alpaca(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def mock_monitor(request: pytest.FixtureRequest):
-    """Stub the monitor emit hook for trader/integration tests.
+    """Stub the telemetry configuration for trader/integration tests.
 
-    ``UnifiedTrader`` wires the optional emit hook by default (``MONITOR=1``);
-    the queue consumer (sidecar) is a developer-built extension, and the
-    public tree no longer ships one.  ``emit`` is a ``MagicMock`` that
-    records events for assertions, and the trader wires ``_monitor_emit``
-    into each running strategy as in prod.
+    ``UnifiedTrader`` configures telemetry by default (``MONITOR=1``); the
+    queue consumer (sidecar) is a developer-built extension, and the public
+    tree no longer ships one. ``configure_telemetry`` is stubbed to return an
+    ``emit`` ``MagicMock`` that records events for assertions, and the trader
+    wires it into each running strategy as in prod.
 
-    The log bridge install is stubbed with a truthy mock as well, so trader
-    tests never build a real OpenTelemetry logs provider (and its background
-    export thread). ``tests/live/unit/test_monitor_emit.py`` and
-    ``test_monitor_logs.py`` exercise the real modules and are excluded from
-    both stubs.
+    Stubbing the one configuration call also keeps trader tests from building
+    real OpenTelemetry providers (and their background export threads).
+    ``tests/live/unit/test_monitor_emit.py``, ``test_monitor_logs.py`` and
+    ``test_monitor_configure.py`` exercise the real modules and are excluded
+    from the stub.
     """
     if request.module.__name__.endswith(
         ("test_monitor_emit", "test_monitor_logs", "test_monitor_configure")
@@ -59,13 +59,12 @@ def mock_monitor(request: pytest.FixtureRequest):
         return
 
     mock_emit = MagicMock(name="monitor_emit")
-    mock_log_install = MagicMock(name="log_bridge_install", return_value=True)
-    with (
-        patch("quant.live.monitor.emit.emit", mock_emit),
-        patch("quant.live.monitor.logs.install", mock_log_install),
-    ):
+    with patch(
+        "quant.live.monitor.configure_telemetry", return_value=mock_emit
+    ) as mock_configure:
         # Attach for unittest.TestCase methods that cannot take fixtures.
         request.node.monitor_emit = mock_emit
+        request.node.monitor_configure = mock_configure
         yield mock_emit
 
 

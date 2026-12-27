@@ -22,6 +22,7 @@ sys.path.append(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
+from quant.core import StrategyBase
 from quant.live.trader import UnifiedTrader
 from quant.utils.strategy_config import BaseStrategyConfig
 
@@ -261,6 +262,27 @@ def test_trader_starts_monitor_and_wires_emit(mock_monitor):
 
     assert trader._monitor_enabled is True
     assert trader._monitor_emit is mock_monitor
+
+
+def test_trader_configures_telemetry_in_one_call(request):
+    """Boot configures every signal once, bridging both telemetry loggers."""
+    trader = _make_trader("CoreStrategy_paper")
+
+    configure = request.node.monitor_configure
+    configure.assert_called_once()
+    loggers = configure.call_args.kwargs["loggers"]
+    assert trader.logger in loggers
+    assert logging.getLogger(StrategyBase.__module__) in loggers
+
+
+def test_trader_monitor_off_switch_skips_telemetry(monkeypatch, request):
+    """``MONITOR=0`` is the hard off switch: nothing is configured at all."""
+    monkeypatch.setenv("MONITOR", "0")
+    trader = _make_trader("CoreStrategy_paper")
+
+    assert trader._monitor_enabled is False
+    assert trader._monitor_emit is None
+    request.node.monitor_configure.assert_not_called()
 
 
 def test_trader_run_emits_no_supervisor_telemetry(mock_monitor):

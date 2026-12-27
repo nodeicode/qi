@@ -47,6 +47,7 @@ from quant.data.data_handler import AlpacaDataHandler
 # -----------------------------------------------------------------------------
 from quant.live.strategy_loader import declared_subscriptions, load_strategies
 from quant.live.utils import resolve_env, setup_logging
+from quant.observability import MonitorEmit
 from quant.venue import AlpacaVenue, venue_by_name
 
 # -----------------------------------------------------------------------------
@@ -228,45 +229,30 @@ class UnifiedTrader:
         )
         self.venues, self.venue_for, self._strategies_by_venue = self._build_venues()
 
-        # Optional monitor emit hook (signal drift + latency telemetry). On by
-        # default; MONITOR=0 to opt out. quant never imports quant.live.monitor
-        # above this wiring point; when the otel extra is absent emit is a
-        # no-op and we log how to enable it.
-        self._monitor_emit = None
+        # One telemetry configuration for metrics, logs and traces: the call
+        # resolves the exporter once, builds one Resource all three signals
+        # share, and bridges these loggers to the logs lane (additively — their
+        # console/file handlers keep running). On by default; MONITOR=0 is the
+        # hard off switch. With no exporter configured the sink is None and
+        # every span hook below stays a zero-cost no-op. quant never imports
+        # quant.live.monitor above this wiring point.
+        self._monitor_emit: MonitorEmit | None = None
         self._monitor_enabled = os.environ.get("MONITOR", "1") == "1"
         if self._monitor_enabled:
-            from quant.live.monitor.emit import (  # noqa: PLC0415  # defers the quant[otel] extra
-                emit as monitor_emit,
-            )
-            from quant.live.monitor.emit import (  # noqa: PLC0415  # defers the quant[otel] extra
-                enabled as monitor_enabled,
+            from quant.live.monitor import (  # noqa: PLC0415  # defers the quant[otel] extra
+                configure_telemetry,
             )
 
-            self._monitor_emit = monitor_emit
-            if not monitor_enabled():
+            self._monitor_emit = configure_telemetry(
+                loggers=(self.logger, logging.getLogger(StrategyBase.__module__)),
+            )
+            if self._monitor_emit is None:
                 self.logger.warning(
-                    "[MONITOR] OpenTelemetry not installed; telemetry is a "
-                    "no-op. Install `quant[otel]` to enable end-to-end monitoring."
+                    "[MONITOR] no telemetry exporter configured; telemetry is a "
+                    "no-op. Set OTEL_EXPORTER_OTLP_ENDPOINT (or "
+                    "QI_MONITOR_EXPORTER) and install `quant[otel]` to enable "
+                    "end-to-end monitoring."
                 )
-            else:
-                # Log records ride the same extra: bridge the trader's own
-                # logger and the strategies' parent logger so every ``logger.*``
-                # line ships to OpenTelemetry logs in real time, and the
-                # per-frame ``decision`` records the emit hook routes over land
-                # in the same lane. The bridge is additive — the console/file
-                # handlers keep running untouched.
-                from quant.live.monitor.logs import (  # noqa: PLC0415  # defers the quant[otel] extra
-                    install as install_log_bridge,
-                )
-
-                if not install_log_bridge(
-                    self.logger, logging.getLogger(StrategyBase.__module__)
-                ):
-                    self.logger.warning(
-                        "[MONITOR] log bridge unavailable; log records stay "
-                        "local. Install `quant[otel]` to ship them to "
-                        "OpenTelemetry."
-                    )
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
