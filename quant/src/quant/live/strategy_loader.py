@@ -1,8 +1,26 @@
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from quant.core import StrategyBase
 from quant.strategies import get_strategy  # layering-ok  (single dynamic-load line)
+
+# Builds one strategy instance for a (class, declared config, client) triple.
+# The default construction takes no arguments (the class carries its config);
+# a host that owns extra seams — a quote source, a bound execution client, a
+# telemetry port — passes its own factory in and constructs the strategy with
+# them, before the first pass rather than on it. The result is stamped with
+# identity attributes that are not part of the ``StrategyBase`` contract, so it
+# is typed structurally.
+StrategyFactory = Callable[[type[StrategyBase], Any, str], Any]
+
+
+def _default_factory(
+    StrategyClass: type[StrategyBase], strat_config: Any, client_name: str
+) -> Any:
+    """Construct a strategy exactly as an unconfigured loader always has."""
+    del strat_config, client_name
+    return StrategyClass()
 
 
 # Subscription-union reader: config is the source of truth (the declarative
@@ -48,6 +66,7 @@ def load_strategies(
     logger: logging.Logger,
     *,
     raise_on_empty: bool = False,
+    factory: StrategyFactory | None = None,
 ) -> list[StrategyBase]:
     """
     Loads one strategy instance per (strategy, client) pair defined in config.
@@ -72,9 +91,19 @@ def load_strategies(
     calls keep the default so a transient load failure never wipes a running
     strategy.
 
+    *factory* constructs each instance: ``factory(StrategyClass,
+    declared_config, client_name) -> strategy``, where *declared_config* is the
+    config the class declares (``StrategyClass.config``, ``None`` when it
+    declares none) and *client_name* the registered client key the instance is
+    for. The loader applies the entry's ``config`` overrides and stamps the
+    live identity on the result, so a factory only has to construct. The
+    default construction is ``StrategyClass()``; a plugin that needs to inject
+    a data source, an execution client or a telemetry port passes its own.
+
     To add a new client, register it in AlpacaDataHandler (via env vars) and
     reference its key in the 'clients' list — no loader changes required.
     """
+    build = factory or _default_factory
     strategies = []
     declared = config.get("strategies", [])
 
@@ -106,7 +135,9 @@ def load_strategies(
                 continue
 
             try:
-                strategy = StrategyClass()
+                strategy = build(
+                    StrategyClass, getattr(StrategyClass, "config", None), client_name
+                )
 
                 # The declarative surface replaced the legacy 3-method contract;
                 # a legacy strategy is rejected with no migration shim.
