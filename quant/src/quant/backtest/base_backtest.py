@@ -6,7 +6,7 @@ import pandas as pd
 
 from quant.backtest.utils import calculate_metrics
 from quant.data._times import parse_naive_utc, to_naive_index, to_naive_utc
-from quant.data.subscription import Datatype, Subscription
+from quant.data.subscription import Subscription
 from quant.instruments import EquityInstrument
 from quant.utils.strategy_config import BaseStrategyConfig
 
@@ -30,7 +30,7 @@ class BaseBacktester:
         self.strategy = strategy
         # Underlying bar feed. Defaults to the equity Alpaca feed for existing
         # callers (behind the ``quant[alpaca]`` extra); callers may inject any
-        # ``DataHandlerProtocol`` implementation. Imported lazily so the base
+        # ``DataSourceProtocol`` implementation. Imported lazily so the base
         # package import graph never requires alpaca-py (brokerless base).
         if data_handler is not None:
             self.data_handler = data_handler
@@ -73,7 +73,7 @@ class BaseBacktester:
             instrument=EquityInstrument(
                 symbol=ticker, venue=getattr(self, "venue", "backtest")
             ),
-            datatype=Datatype.BARS,
+            kind="bars",
             cadence="1d",
         )
 

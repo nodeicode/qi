@@ -24,7 +24,7 @@ from typing import ClassVar
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
@@ -109,7 +109,7 @@ class ExampleEquityStrategy(StrategyBase):
         # streams — so it is declared on the config (the one declaration home),
         # built here because the leaf config module may not import ``quant.data``.
         self.subscriptions: list[Subscription] = [
-            Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
+            Subscription(self.config.instruments[0], "bars", _CADENCE)
         ]
         self.config.subscriptions = self.subscriptions
         # Live watermark: the newest bar already delivered. A live worker
@@ -138,7 +138,7 @@ class ExampleEquityStrategy(StrategyBase):
           worker that re-invokes ``run`` never replays it or decides the same
           bar twice. The ``stop`` event ends the pass promptly.
         """
-        sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
+        sub = Subscription(self.config.instruments[0], "bars", _CADENCE)
         grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return

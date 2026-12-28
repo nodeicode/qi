@@ -22,7 +22,7 @@ import pandas as pd
 import pytest
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.utils.strategy_config import BaseStrategyConfig
@@ -91,7 +91,7 @@ class _DecideStrategy(StrategyBase):
 
 def _gate_config(cadence: str) -> BaseStrategyConfig:
     """A valid framework config declaring one *cadence* subscription."""
-    sub = Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence=cadence)
+    sub = Subscription(instrument=_SPY, kind="bars", cadence=cadence)
     return BaseStrategyConfig(
         PRE_LOAD_DAYS=5,
         INITIAL_CAPITAL=100_000.0,

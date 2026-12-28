@@ -29,7 +29,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.instruments import EquityInstrument
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
@@ -94,7 +94,7 @@ class _Cfg(BaseStrategyConfig):
     )
     subscriptions: list = field(
         default_factory=lambda: [
-            Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1m")
+            Subscription(instrument=_SPY, kind="bars", cadence="1m")
         ],
     )
 
@@ -116,7 +116,7 @@ class _Strat(StrategyBase):
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
         """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
         get_data-driven walk the backtest fetch uses."""
-        sub = Subscription(self.config.instruments[0], Datatype.BARS, "1m")
+        sub = Subscription(self.config.instruments[0], "bars", "1m")
         grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return

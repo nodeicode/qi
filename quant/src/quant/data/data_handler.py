@@ -19,7 +19,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
-from quant.data.subscription import Datatype, Subscription
+from quant.data.subscription import Datatype, Subscription, resolve_offered
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
 from quant.utils.time import (
     _ET,
@@ -44,7 +44,7 @@ _SESSION = EquitySessionClock()
 
 # Canonical lower->Title column rename for raw/vendor OHLCV bars (the live,
 # backtest, and cache shapes all pivot low/high/low/close/volume into the
-# canonical Title-case BARS_COLUMNS at the handler boundary). Defined once here
+# canonical Title-case bar block at the handler boundary). Defined once here
 # so every fetch/cache/repair path shares a single map instead of re-declaring.
 _BARS_RENAME: dict[str, str] = {
     "open": "Open",
@@ -85,6 +85,13 @@ class AlpacaDataHandler:
     _MEM_EDGE_WAIT_S = 2.0  # max wait for the ws to bank the due decision bucket
     _MEM_HEAD_MERGE_WAIT_S = 0.5  # max wait for a worker-routed head merge to land
     _MEM_EDGE_POLL_S = 0.05  # poll cadence (50 ms); only runs on a due miss
+
+    #: The series this source can answer: adjusted and unadjusted bars.
+    kinds: tuple[str, ...] = ("bars", "raw_bars")
+
+    def datatype_for(self, subscription: Subscription) -> Datatype:
+        """The bar shape this source serves for *subscription*."""
+        return resolve_offered(self.kinds, subscription)
 
     #: Cadences the MemBars aggregator can bucket from the live minute stream.
     #: A reconciliation with no declared cadence in this set keeps the
@@ -995,26 +1002,24 @@ class AlpacaDataHandler:
         end,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription for ``[start, end]``.
+        """Fulfill a ``bars``/``raw_bars`` subscription for ``[start, end]``.
 
-        Routes the subscription's instrument symbol and cadence into the
-        existing live fetch/cache path so a ``bars`` subscription and the
-        engine's ``get_historical_data`` path share one source of truth with
-        the same canonical column shape.
+        Routes the subscription's instrument symbol, cadence and kind into the
+        existing live fetch/cache path so a subscription read and the engine's
+        ``get_historical_data`` path share one source of truth with the same
+        canonical column shape. ``kind`` names the adjustment space
+        (``raw_bars`` reads unadjusted closes), which is a series rather than a
+        flag on one read.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"AlpacaDataHandler ships bars only, got {subscription.datatype}"
-            )
+        self.datatype_for(subscription)
         return self.get_historical_data(
             ticker=subscription.instrument.symbol,
             start=start,
             end=end,
             interval=subscription.cadence,
             use_cache=use_cache,
-            adjustment=adjustment or "all",
+            adjustment="raw" if subscription.kind == "raw_bars" else "all",
         )
 
     def _interval_to_schema(self, interval: str) -> str:

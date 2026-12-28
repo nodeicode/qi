@@ -30,10 +30,9 @@ import numpy as np
 import pandas as pd
 
 from quant.data.subscription import (
-    BARS_COLUMNS,
     Datatype,
     Subscription,
-    normalize_bars_frame,
+    resolve_offered,
 )
 from quant.data.ws.protocols import MinuteBar
 from quant.utils.time import INTERVAL_MINUTES
@@ -58,6 +57,10 @@ class MemBarsAggregator:
     mask and UTC-naive microsecond normalization are applied at append time, so
     the read fast path is a bare slice with no re-finalization.
     """
+
+    #: The series a streamed buffer publishes. Streaming unadjusted bars is a
+    #: second kind when a consumer needs it, not a flag on this one.
+    kinds: tuple[str, ...] = ("bars",)
 
     _MEM_COLS = _MEM_COLS
 
@@ -177,9 +180,12 @@ class MemBarsAggregator:
         The live edge equals ``all`` (adjustment rewrites history, never the
         tail), so a subscription buffer maps to the ``"all"`` key.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(f"MemBars streams bars only, got {subscription.datatype}")
+        self.datatype_for(subscription)
         return (subscription.instrument.symbol.upper(), subscription.cadence, "all")
+
+    def datatype_for(self, subscription: Subscription) -> Datatype:
+        """The bar shape a streamed subscription buffer publishes."""
+        return resolve_offered(self.kinds, subscription)
 
     def subscribe(self, subscription: Subscription) -> None:
         """Declare a per-subscription buffer (register its store key).
@@ -262,7 +268,8 @@ class MemBarsAggregator:
         # the same rows has no such column.
         if frame.empty:
             return frame
-        return normalize_bars_frame(frame[list(BARS_COLUMNS)])
+        datatype = self.datatype_for(subscription)
+        return datatype.check(frame[list(datatype.columns)])
 
     # ── write side (single writer enforced by callers) ───────────────────────
     def seed(self, ticker, interval, adjustment, frame, seed_end=None) -> None:

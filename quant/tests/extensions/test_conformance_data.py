@@ -13,7 +13,6 @@ from __future__ import annotations
 import pandas as pd
 
 from quant.data import (
-    Datatype,
     Subscription,
     datasource_offers,
     find_sources,
@@ -25,7 +24,7 @@ from ._conformance import ROOTS, run_against_roots
 
 SUB = Subscription(
     instrument=EquityInstrument(symbol="SPY", venue="paper"),
-    datatype=Datatype.BARS,
+    kind="bars",
     cadence="1d",
 )
 
@@ -35,7 +34,7 @@ def conform(handler, root) -> None:
     assert datasource_offers(handler), (
         f"{root.label}: data source must declare its subscription offers"
     )
-    df = handler.get_data(SUB, "2024-01-02", "2024-01-10", adjustment="all")
+    df = handler.get_data(SUB, "2024-01-02", "2024-01-10")
     assert {"Open", "High", "Low", "Close", "Volume"}.issubset(df.columns), (
         f"{root.label}: data source must return canonical OHLCV columns"
     )
@@ -50,9 +49,9 @@ class ConformingDataHandler:
     def offers(self) -> list[Subscription]:
         return [SUB]
 
-    def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
-        del use_cache, adjustment
-        assert subscription.datatype is Datatype.BARS
+    def get_data(self, subscription, start, end, use_cache=True):
+        del use_cache
+        assert subscription.kind == "bars"
         idx = pd.to_datetime(["2024-01-02 14:00", "2024-01-03 14:00"])
         return pd.DataFrame(
             {
@@ -105,7 +104,7 @@ def test_source_found_by_its_typed_offers() -> None:
     assert "offer_source" in find_sources(SUB)
     other_sub = Subscription(
         instrument=EquityInstrument(symbol="QQQ", venue="paper"),
-        datatype=Datatype.BARS,
+        kind="bars",
         cadence="1m",
     )
     assert "offer_source" not in find_sources(other_sub)

@@ -1185,12 +1185,12 @@ class _FakeBarSource:
 
 def _subscription(symbol: str, cadence: str = "15m"):
     """One bars Subscription for *symbol* at *cadence* (offline instrument)."""
-    from quant.data import Datatype, Subscription
+    from quant.data import Subscription
     from quant.instruments import EquityInstrument
 
     return Subscription(
         instrument=EquityInstrument(symbol=symbol, venue="backtest"),
-        datatype=Datatype.BARS,
+        kind="bars",
         cadence=cadence,
     )
 

@@ -24,7 +24,7 @@ import pandas as pd
 
 from quant.core._utils import _trim_incomplete_daily_bar
 from quant.data._times import assert_canonical_index, parse_naive_utc
-from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
+from quant.data.subscription import Datatype, Subscription, resolve_offered
 from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
 
 
@@ -44,7 +44,7 @@ class BacktestDataHandler:
         Interval string matching ``strategy.config.MANAGE_INTERVAL``.
 
     Subscription buffers: ``seed`` feeds a pre-loaded frame keyed by
-    ``(instrument, datatype, cadence)``; ``get_data`` replays from that buffer
+    ``(instrument, kind, cadence)``; ``get_data`` replays from that buffer
     (a ``searchsorted`` window — no re-parse per bar), so the backtester loads
     each declared subscription once and the per-bar loop just consumes it.
     """
@@ -63,6 +63,13 @@ class BacktestDataHandler:
         # Subscription-keyed replay buffers ``key -> pre-loaded frame``.
         self._buffers: dict[tuple, pd.DataFrame] = {}
 
+    #: The series a replay buffer can answer.
+    kinds: tuple[str, ...] = ("bars",)
+
+    def datatype_for(self, subscription: Subscription) -> Datatype:
+        """The bar shape this replay buffer serves for *subscription*."""
+        return resolve_offered(self.kinds, subscription)
+
     def seed(self, subscription: Subscription, frame: pd.DataFrame) -> None:
         """Feed a pre-loaded frame under a subscription's key (replayed on reads).
 
@@ -70,10 +77,7 @@ class BacktestDataHandler:
         subscription once; ``get_data`` then serves index windows from the
         buffer with no re-fetch or re-parse per bar.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"BacktestDataHandler seeds bars buffers only, got {subscription.datatype}"
-            )
+        self.datatype_for(subscription)
         self._buffers[subscription.key()] = frame if frame.empty else frame.sort_index()
 
     def get_data(
@@ -83,9 +87,8 @@ class BacktestDataHandler:
         end,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription by windowing the pre-loaded frame.
+        """Fulfill a ``bars`` subscription by windowing the pre-loaded frame.
 
         A ``bars`` subscription for a cadence the backtester pre-loaded maps to
         that frame and is served by index lookup (no re-parse per bar). A
@@ -99,13 +102,10 @@ class BacktestDataHandler:
         current bar, so a mid-session cutoff never includes a bar that has not
         yet closed — the same closed-bar rule the live fetch path applies.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"BacktestDataHandler ships bars only, got {subscription.datatype}"
-            )
+        datatype = self.datatype_for(subscription)
         df = self._frame_for_subscription(subscription)
         window = self._slice_window(df, start, end, subscription.cadence)
-        return normalize_bars_frame(window) if not window.empty else window
+        return datatype.check(window) if not window.empty else window
 
     def _frame_for_subscription(self, subscription: Subscription) -> pd.DataFrame:
         """Return the replay buffer for *subscription*, falling back to a frame.

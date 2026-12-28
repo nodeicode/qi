@@ -31,9 +31,9 @@ if TYPE_CHECKING:
 DEFAULT_OPEN = time(13, 30)
 DEFAULT_CLOSE = time(20, 0)
 FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15
-# Registry key for the default/mandatory data kind — the value of
-# ``Datatype.BARS``. Sources are keyed by datatype value; ``get_data`` routes a
-# subscription to the source for its datatype.
+# Registry key for the default/mandatory data kind — the value of the ``bars``
+# kind. Sources are keyed by the kind they serve; ``get_data`` routes a
+# subscription to the source for its kind.
 _BARS_KEY: str = "bars"
 
 
@@ -41,15 +41,20 @@ _BARS_KEY: str = "bars"
 class DataSourceProtocol(Protocol):
     """The single data seam both the venue's source and a strategy's handler share.
 
-    Fulfills a typed ``(instrument, datatype, cadence)`` subscription over
-    ``[start, end]`` with the canonical ``BARS_COLUMNS`` bar shape on both the
-    backtest and live roots. ``adjustment`` selects the equity-bar space
-    (``"all"`` adjusted / ``"raw"``); handlers for instruments without
-    adjustments accept and ignore it; unsupported datatypes raise. extender
-    implements one method and there is no ticker-based spelling to guess
-    between. This is also re-exported by the engine as
-    :class:`quant.core.protocols.DataHandlerProtocol`.
+    Fulfills a ``(instrument, kind, cadence)`` subscription over ``[start, end]``
+    and declares what it serves: ``kinds`` is the vocabulary it can answer, and
+    ``datatype_for`` resolves one request into the concrete ``Datatype`` whose
+    columns every returned frame carries first. An unsupported kind raises.
+    A source implements those two members and one read; there is no ticker-based
+    spelling to guess between, and ``adjustment`` is not a read parameter —
+    unadjusted bars are the ``raw_bars`` kind.
     """
+
+    kinds: tuple[str, ...]
+
+    def datatype_for(self, subscription: Subscription) -> Datatype:
+        """The concrete shape this source serves for *subscription*."""
+        raise NotImplementedError
 
     def get_data(
         self,
@@ -58,7 +63,6 @@ class DataSourceProtocol(Protocol):
         end: str | pd.Timestamp,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
         raise NotImplementedError
 
@@ -293,26 +297,23 @@ class BaseVenue:
         end: str | pd.Timestamp,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
         """Fulfill a subscription's window through the venue's data source.
 
         The single strategy-facing read: strategies call
         ``venue.get_data(subscription, start, end)`` and never scrape a handler.
-        The read dispatches to the source registered for the subscription's
-        datatype and raises when no source serves it — a missing data root is
-        a wiring bug, not a valid read of nothing.
+        The read dispatches to the source serving the subscription's kind and
+        raises when no source serves it — a missing data root is a wiring bug,
+        not a valid read of nothing.
         """
-        source = self._data_sources.get(subscription.datatype.value)
+        source = self._data_sources.get(subscription.kind)
         if source is None:
             raise ValueError(
-                f"venue {self.id!r} has no data source for datatype "
-                f"{subscription.datatype.value!r}; attach one with "
-                "add_data_source(datatype, source) before reading."
+                f"venue {self.id!r} has no data source for kind "
+                f"{subscription.kind!r}; attach one with "
+                "add_data_source(kind, source) before reading."
             )
-        return source.get_data(
-            subscription, start, end, use_cache=use_cache, adjustment=adjustment
-        )
+        return source.get_data(subscription, start, end, use_cache=use_cache)
 
     # ── internals ───────────────────────────────────────────────────────
     def _build_session(self, on: date) -> SessionDay:

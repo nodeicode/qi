@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.instruments import EquityInstrument
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 
@@ -46,7 +46,7 @@ class ExampleEquityDataHandler:
 
     _SUB = Subscription(
         instrument=EquityInstrument(symbol=TICKER, venue="backtest"),
-        datatype=Datatype.BARS,
+        kind="bars",
         cadence="1h",
     )
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
-from quant.data.subscription import Datatype, Subscription
+from quant.data.subscription import Subscription
 from quant.instruments import EquityInstrument
 from quant.utils.time import closed_bar_asof
 
@@ -13,7 +13,7 @@ from quant.utils.time import closed_bar_asof
 def _sub(cadence: str) -> Subscription:
     """A backtest SPY bars subscription at *cadence* (trim helper)."""
     return Subscription(
-        EquityInstrument(symbol="SPY", venue="backtest"), Datatype.BARS, cadence
+        EquityInstrument(symbol="SPY", venue="backtest"), "bars", cadence
     )
 
 

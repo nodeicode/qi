@@ -18,7 +18,7 @@ import json
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.portfolio import Portfolio
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.venue import BacktestExecutionClient, BacktestVenue
@@ -38,7 +38,7 @@ def _run_backtest_once() -> list[dict]:
     backtester's wiring (prefetch → seed replay buffer → venue run)."""
     cfg = make_example_config()
     strategy = ExampleEquityStrategy(cfg)
-    sub = Subscription(cfg.instruments[0], Datatype.BARS, "1h")
+    sub = Subscription(cfg.instruments[0], "bars", "1h")
 
     start = pd.Timestamp(START_DATE)
     preload_start = (start - pd.Timedelta(days=cfg.PRE_LOAD_DAYS)).isoformat()
@@ -90,7 +90,7 @@ def test_fetch_dispatches_one_frame_per_closed_bar() -> None:
     """
     cfg = make_example_config()
     strategy = ExampleEquityStrategy(cfg)
-    sub = Subscription(cfg.instruments[0], Datatype.BARS, "1h")
+    sub = Subscription(cfg.instruments[0], "bars", "1h")
 
     start = pd.Timestamp(START_DATE)
     preload_start = (start - pd.Timedelta(days=cfg.PRE_LOAD_DAYS)).isoformat()

@@ -20,7 +20,7 @@ import pytest
 
 from quant.backtest.backtester import Backtester
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.portfolio import Portfolio, Side
@@ -59,7 +59,7 @@ class DemoMAConfig(BaseStrategyConfig):
         default_factory=lambda: [
             Subscription(
                 instrument=_demo_instrument(),
-                datatype=Datatype.BARS,
+                kind="bars",
                 cadence="1d",
             )
         ]
@@ -85,7 +85,7 @@ class DemoMAStrategy(StrategyBase):
         frame per bar: the lookback window ending at that bar's close."""
         sub = Subscription(
             instrument=self.config.instruments[0],
-            datatype=Datatype.BARS,
+            kind="bars",
             cadence="1d",
         )
         source = getattr(venue, "data_source", None)

@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import pytest
 
-from quant.data import Datatype, Subscription
+from quant.data import Subscription
 from quant.instruments import EquityInstrument
 from quant.utils.strategy_config import BaseStrategyConfig
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
-_SUB = Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h")
+_SUB = Subscription(instrument=_SPY, kind="bars", cadence="1h")
 
 
 def _kwargs(**overrides) -> dict:

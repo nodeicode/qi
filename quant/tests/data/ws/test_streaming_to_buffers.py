@@ -11,13 +11,13 @@ from __future__ import annotations
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
-from quant.data import BARS_COLUMNS, Datatype, Subscription
+from quant.data import Datatype, Subscription
 from quant.data.ws import MemBarsAggregator
 from quant.instruments import EquityInstrument
 
 _SPY = EquityInstrument(symbol="SPY", venue="paper")
-SUB_1H = Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h")
-SUB_1D = Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1d")
+SUB_1H = Subscription(instrument=_SPY, kind="bars", cadence="1h")
+SUB_1D = Subscription(instrument=_SPY, kind="bars", cadence="1d")
 
 
 def _bars(idx: pd.DatetimeIndex, close=100.0) -> pd.DataFrame:
@@ -39,7 +39,7 @@ def test_seed_then_stream_edge_fulfills_buffer() -> None:
     agg.seed_subscription(SUB_1H, _bars(idx))
 
     seeded = agg.subscription_window(SUB_1H, idx[0], idx[-1])
-    assert list(seeded.columns) == list(BARS_COLUMNS)
+    assert list(seeded.columns) == list(Datatype.resolve("bars", "1m").columns)
     assert seeded.index.tz is None
     assert list(seeded.index) == list(idx)
 
@@ -90,7 +90,11 @@ def test_stream_and_replay_share_identical_shape() -> None:
 
     # identical typed shape on the shared completed rows: same canonical columns,
     # both naive-UTC datetimes, and identical OHLCV history.
-    assert list(live.columns) == list(backtest.columns) == list(BARS_COLUMNS)
+    assert (
+        list(live.columns)
+        == list(backtest.columns)
+        == list(Datatype.resolve("bars", "1m").columns)
+    )
     assert live.index.tz is None and backtest.index.tz is None
     assert isinstance(live.index, pd.DatetimeIndex)
     assert isinstance(backtest.index, pd.DatetimeIndex)
