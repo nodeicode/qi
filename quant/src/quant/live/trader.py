@@ -45,7 +45,7 @@ from quant.data.data_handler import AlpacaDataHandler
 # -----------------------------------------------------------------------------
 # Imports
 # -----------------------------------------------------------------------------
-from quant.live.strategy_loader import declared_subscriptions, load_strategies
+from quant.live.strategy_loader import load_strategies
 from quant.live.utils import resolve_env, setup_logging
 from quant.observability import MonitorEmit
 from quant.venue import AlpacaVenue, venue_by_name
@@ -304,42 +304,22 @@ class UnifiedTrader:
         }
         return venues, venue_for, grouped
 
-    def _venue_subscriptions(self, venue) -> list:
-        """Union of subscriptions for the strategies served by *venue*."""
-        return [
-            sub
-            for s in self.strategies
-            if _strategy_venue_id(s) == getattr(venue, "id", venue)
-            for sub in declared_subscriptions(s)
-        ]
+    def _stop_streams(self) -> None:
+        """Stop every venue's live stream. Shutdown only.
 
-    def _reconcile_streams(self) -> None:
-        """Reconcile bar streams once per distinct venue data source."""
+        Each data source owns its own stream lifecycle; the supervisor just asks
+        it to stop. Provisioning is lazy and per read, so there is no basket to
+        keep aligned while running — only something to tear down at the end.
+        """
         for venue in self.venues.values():
             source = getattr(venue, "data_source", None)
-            reconcile = getattr(source, "reconcile_streams", None)
-            if not callable(reconcile):
-                continue
-            try:
-                reconcile(subscriptions=self._venue_subscriptions(venue))
-            except Exception as e:  # pragma: no cover - defensive
-                self.logger.warning(
-                    "bar stream reconcile failed for %s: %s", venue.id, e
-                )
-
-    def _stop_streams(self) -> None:
-        """Stop live streams on every venue data source."""
-        for venue in self.venues.values():
-            stop = getattr(getattr(venue, "data_source", None), "stop_streams", None)
+            stop = getattr(source, "stop_streams", None)
             if callable(stop):
                 try:
                     stop()
-                except Exception as e:  # pragma: no cover - defensive
-                    self.logger.warning("stream stop failed for %s: %s", venue.id, e)
+                except Exception:  # pragma: no cover - defensive shutdown path
+                    self.logger.warning("failed to stop streams for %s", venue.id)
 
-    # -------------------------------------------------------------------------
-    # Live Config Updates
-    # -------------------------------------------------------------------------
     def _apply_config_update(self, new_config: dict[str, Any]) -> None:
         """Reconcile running strategies against a config update.
 
@@ -426,16 +406,12 @@ class UnifiedTrader:
                     f"[ConfigSync] {strategy.name}: applied {len(applied)} override(s): {applied}"
                 )
 
-        # Strategy basket may have changed — re-resolve venue bindings, start
-        # workers for the new instances, and keep the live bar-stream
-        # subscription aligned per venue data source.
+        # Strategy basket may have changed — re-resolve venue bindings and start
+        # workers for the new instances. A live stream is provisioned lazily by
+        # the data source on the first read, so there is no basket to reconcile.
         self.venues, self.venue_for, self._strategies_by_venue = self._build_venues()
         for name in added:
             self._start_worker(name)
-        try:
-            self._reconcile_streams()
-        except Exception as e:  # pragma: no cover - defensive
-            self.logger.warning(f"[ConfigSync] bar stream reconcile failed: {e}")
 
     # -------------------------------------------------------------------------
     # Worker threads — one asyncio.run(strategy.run(venue, stop)) per strategy
@@ -527,13 +503,9 @@ class UnifiedTrader:
     def run(self) -> None:
         self.logger.info("Starting Unified Trader...")
 
-        # Start the live delayed-SIP minute-bar streams FIRST so bars bank in
-        # the in-memory store while strategy workers boot; then start one
-        # worker per strategy.
-        try:
-            self._reconcile_streams()
-        except Exception as e:  # pragma: no cover - defensive
-            self.logger.warning("bar stream failed to start: %s", e)
+        # Start one worker per strategy. A live stream is provisioned by the
+        # data source on the worker's first read — nothing is declared up front
+        # for the supervisor to start or reconcile.
         self._start_all_workers()
 
         # Supervisor loop: poll the config backend and sleep. No per-minute

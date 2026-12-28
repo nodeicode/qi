@@ -5,8 +5,8 @@
 * the **framework risk/execution fields** the author body reads (initial
   capital, position caps, stop/take/max-hold, confidence, slippage, pre-load
   days, data-delay), and
-* the **declarative declarations** ``instruments`` / ``subscriptions`` /
-  ``venue`` that name what the strategy trades and where its orders route.
+* the **declarative declarations** ``instruments`` / ``venue`` that name what
+  the strategy trades and where its orders route.
 
 The engine-driven knobs the author no longer controls are gone: ``INTERVAL`` /
 ``MANAGE_INTERVAL`` / ``CAPITAL_PER_TRADE`` / ``TICKERS`` and the option-strike
@@ -29,7 +29,7 @@ class BaseStrategyConfig:
 
     Strategies override the framework risk/execution fields with concrete
     values and fill in the declarative declarations (``instruments``,
-    ``subscriptions``, ``venue``). The declaration fields default to empty so a
+    ``venue``). The declaration fields default to empty so a
     config that only sets risk/execution still constructs; the venue id is
     registry-checked at the strategy boundary (this module is a leaf and may
     not import ``quant.venue``).
@@ -71,9 +71,6 @@ class BaseStrategyConfig:
     # --- Declarative declarations ---
     #: Typed instruments the strategy trades (contract facts live on each).
     instruments: list = field(default_factory=list)
-    #: ``(instrument, datatype, cadence)`` subscriptions the strategy fetches
-    #: via the venue.
-    subscriptions: list = field(default_factory=list)
     #: Registered venue id the strategy's orders route to (e.g. ``"backtest"``).
     venue: str = ""
 
@@ -119,10 +116,6 @@ class BaseStrategyConfig:
         _require(
             isinstance(self.instruments, list),
             "instruments must be a list of Instrument declarations",
-        )
-        _require(
-            isinstance(self.subscriptions, list),
-            "subscriptions must be a list of Subscription declarations",
         )
         _require(
             isinstance(self.venue, str),

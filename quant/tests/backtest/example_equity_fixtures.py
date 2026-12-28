@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.strategies.example_equity.strategy import ExampleEquityConfig
 
@@ -42,16 +41,10 @@ def load_example_equity_bars() -> pd.DataFrame:
 
 
 class ExampleEquityDataHandler:
-    """Serves the synthetic bars for a subscription or a (ticker/interval) window."""
+    """Serves the synthetic bars for any read over the loaded frame."""
 
-    _SUB = Subscription(
-        instrument=EquityInstrument(symbol=TICKER, venue="backtest"),
-        datatype=Datatype.BARS,
-        cadence="1h",
-    )
-
-    def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
-        del use_cache, adjustment
+    def get_data(self, instrument, kind, cadence, start, end, use_cache=True):
+        del use_cache
         # Serve any bars subscription from the loaded frame (the synthetic series
         # has a single cadence; the MTM/benchmark reads reuse it for ``1d``).
         frame = load_example_equity_bars()

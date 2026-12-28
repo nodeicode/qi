@@ -50,17 +50,9 @@ def stub_plugin(tmp_path, monkeypatch) -> None:
 
 
 def test_builtin_backtest_resolves_by_name() -> None:
-    import pandas as pd
-
     from quant.backtest.backtest_data_handler import BacktestDataHandler
 
-    handler = get_datasource(
-        "backtest",
-        df_signals=pd.DataFrame(),
-        df_manage=pd.DataFrame(),
-        signal_interval="1d",
-        manage_interval="1d",
-    )
+    handler = get_datasource("backtest")
     assert isinstance(handler, BacktestDataHandler)
 
 

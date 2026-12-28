@@ -20,7 +20,6 @@ import pytest
 
 from quant.backtest.backtester import Backtester
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.portfolio import Portfolio, Side
@@ -55,14 +54,8 @@ class DemoMAConfig(BaseStrategyConfig):
 
     # --- Declarative declarations ---
     instruments: list = field(default_factory=lambda: [_demo_instrument()])
-    subscriptions: list = field(
-        default_factory=lambda: [
-            Subscription(
-                instrument=_demo_instrument(),
-                datatype=Datatype.BARS,
-                cadence="1d",
-            )
-        ]
+    _unused_declarations: list = field(
+        default_factory=lambda: [(_demo_instrument(), "bars", "1d")]
     )
     venue: str = "backtest"
 
@@ -83,11 +76,7 @@ class DemoMAStrategy(StrategyBase):
     async def fetch(self, venue, *, stop=None, run_start=None):
         """Pull the declared daily window through the venue and yield one
         frame per bar: the lookback window ending at that bar's close."""
-        sub = Subscription(
-            instrument=self.config.instruments[0],
-            datatype=Datatype.BARS,
-            cadence="1d",
-        )
+        sub = (self.config.instruments[0], "bars", "1d")
         source = getattr(venue, "data_source", None)
         get_data = getattr(source, "get_data", None)
         if get_data is None:
@@ -95,7 +84,7 @@ class DemoMAStrategy(StrategyBase):
         start = pd.Timestamp("2024-01-02") - pd.Timedelta(
             days=self.config.PRE_LOAD_DAYS
         )
-        window = get_data(sub, start, pd.Timestamp("2024-06-28"))
+        window = get_data(*sub, start, pd.Timestamp("2024-06-28"))
         if window is None or window.empty:
             return
         window = window.sort_index()
@@ -151,8 +140,8 @@ class SynthDataHandler:
             index=idx,
         )
 
-    def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
-        del subscription, use_cache, adjustment
+    def get_data(self, instrument, kind, cadence, start, end, use_cache=True):
+        del instrument, kind, cadence, use_cache
         s = pd.Timestamp(start)
         e = pd.Timestamp(end)
         return self._df.loc[(self._df.index >= s) & (self._df.index <= e)].copy()

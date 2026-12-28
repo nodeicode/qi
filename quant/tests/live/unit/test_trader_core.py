@@ -183,7 +183,6 @@ class TestTraderRun(unittest.TestCase):
         both down on shutdown — the supervisor never ticks a strategy itself."""
         with (
             patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(self.trader, "_reconcile_streams") as reconcile,
             patch.object(self.trader, "_start_all_workers") as start_all,
             patch.object(self.trader, "_stop_all_workers") as stop_all,
             patch.object(self.trader, "_stop_streams") as stop_streams,
@@ -191,7 +190,6 @@ class TestTraderRun(unittest.TestCase):
             self._stop_via_keyboard()
             self.trader.run()
 
-        reconcile.assert_called_once()
         start_all.assert_called_once()
         stop_all.assert_called_once()
         stop_streams.assert_called_once()
@@ -202,7 +200,6 @@ class TestTraderRun(unittest.TestCase):
         with (
             patch.object(self.trader.config_sync, "poll", return_value=new_cfg),
             patch.object(self.trader, "_apply_config_update") as mock_apply,
-            patch.object(self.trader, "_reconcile_streams"),
             patch.object(self.trader, "_start_all_workers"),
             patch.object(self.trader, "_stop_all_workers"),
             patch.object(self.trader, "_stop_streams"),
@@ -219,7 +216,6 @@ class TestTraderRun(unittest.TestCase):
         self.trader._strategies_by_venue = {}
         with (
             patch.object(self.trader.config_sync, "poll", return_value=None),
-            patch.object(self.trader, "_reconcile_streams"),
             patch.object(self.trader, "_start_all_workers") as start_all,
             patch.object(self.trader, "_stop_all_workers"),
             patch.object(self.trader, "_stop_streams"),
@@ -240,7 +236,6 @@ class TestTraderRun(unittest.TestCase):
             patch.object(
                 self.trader.config_sync, "poll", side_effect=RuntimeError("boom")
             ) as mock_poll,
-            patch.object(self.trader, "_reconcile_streams"),
             patch.object(self.trader, "_start_all_workers"),
             patch.object(self.trader, "_stop_all_workers") as stop_all,
             patch.object(self.trader, "_stop_streams"),
@@ -301,7 +296,6 @@ def test_trader_run_emits_no_supervisor_telemetry(mock_monitor):
 
     with (
         patch.object(trader.config_sync, "poll", return_value=None),
-        patch.object(trader, "_reconcile_streams"),
         patch.object(trader, "_start_all_workers"),
         patch.object(trader, "_stop_all_workers"),
         patch.object(trader, "_stop_streams"),

@@ -2,7 +2,7 @@
 
 Covers the config-contract reshaped in 3.4: the engine-driven knobs
 (``INTERVAL``/``MANAGE_INTERVAL``/``CAPITAL_PER_TRADE``/``TICKERS``/option
-strikes) are dropped, the declarative ``instruments``/``subscriptions``/``venue``
+strikes) are dropped, the declarative ``instruments``/``venue``
 fields are added, and an otherwise-invalid config is rejected at construction
 naming the offending field.
 """
@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import pytest
 
-from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.utils.strategy_config import BaseStrategyConfig
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
-_SUB = Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1h")
+_SUB = (_SPY, "bars", "1h")
 
 
 def _kwargs(**overrides) -> dict:
@@ -31,7 +30,6 @@ def _kwargs(**overrides) -> dict:
         "MIN_SIGNAL_CONFIDENCE": 0.5,
         "BASE_SLIPPAGE_FACTOR": 0.002,
         "instruments": [_SPY],
-        "subscriptions": [_SUB],
         "venue": "backtest",
     }
     base.update(overrides)
@@ -41,7 +39,7 @@ def _kwargs(**overrides) -> dict:
 def test_valid_declarative_config_constructs() -> None:
     cfg = BaseStrategyConfig(**_kwargs())
     assert cfg.instruments == [_SPY]
-    assert cfg.subscriptions == [_SUB]
+    assert cfg.instruments  # declarations are instruments + venue only
     assert cfg.venue == "backtest"
 
 
@@ -84,7 +82,6 @@ def test_canonical_reference_config_resolves() -> None:
     # strategy rewrite lands; the declarative fields are already lowercase).
     cfg = BaseStrategyConfig(
         instruments=[_SPY],
-        subscriptions=[_SUB],
         venue="backtest",
         INITIAL_CAPITAL=100_000.0,
         MAX_CONCURRENT_POSITIONS=1,
@@ -97,7 +94,7 @@ def test_canonical_reference_config_resolves() -> None:
         BASE_SLIPPAGE_FACTOR=0.001,
     )
     assert cfg.venue == "backtest"
-    assert cfg.subscriptions == [_SUB]
+    assert cfg.instruments  # declarations are instruments + venue only
     assert cfg.INITIAL_CAPITAL == 100_000.0
 
 
@@ -115,7 +112,6 @@ def test_canonical_reference_config_resolves() -> None:
         {"DATA_DELAY": -1},
         {"BARS_LOOKBACK_DAYS": 0},
         {"instruments": "not-a-list"},
-        {"subscriptions": "not-a-list"},
         {"venue": 123},
     ],
 )

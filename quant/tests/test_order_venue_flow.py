@@ -21,7 +21,6 @@ import pandas as pd
 import pytest
 
 from quant.core import StrategyBase
-from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Side
@@ -38,9 +37,7 @@ class OrderStrategy(StrategyBase):
     name = "order_strategy"
     venue = "backtest"
     instruments: ClassVar[list] = [_ES]
-    subscriptions: ClassVar[list] = [
-        Subscription(instrument=_ES, datatype=Datatype.BARS, cadence="1h")
-    ]
+    instruments_unused: ClassVar[list] = [(_ES, "bars", "1h")]
     config = BaseStrategyConfig(
         PRE_LOAD_DAYS=60,
         INITIAL_CAPITAL=100_000.0,
@@ -52,9 +49,6 @@ class OrderStrategy(StrategyBase):
         MIN_SIGNAL_CONFIDENCE=0.0,
         BASE_SLIPPAGE_FACTOR=0.0,
         instruments=[_ES],
-        subscriptions=[
-            Subscription(instrument=_ES, datatype=Datatype.BARS, cadence="1h")
-        ],
         venue="backtest",
     )
 

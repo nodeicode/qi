@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from quant.data._times import parse_naive_utc
-from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
+from quant.data.bars import validate_bars
 
 
 class SyntheticDataHandler:
@@ -37,30 +37,31 @@ class SyntheticDataHandler:
             index=idx,
         )
 
+    #: The series this fixture can answer.
+    kinds: tuple[str, ...] = ("bars",)
+
     def get_data(
         self,
-        subscription: Subscription,
+        instrument,
+        kind: str,
+        cadence: str,
         start,
         end,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription over ``[start, end]``.
+        """Fulfill one ``bars`` read over ``[start, end]``.
 
         The synthetic series is a single daily business-day frame, so a ``bars``
         subscription serves the ``[start, end]`` window of that frame with the
-        canonical :data:`~quant.data.subscription.BARS_COLUMNS` shape and
-        naive-UTC normalization — the same typed shape the backtest root and
-        the live handler emit.
+        canonical bar shape and naive-UTC normalization — the same typed shape
+        the backtest root and the live handler emit.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"SyntheticDataHandler ships bars only, got {subscription.datatype}"
-            )
+        if kind not in self.kinds:
+            raise ValueError(f"SyntheticDataHandler serves {self.kinds}, got {kind!r}")
         # Canonicalize the caller's bounds the same way the live handler does:
         # a naive index compared against tz-aware caller bounds would raise
         # (or, worse, silently mis-slice) instead of slicing the window.
         s, e = parse_naive_utc(start, end)
         window = self._df.loc[(self._df.index >= s) & (self._df.index <= e)]
-        return normalize_bars_frame(window)
+        return validate_bars(window)

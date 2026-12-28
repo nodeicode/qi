@@ -29,7 +29,6 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.live.trader import UnifiedTrader
 from quant.order import make_order
@@ -92,11 +91,7 @@ class _Cfg(BaseStrategyConfig):
     instruments: list = field(
         default_factory=lambda: [_SPY],
     )
-    subscriptions: list = field(
-        default_factory=lambda: [
-            Subscription(instrument=_SPY, datatype=Datatype.BARS, cadence="1m")
-        ],
-    )
+    subscriptions: list = field(default_factory=lambda: [(_SPY, "bars", "1m")])
 
 
 class _Strat(StrategyBase):
@@ -108,7 +103,6 @@ class _Strat(StrategyBase):
     def __init__(self) -> None:
         self.config = _Cfg()
         self.instruments = list(self.config.instruments)
-        self.subscriptions = list(self.config.subscriptions)
         self.env = "paper"
         self.client_name = "paper"
         super().__init__()
@@ -116,13 +110,13 @@ class _Strat(StrategyBase):
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
         """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
         get_data-driven walk the backtest fetch uses."""
-        sub = Subscription(self.config.instruments[0], Datatype.BARS, "1m")
-        grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
+        sub = (self.config.instruments[0], "bars", "1m")
+        grid = venue.get_data(*sub, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         for ts in grid.sort_index().index:
             closed = closed_bar_asof(ts, "1m")
-            window = venue.get_data(sub, closed - pd.Timedelta(days=1), closed)
+            window = venue.get_data(*sub, closed - pd.Timedelta(days=1), closed)
             yield Delivered(window, ts, "1m")
 
     def decide(self, data, portfolio) -> list:
