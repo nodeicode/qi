@@ -276,19 +276,17 @@ class BaseVenue:
 
     def add_data_source(
         self,
-        datatype: Datatype | str,
+        kind: str,
         source: DataSourceProtocol,
     ) -> None:
-        """Attach a data source for a datatype other than bars.
+        """Attach a data source for a kind other than bars.
 
-        ``datatype`` is a :class:`~quant.data.subscription.Datatype` member or
-        its value string; sources are keyed by that value and ``get_data``
-        routes each subscription to the source registered for its datatype. One
-        source per datatype — a second attach replaces the first (the venue
-        does not fan a datatype across sources).
+        ``kind`` is the series name a subscription requests; sources are keyed by
+        it and ``get_data`` routes each subscription to the source registered for
+        its kind. One source per kind — a second attach replaces the first (the
+        venue does not fan a kind across sources).
         """
-        key = datatype.value if not isinstance(datatype, str) else datatype
-        self._data_sources[key] = source
+        self._data_sources[kind] = source
 
     def get_data(
         self,
