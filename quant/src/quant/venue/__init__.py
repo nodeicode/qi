@@ -1,10 +1,12 @@
 """Venue primitive — the #2 counted primitive.
 
 One swap-able unit that is simultaneously the "broker" and the "market session"
-a strategy trades through: identity + session/calendar state + market-data
-source + execution client. ``AlpacaVenue`` is the live default; ``BacktestVenue``
-answers from the simulation timeline (determinism). Timezone lives inside the
-adapters; the decision boundary is naive-UTC (``to_utc_naive``).
+a strategy trades through: identity + session/calendar state + account access +
+execution client. A venue is not a data source — each strategy owns the source
+its host injected and reads it directly (``quant.data.DataSourceProtocol``).
+``AlpacaVenue`` is the live default; ``BacktestVenue`` answers from the
+simulation timeline (determinism). Timezone lives inside the adapters; the
+decision boundary is naive-UTC (``to_utc_naive``).
 """
 
 from quant.venue._registry import (
@@ -20,7 +22,6 @@ from quant.venue.base import (
     DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
-    DataSourceProtocol,
     ExecutionClientProtocol,
     SessionDay,
     Venue,
@@ -37,7 +38,6 @@ __all__ = [
     "BacktestVenue",
     "BaseVenue",
     "CalendarProtocol",
-    "DataSourceProtocol",
     "ExecutionClientProtocol",
     "FillReport",
     "LiveExecutionClient",

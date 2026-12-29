@@ -5,8 +5,8 @@ that agent doc are reproduced here so the doc's example is backed by a real
 green test, and the strategy-contract scenarios (missing method rejected,
 wrong config-type rejected, valid strategy accepted) hold for it. The example
 strategy is written against the strategy-driven surface: typed instrument +
-a venue, an async ``fetch`` pulling windows through the venue's data source,
-and a single author body ``decide``.
+a venue, an async ``fetch`` reading windows from the strategy's own injected
+data source (``self.data``), and a single author body ``decide``.
 """
 
 from __future__ import annotations
@@ -66,7 +66,8 @@ class DemoMAConfig(BaseStrategyConfig):
 
 class DemoMAStrategy(StrategyBase):
     """Fast>slow → BUY, fast<slow → exit. One registry line; runs identically
-    in backtest and live (fetch + venue are the only seams)."""
+    in backtest and live (fetch + venue are the only seams; the data source is
+    injected onto ``self.data``)."""
 
     name: ClassVar[str] = "demo_ma"
 
@@ -74,17 +75,20 @@ class DemoMAStrategy(StrategyBase):
         super().__init__(config or DemoMAConfig())
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """Pull the declared daily window through the venue and yield one
-        frame per bar: the lookback window ending at that bar's close."""
-        sub = (self.config.instruments[0], "bars", "1d")
-        source = getattr(venue, "data_source", None)
-        get_data = getattr(source, "get_data", None)
+        """Read the daily window from the injected source and yield one frame
+        per bar: the lookback window ending at that bar's close."""
+        get_data = getattr(self.data, "get_data", None)
         if get_data is None:
-            return
+            raise RuntimeError(
+                f"strategy {self.name!r} reads daily bars but no data source "
+                "was injected"
+            )
         start = pd.Timestamp("2024-01-02") - pd.Timedelta(
             days=self.config.PRE_LOAD_DAYS
         )
-        window = get_data(*sub, start, pd.Timestamp("2024-06-28"))
+        window = get_data(
+            self.config.instruments[0], "bars", "1d", start, pd.Timestamp("2024-06-28")
+        )
         if window is None or window.empty:
             return
         window = window.sort_index()

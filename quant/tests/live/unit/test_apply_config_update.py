@@ -131,6 +131,10 @@ class TestAdded:
 
         assert "bar_paper" in {s.name for s in trader.strategies}
         assert "bar_paper" in trader.venue_for  # bound to a venue for its run
+        # A strategy added by a config update must also be handed the data
+        # source of the venue that serves it; otherwise it starts reading
+        # nothing and cannot make a decision.
+        assert new_instance.data is trader._data_sources["alpaca"]
         trader._start_worker.assert_called_once_with("bar_paper")
 
     def test_re_added_strategy_gets_fresh_worker(self) -> None:

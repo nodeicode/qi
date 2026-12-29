@@ -1,10 +1,13 @@
 """Venue primitive — one swap-able unit that is simultaneously
 the "broker" and the "market session" a strategy trades through.
 
-Identity + session/calendar state + a market-data source + an execution client
-in one object. Timezone lives inside the venue adapters (the Alpaca adapter
-owns NY→UTC conversion); the decision boundary is always **UTC-naive**, which
-``to_utc_naive`` enforces.
+Identity + session/calendar state + account access + an execution client in one
+object, and nothing else: a venue never holds, attaches, dispatches to or
+exposes a market-data source. Data is the data leaf's concern — each strategy
+owns the source its host injected (see ``quant.data.base.DataSourceProtocol``)
+and reads it from ``fetch``. Timezone lives inside the venue adapters (the
+Alpaca adapter owns NY→UTC conversion); the decision boundary is always
+**UTC-naive**, which ``to_utc_naive`` enforces.
 """
 
 from __future__ import annotations
@@ -17,7 +20,6 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import pandas as pd
 
 if TYPE_CHECKING:
-    from quant.instruments.base import Instrument
     from quant.order import Order
     from quant.portfolio import Portfolio
     from quant.portfolio.base import Fill
@@ -31,38 +33,6 @@ if TYPE_CHECKING:
 DEFAULT_OPEN = time(13, 30)
 DEFAULT_CLOSE = time(20, 0)
 FALLBACK_FORCE_CLOSE_BEFORE_MINUTES = 15
-# Registry key for the default/mandatory data kind — the value of the ``bars``
-# kind. Sources are keyed by the kind they serve; ``get_data`` routes a
-# subscription to the source for its kind.
-_BARS_KEY: str = "bars"
-
-
-@runtime_checkable
-class DataSourceProtocol(Protocol):
-    """The single data seam both the venue's source and a strategy's handler share.
-
-    A read names its series at the call site — ``get_data(instrument, kind,
-    cadence, start, end)`` — because only the caller knows what it wants; nothing
-    is declared up front. ``kinds`` is the vocabulary a source can answer, and
-    Every returned frame carries the canonical bar columns first, and a kind this
-    source does not serve raises. There is no ticker-based spelling to guess
-    between, and ``adjustment`` is not a read parameter — unadjusted bars are the
-    ``raw_bars`` kind.
-    """
-
-    kinds: tuple[str, ...]
-
-    def get_data(
-        self,
-        instrument: Instrument,
-        kind: str,
-        cadence: str,
-        start: str | pd.Timestamp,
-        end: str | pd.Timestamp,
-        *,
-        use_cache: bool = True,
-    ) -> pd.DataFrame:
-        raise NotImplementedError
 
 
 @runtime_checkable
@@ -151,17 +121,13 @@ class Venue(Protocol):
     """The cohesive broker-and-session unit.
 
     A strategy/engine addresses all broker-and-session concerns through this
-    object: ``data_source`` for bars, ``execution_client`` for orders,
-    ``session_for``/``is_open_at`` for the calendar. ``id`` is stable per venue.
+    object: ``execution_client`` for orders, ``session_for``/``is_open_at`` for
+    the calendar, and the account it re-materialises. ``id`` is stable per
+    venue. A venue serves no market data — a strategy reads its own injected
+    source instead.
     """
 
     id: str
-    # ``data_source`` (the bars root) may be attached after construction — the
-    # backtester seeds its per-run handler, the trader wires its live handler —
-    # but every read via ``get_data`` dispatches to a source for the
-    # subscription's datatype and raises when none is attached: no silent empty
-    # reads. Additional datatypes attach through ``add_data_source``.
-    data_source: DataSourceProtocol | None
     execution_client: ExecutionClientProtocol | None
 
     def session_for(self, now: datetime | pd.Timestamp) -> SessionDay:
@@ -188,7 +154,6 @@ class BaseVenue:
 
     def __init__(
         self,
-        data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
         execution_client: ExecutionClientProtocol | None = None,
@@ -198,15 +163,6 @@ class BaseVenue:
         force_close_before_minutes: int = FALLBACK_FORCE_CLOSE_BEFORE_MINUTES,
         treat_no_calendar_as_closed: bool = True,
     ) -> None:
-        # Data-source registry keyed by datatype value: a venue can serve
-        # several data roots (bars, quotes, series) and dispatches each
-        # subscription's read to the source that claims its datatype. The bars
-        # source may be attached here or later (the backtester seeds its
-        # per-run handler after construction); a read for an unserved datatype
-        # fails loudly in ``get_data`` — never a silently empty frame.
-        self._data_sources: dict[str, DataSourceProtocol] = {}
-        if data_source is not None:
-            self._data_sources[_BARS_KEY] = data_source
         self.calendar = calendar
         self.execution_client = execution_client
         self._logger = logger or logging.getLogger(
@@ -252,71 +208,6 @@ class BaseVenue:
 
     def allows_entry_at(self, now: datetime | pd.Timestamp) -> bool:
         return self.session_for(now).allows_entry(now)
-
-    # ── data surface (strategies read bars through the venue) ───────────
-    @property
-    def data_source(self) -> DataSourceProtocol | None:
-        """The bars data source (``_BARS_KEY``), or ``None`` before attach.
-
-        Other datatypes are served through :meth:`add_data_source`; ``get_data``
-        dispatches each subscription by its datatype regardless of how the
-        source was attached.
-        """
-        return self._data_sources.get(_BARS_KEY)
-
-    @data_source.setter
-    def data_source(self, source: DataSourceProtocol | None) -> None:
-        """Attach/replace the bars source (the host's attach-after pattern)."""
-        if source is None:
-            self._data_sources.pop(_BARS_KEY, None)
-        else:
-            self._data_sources[_BARS_KEY] = source
-
-    def add_data_source(
-        self,
-        kind: str,
-        source: DataSourceProtocol,
-    ) -> None:
-        """Attach a data source for a kind other than bars.
-
-        ``kind`` is the series name a subscription requests; sources are keyed by
-        it and ``get_data`` routes each subscription to the source registered for
-        its kind. One source per kind — a second attach replaces the first (the
-        venue does not fan a kind across sources).
-        """
-        self._data_sources[kind] = source
-
-    def get_data(
-        self,
-        instrument: Instrument,
-        kind: str,
-        cadence: str,
-        start: str | pd.Timestamp,
-        end: str | pd.Timestamp,
-        *,
-        use_cache: bool = True,
-    ) -> pd.DataFrame:
-        """Fulfill one read through the venue's data source.
-
-        The single strategy-facing read: a ``fetch`` calls
-        ``venue.get_data(instrument, kind, cadence, start, end)`` and never
-        scrapes a handler. The read dispatches to the source serving *kind* and
-        raises when none does — a missing data root is a wiring bug, not a valid
-        read of nothing.
-        """
-        return self._source_for(kind).get_data(
-            instrument, kind, cadence, start, end, use_cache=use_cache
-        )
-
-    def _source_for(self, kind: str) -> DataSourceProtocol:
-        """The source serving *kind*, or a ``ValueError`` naming what is wired."""
-        source = self._data_sources.get(kind)
-        if source is None:
-            raise ValueError(
-                f"venue {self.id!r} has no data source for kind {kind!r}; "
-                f"attached kinds: {sorted(self._data_sources)}"
-            )
-        return source
 
     # ── internals ───────────────────────────────────────────────────────
     def _build_session(self, on: date) -> SessionDay:

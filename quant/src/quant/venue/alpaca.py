@@ -1,12 +1,13 @@
-"""AlpacaVenue — the live venue: auth + accounting + calendar + data + execution.
+"""AlpacaVenue — the live venue: auth + accounting + calendar + execution.
 
 Timezone (NY→UTC) is owned inside this adapter, so the decision boundary stays
-naive-UTC. ``AlpacaVenue`` is the self-contained live execution context a
-strategy trades through: it owns broker **auth** (a ``clients`` ledger of
-``TradingClient``s), **account access** (reads real broker positions/cash and
-derives a Qi ``Portfolio``), the **calendar**, the **data source**, and the
-**execution client**. All are injectable so the venue is testable without keys;
-defaults are constructed in ``__init__`` when not injected.
+naive-UTC. ``AlpacaVenue`` is the live execution context a strategy trades
+through: it owns broker **auth** (a ``clients`` ledger of ``TradingClient``s),
+**account access** (reads real broker positions/cash and derives a Qi
+``Portfolio``), the **calendar**, and the **execution client**. It serves no
+market data — the trader injects each strategy's own handler. All seams are
+injectable so the venue is testable without keys; defaults are constructed in
+``__init__`` when not injected.
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ from quant.venue.base import (
     DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
-    DataSourceProtocol,
     ExecutionClientProtocol,
 )
 from quant.venue.live import LiveExecutionClient
@@ -255,20 +255,19 @@ class AlpacaCalendar(CalendarProtocol):
 
 
 class AlpacaVenue(BaseVenue):
-    """Live equity venue: auth + account access + session + data + execution.
+    """Live equity venue: auth + account access + session + execution.
 
-    Session = Alpaca calendar (with fallback); data = ``AlpacaDataHandler``;
-    account = ``AlpacaAccount`` (real broker positions/cash ->
-    ``reconstruct_portfolio``); execution = ``LiveExecutionClient`` bound to the
-    venue's broker ``clients`` and strategies. ``id`` is the stable
-    ``"alpaca"``.
+    Session = Alpaca calendar (with fallback); account = ``AlpacaAccount`` (real
+    broker positions/cash -> ``reconstruct_portfolio``); execution =
+    ``LiveExecutionClient`` bound to the venue's broker ``clients`` and
+    strategies. ``id`` is the stable ``"alpaca"``. Market data is not a venue
+    concern: the trader attaches a handler to each strategy it serves.
     """
 
     id = "alpaca"
 
     def __init__(
         self,
-        data_source: DataSourceProtocol | None = None,
         *,
         clients: dict[str, TradingClient] | None = None,
         strategies: list | None = None,
@@ -281,7 +280,6 @@ class AlpacaVenue(BaseVenue):
         clients = clients if clients is not None else build_alpaca_clients(log)
         strategies = strategies if strategies is not None else []
         super().__init__(
-            data_source=data_source,
             calendar=calendar,
             execution_client=None,
             logger=log,

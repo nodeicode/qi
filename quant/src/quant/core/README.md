@@ -11,18 +11,18 @@ serving, or submission had to stay in lock-step in both environments.
 
 Today the strategy IS the pipeline. `StrategyBase` (this package) owns the
 whole decision loop: the strategy writes an async-generator data entry
-(`fetch`) that pulls windows through the venue and yields one `Delivered`
-frame per decision, a single author body (`decide`) that generates entries and
-evaluates the portfolio's open positions for exits, and an inherited `run`
-that consumes `fetch` serially — session gate, author body, venue submission,
-deterministic record. Backtest and live execute the exact same `run`; the
-only difference is the venue object (its data source, session calendar, and
-execution client):
+(`fetch`) that reads windows from its own injected data source and yields one
+`Delivered` frame per decision, a single author body (`decide`) that generates
+entries and evaluates the portfolio's open positions for exits, and an
+inherited `run` that consumes `fetch` serially — session gate, author body,
+venue submission, deterministic record. Backtest and live execute the exact
+same `run`; the only differences are the injected data source and the venue
+object (its session calendar and execution client):
 
 | | Backtest | Live |
 |---|---|---|
 | **Venue** | backtest session calendar, simulated fills | live session calendar, venue execution client |
-| **Data** | served from the seeded handler per fetch call | served from the live data source per fetch call |
+| **Data** | replay handler injected onto `strategy.data` | broker-backed handler injected onto `strategy.data` |
 | **Decision body** | `strategy.decide(data, portfolio)` | same `decide` — identical |
 | **Record** | deterministic record | deterministic record — identical shape |
 
@@ -31,14 +31,16 @@ execution client):
 The caller drives a single method — `run(venue, stop=)` — shared verbatim by
 backtest and live. There is no executor in the middle: the `venue` object is
 the only environment difference (its session calendar gates intraday frames,
-its `data_source` serves bars, its `execution_client` fills orders). This is
-the parity guarantee: strategy-authored `fetch` produces the same frames in
-both environments (the strategy reads data the same way), and everything
-environment-specific lives on the venue.
+its `execution_client` fills orders), plus the data source the host injects
+onto `strategy.data`. A venue never serves market data. This is the parity
+guarantee: strategy-authored `fetch` produces the same frames in both
+environments (the strategy reads data the same way, through the same port),
+and everything environment-specific lives on the venue or in the injected
+source.
 
 ```
-fetch(venue)          async generator: pull windows via the venue, yield
-                      one Delivered(data, now, cadence) per decision
+fetch(venue)          async generator: read self.data, yield one
+                      Delivered(data, now, cadence) per decision
 run(venue, stop=)     consume fetch serially →
   session gate          intraday frames gated by venue.is_open_at; daily-or-
                         longer frames always run
@@ -66,9 +68,10 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
   `fetch` / `decide` / `run` / `records` (deterministic per-frame records).
 - **`Delivered`** (`quant.core.strategy`) — one frame `fetch` yields: `data`,
   `now` (tz-naive UTC), `cadence` (plain per-subscribe string).
-- **`DataHandlerProtocol` / `PositionDict`** (`quant.core.protocols`) — the
-  subscription-keyed `get_data` data surface re-export from the venue + the
-  position-mapping helper.
+- **`PositionDict`** (`quant.utils.positions`, re-exported here) — the legacy
+  position-mapping helper. The read port a strategy's data source satisfies is
+  `DataSourceProtocol`, owned by the data leaf (`quant.data.base`) — never by
+  the venue.
 - **Leaf helpers** (`quant.core._utils` unless noted)
   - `tick_dispatch_ns` / `set_tick_dispatch_ns` — the trader's dispatch-jitter
     context read by the monitor plane
@@ -88,9 +91,10 @@ The trader runs each strategy in its own worker thread:
 ```python
 from quant.backtest.backtester import Backtester
 
-# The backtester seeds the venue with the reference windows, then drives the
-# strategy's own run once; the venue simulates fills and prices exits in
-# tradable space (adjusted bars for decisions, raw close for execution).
+# The backtester injects a replay handler as the strategy's data source, then
+# drives the strategy's own run once; the venue simulates fills and prices
+# exits in tradable space (adjusted bars for decisions, raw close for
+# execution).
 trader = Backtester(cfg, strategy, start, end, symbol, data_handler=...)
 trades = trader.run_backtest()
 ```
