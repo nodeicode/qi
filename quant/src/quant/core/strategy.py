@@ -2,29 +2,30 @@
 
 ``StrategyBase`` replaces the engine-as-orchestrator model: the strategy IS the
 pipeline. It exposes a data entry ``fetch`` (an async generator the strategy
-writes — it subscribes to the data channels it wants, pulls point reads, and
+writes — it reads the series it wants from whatever handlers it holds and
 yields one ``Delivered`` frame per decision), a single author body ``decide``,
 and a thin inherited ``run`` that consumes ``fetch`` and dispatches: session
 gate → author body → submit typed ``Order`` s to the venue → append a
 deterministic decision record — and stream that record to the monitor the
 instant it is generated (a no-op without an emit hook).
 
-The delivery model is producer-driven, owned by the data side:
+The delivery model is producer-driven, owned by the strategy:
 
-* **Producer side** — ``self.data`` (the source the host injected) serves
-  closed data on request; backtest replays the same served sequence
-  deterministically. Producers own timing; there is no clock on the consumer
-  path.
-* **Consumer side** — ``fetch`` is an async generator that reads windows
-  through ``self.data`` and yields frames. The strategy never polls and never
-  reads a clock; it reacts.
+* **Producer side** — the handlers a strategy holds serve closed data on
+  request; backtest replays the same served sequence deterministically.
+  Producers own timing; there is no clock on the consumer path.
+* **Consumer side** — ``fetch`` is an async generator that reads windows from
+  those handlers and yields frames. The strategy never polls and never reads a
+  clock; it reacts.
 
-A strategy owns its data source; the venue never does. The host injects it —
-the trader a broker-backed live handler, the backtester a replay handler over
-the run window — and ``fetch`` reads it directly via
-``self.data.get_data(instrument, kind, cadence, start, end)``. A strategy that
-reads nothing is legal (``self.data`` may be ``None``); one that reads must
-fail loudly itself, because the pipeline cannot guess what it wanted.
+The base knows nothing about data: it holds no source, accepts no source, and
+reads nothing. A strategy that reads market data owns the handlers it needs as
+its own attributes — one handler, or several (bars from one, quotes from
+another, a reference series from a third) — because only the strategy knows how
+many series its decisions need. A strategy that wants the host to attach its
+handler defines ``bind_data(source)`` and keeps the argument on an attribute of
+its own choosing; the host (the trader, the backtester) calls it before the run
+when the method exists. A strategy that reads nothing needs neither.
 
 Construction validates the declarative surface: callable ``fetch`` and
 ``decide`` (naming what is missing), a ``BaseStrategyConfig`` instance, and a
@@ -38,7 +39,7 @@ import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pandas as pd
 
@@ -51,9 +52,6 @@ from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import is_daily_cadence
 from quant.venue import registered_venues, venue_registered
 from quant.venue.base import Venue, to_utc_naive
-
-if TYPE_CHECKING:
-    from quant.data.base import DataSourceProtocol
 
 
 @dataclass(frozen=True)
@@ -138,18 +136,11 @@ class StrategyBase:
     instruments: list[Any]
     #: Declared venue id the strategy's orders route to.
     venue: str = ""
-    #: The environment's data source, injected by the host that runs the
-    #: strategy: the trader attaches a broker-backed live handler, the
-    #: backtester a replay handler over the run window. ``None`` is legal —
-    #: a strategy may read nothing at all — so a strategy that does read is
-    #: responsible for raising a clear error when it finds no source.
-    data: Any = None
 
     def __init__(
         self,
         config: BaseStrategyConfig | None = None,
         *,
-        data: DataSourceProtocol | None = None,
         monitor_emit: MonitorEmit | None = None,
     ) -> None:
         config = config if config is not None else getattr(self, "config", None)
@@ -160,7 +151,6 @@ class StrategyBase:
                 f"(got {type(config).__name__ if config is not None else 'None'})"
             )
         self.config = config
-        self.data = data
 
         missing: list[str] = []
         if type(self).fetch is StrategyBase.fetch:
@@ -206,10 +196,10 @@ class StrategyBase:
         stop: threading.Event | None = None,
         run_start: pd.Timestamp | None = None,
     ) -> AsyncIterator[Delivered]:
-        """Data entry: subscribe to the data channels and yield frames.
+        """Data entry: read the series the strategy needs and yield frames.
 
-        The strategy's async generator. It reads whatever windows it wants via
-        its own injected source (`self.data.get_data(instrument, kind, cadence,
+        The strategy's async generator. It reads whatever windows it wants from
+        the handlers it owns (`self.bars.get_data(instrument, kind, cadence,
         start, end)`) and yields one `Delivered` frame per decision at whatever
         cadence/schedule the strategy chooses —
         explicitly NOT bar-driven unless the strategy opts in. A raising body

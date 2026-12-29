@@ -7,19 +7,26 @@ add-a-strategy recipe). It is **not** tuned for profitability — it is a
 harness, not an edge.
 
 It is written against the strategy-driven surface: ``fetch`` is the strategy's
-own data entry (it reads ``1h`` bars from its injected ``self.data`` source,
-yielding one ``Delivered`` frame per closed bar) and ``decide(data, portfolio)``
-is the single author body, which BOTH evaluates the portfolio's open positions
-for exits and generates entries. The MA windows stay the legacy 10/30 and the
-entry sizing keeps the ~0.95 buying-power fraction so the entry decision
-sequence is stable over the shipped synthetic fixture — sized on the instrument
-(lot/price precision) against the injected, read-only portfolio.
+own data entry (it reads ``1h`` bars from the bar handler it holds as
+``self.bars``, yielding one ``Delivered`` frame per closed bar) and
+``decide(data, portfolio)`` is the single author body, which BOTH evaluates the
+portfolio's open positions for exits and generates entries. The MA windows stay
+the legacy 10/30 and the entry sizing keeps the ~0.95 buying-power fraction so
+the entry decision sequence is stable over the shipped synthetic fixture — sized
+on the instrument (lot/price precision) against the injected, read-only
+portfolio.
+
+The strategy owns its handler: a host that builds the strategy may pass one as
+``bars=``, and a host that attaches it afterwards calls ``bind_data(source)`` —
+the strategy's own convention for "here is the series I read", which the base
+class knows nothing about. A host that provides neither is a wiring bug the
+strategy reports itself when ``fetch`` finds no handler bound.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import Any, ClassVar
 
 import pandas as pd
 
@@ -31,9 +38,6 @@ from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
-
-if TYPE_CHECKING:
-    from quant.data.base import DataSourceProtocol
 
 _SYMBOL = "SPY"
 _CADENCE = "1h"
@@ -95,7 +99,13 @@ class ExampleEquityConfig(BaseStrategyConfig):
 
 
 class ExampleEquityStrategy(StrategyBase):
-    """Moving-average crossover on the equity close (reference strategy)."""
+    """Moving-average crossover on the equity close (reference strategy).
+
+    Reads one series — closed ``1h`` ``SPY`` bars — from the handler it holds as
+    ``self.bars``. A strategy reading several series holds several such
+    attributes, each bound from its own handler; nothing about that is on
+    ``StrategyBase``.
+    """
 
     name: ClassVar[str] = "example_equity"
     venue: ClassVar[str] = "backtest"
@@ -104,25 +114,36 @@ class ExampleEquityStrategy(StrategyBase):
         self,
         config: ExampleEquityConfig | None = None,
         *,
-        data: DataSourceProtocol | None = None,
+        bars: Any = None,
     ) -> None:
         # Config goes through the base constructor (which owns the
         # ``self.config`` instance attribute) so the subclass never shadows the
         # inherited class-attr declaration with a duplicate assignment — the
-        # base also validates the venue id + config type at construction.
-        # ``data`` is the source the host injected (live handler or replay
-        # handler); the strategy owns it and reads it from ``fetch``.
-        super().__init__(config or ExampleEquityConfig(), data=data)
+        # base also validates the venue id + config type at construction. The
+        # base takes no data handler: ``bars`` is this strategy's own slot, for
+        # a host that builds the strategy with its handler already in hand.
+        super().__init__(config or ExampleEquityConfig())
+        self.bars = bars
         # Live watermark: the newest bar already delivered. A live worker
         # re-invokes ``run`` in a loop, so this keeps each pass from replaying
         # the served history or deciding the same bar twice.
         self._last_delivered: pd.Timestamp | None = None
 
+    def bind_data(self, source: Any) -> None:
+        """Attach the bar handler the host resolved for this strategy.
+
+        The host calls this before the run when the strategy defines it; a host
+        that already passed ``bars=`` to the constructor needs no second
+        binding. Only this strategy decides which attribute its handler lands
+        on.
+        """
+        self.bars = source
+
     # ── data entry ─────────────────────────────────────────────────────────
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """One decision per closed 1h bar, read from the injected source.
+        """One decision per closed 1h bar, read from the bound bar handler.
 
-        Reads the served ``(SPY, bars, 1h)`` bar-open stamps from ``self.data``
+        Reads the served ``(SPY, bars, 1h)`` bar-open stamps from ``self.bars``
         (the probe window — the source trims it to the bars it holds), then for
         each stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
         tick and yields one ``Delivered`` frame. ``now`` is the bar-open stamp:
@@ -140,11 +161,12 @@ class ExampleEquityStrategy(StrategyBase):
           worker that re-invokes ``run`` never replays it or decides the same
           bar twice. The ``stop`` event ends the pass promptly.
         """
-        source = self.data
+        source = self.bars
         if source is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads 1h bars but was given no data "
-                "source; the host that runs it must inject one "
+                f"strategy {self.name!r} reads 1h bars but no bar handler is "
+                "bound; the host that runs it must pass one to the constructor "
+                "or call bind_data() "
                 "(the trader attaches a broker-backed handler, the backtester "
                 "a replay handler) before the run"
             )

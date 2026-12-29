@@ -90,7 +90,7 @@ class Backtester(BaseBacktester):
             )
         # The run always fills through the deterministic simulation-timeline
         # venue; its execution client is wired in ``_simulate``, which also
-        # injects the strategy's replay data source.
+        # binds the strategy's replay data source when the strategy asks for one.
         self._venue = venue_by_name("backtest")
         self.venue = self._venue.id
 
@@ -140,7 +140,8 @@ class Backtester(BaseBacktester):
     def run_backtest(self) -> pd.DataFrame:
         """Drive the strategy's own run over the seeded venue.
 
-        1. Build the per-run replay data source and inject it on the strategy.
+        1. Build the per-run replay data source and bind it to the strategy
+           (only when the strategy defines ``bind_data``).
         2. Wire the venue's execution client.
         3. ``strategy.run(venue)`` → the venue simulates fills for each frame.
         """
@@ -196,11 +197,16 @@ class Backtester(BaseBacktester):
             loader=self.data_handler.get_data,
             window=(self.preload_start, self.end_date),
         )
-        # The strategy owns its source: the replay handler is injected here, so
-        # ``fetch`` reads the run window exactly as a live strategy reads its
-        # broker-backed handler. The venue stays identity + session + account +
-        # execution and holds no data.
-        self.strategy.data = self._source
+        # The strategy owns whatever handlers it reads: the replay handler is
+        # handed over here, so ``fetch`` reads the run window exactly as a live
+        # strategy reads its broker-backed handler. Binding is duck-typed — a
+        # strategy that reads nothing defines no ``bind_data`` and is left
+        # alone; one that reads is responsible for failing loudly when nothing
+        # was bound. The venue stays identity + session + account + execution
+        # and holds no data.
+        bind = getattr(self.strategy, "bind_data", None)
+        if callable(bind):
+            bind(self._source)
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 

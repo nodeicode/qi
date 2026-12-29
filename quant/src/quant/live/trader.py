@@ -9,8 +9,9 @@ ordering, and its session — never market data) and runs each strategy through
 it: one worker thread per strategy calls
 ``asyncio.run(strategy.run(venue, stop=stop_event))`` — the strategy's own
 ``fetch`` loop drives its decisions, no shared heartbeat or engine tick. The
-trader builds one broker-backed data source per venue id and injects it onto
-every strategy that venue serves, so each strategy owns the source it reads.
+trader builds one broker-backed data source per venue id and binds it to every
+strategy that venue serves (through the strategy's own ``bind_data`` when it
+defines one), so each strategy holds the handlers it reads.
 The trader holds no broker objects, data handlers, wallets, or session
 trackers beyond that per-venue source registry: the broker account via the
 venue's account access is the source of truth for live state, and no local
@@ -19,8 +20,8 @@ venue's account access is the source of truth for live state, and no local
 Supported live strategy shape (parity with backtest):
     declares typed instruments and a venue, with a config carrying DATA_DELAY
     (backtest fill-clock delay in minutes, for parity with a delayed live
-    feed) — then implements ``fetch`` (an async generator reading the
-    strategy's own injected data source and yielding one ``Delivered`` frame
+    feed) — then implements ``fetch`` (an async generator reading the data
+    handlers the strategy holds and yielding one ``Delivered`` frame
     per decision) and the single author body ``decide(data, portfolio)`` that
     generates entries and evaluates the portfolio's open positions for exits.
     No internal data fetches inside the author body; data arrives on the
@@ -215,8 +216,8 @@ class UnifiedTrader:
         self.clients = build_alpaca_clients(self.logger)
 
         # One broker-backed data source per venue id, owned by the trader and
-        # injected onto every strategy that venue serves — the strategy holds
-        # its own source, the venue holds none. A source is built once per
+        # bound to every strategy that venue serves — the strategy holds the
+        # handlers it reads, the venue holds none. A source is built once per
         # venue id and reused across config updates, so re-binding strategies
         # never reopens credentials or discards a warm stream.
         self._data_sources: dict[str, AlpacaDataHandler] = {}
@@ -278,10 +279,12 @@ class UnifiedTrader:
         resynced to the now-current group. Only venue bindings are reassigned;
         venue-owned portfolios are re-derived on the next account refresh.
 
-        This is also where every strategy is handed its data source: the
-        strategy owns the source and reads it from ``fetch``, so a config update
-        that adds a strategy re-binds the new instance to its venue's source
-        rather than leaving it without one.
+        This is also where every strategy is handed its data source: each
+        strategy owns the handlers it reads, so a config update that adds a
+        strategy re-binds the new instance to its venue's source rather than
+        leaving it without one. Binding is duck-typed — a strategy that reads
+        nothing defines no ``bind_data`` and is skipped; one that reads raises
+        its own clear error from ``fetch`` when nothing was bound.
         """
         # Existing venues are retained (even when a group is briefly empty) so
         # a later config update that re-introduces the id reuses the venue's
@@ -304,7 +307,9 @@ class UnifiedTrader:
                 source = AlpacaDataHandler(clients=self.clients)
                 self._data_sources[vid] = source
             for strategy in group:
-                strategy.data = source
+                bind = getattr(strategy, "bind_data", None)
+                if callable(bind):
+                    bind(source)
             basket = getattr(
                 getattr(venue, "execution_client", None), "_strategies", None
             )

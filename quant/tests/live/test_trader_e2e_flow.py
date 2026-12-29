@@ -134,22 +134,29 @@ class DummyStrategy(StrategyBase):
         self.name = name
         self.config = DummyConfig()
         self.instruments = list(self.config.instruments)
+        # The bar handler the host binds before the run — this strategy's own
+        # attribute; the base class carries no data slot.
+        self.bars: Any = None
         self.env = "paper"
         self.client_name = "paper"
         self.exit_on = False
         super().__init__()
 
+    def bind_data(self, source: Any) -> None:
+        """Attach the bar handler the trader resolved for this venue id."""
+        self.bars = source
+
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
-        """Replay the injected source's ``(SPY, bars, 1m)`` grid — the same
-        source-driven walk the backtest fetch uses, so live and backtest
+        """Replay the bound handler's ``(SPY, bars, 1m)`` grid — the same
+        handler-driven walk the backtest fetch uses, so live and backtest
         read identically."""
         instrument = self.config.instruments[0]
-        grid = self.data.get_data(instrument, "bars", "1m", _PROBE_START, _PROBE_END)
+        grid = self.bars.get_data(instrument, "bars", "1m", _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         for ts in grid.sort_index().index:
             closed = closed_bar_asof(ts, "1m")
-            window = self.data.get_data(
+            window = self.bars.get_data(
                 instrument, "bars", "1m", closed - pd.Timedelta(days=1), closed
             )
             yield Delivered(window, ts, "1m")
@@ -211,7 +218,7 @@ def _build_trader(
 ) -> tuple[UnifiedTrader, _Broker, MagicMock]:
     """Build a broker-backed trader + rewire the alpaca venue to the broker
     account. Returns (trader, broker, mock_data_handler) — the strategy keeps
-    the deterministic handler the trader injected as its data source."""
+    the deterministic handler the trader bound as its bar handler."""
     broker = _Broker()
     mock_dh = MagicMock()
 
@@ -226,7 +233,7 @@ def _build_trader(
         strategies=[strategy],
         account=AlpacaAccount({"paper": broker}),
     )
-    assert strategy.data is mock_dh  # injected by the trader, per venue id
+    assert strategy.bars is mock_dh  # injected by the trader, per venue id
     venue.execution_client = _SeamExecutionClient(broker)
     # The decision pipeline drives a fixed 09:30 clock, outside the venue's
     # default US-session window; force it open so orders are not gated.

@@ -134,11 +134,12 @@ def build_venue() -> BacktestVenue:
 def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient:
     """Wire one venue with the run's exec client + the strategy's replay source."""
     # The replay source loads lazily from the injected handler on the strategy's
-    # first read — no prefetched frames to seed. The strategy owns it; the venue
-    # owns session + execution only.
+    # first read — no prefetched frames to seed. The strategy owns its bar
+    # handler, bound here exactly as the Backtester binds it; the venue owns
+    # session + execution only.
     handler = BacktestDataHandler(loader=bt.data_handler.get_data)
     bt._source = handler
-    bt.strategy.data = handler
+    bt.strategy.bind_data(handler)
     client = bt._build_execution_client()
     venue.execution_client = client
     return client
@@ -147,7 +148,7 @@ def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient
 def drive_strategy_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     """The direct strategy-run path: one ``strategy.run(venue)``.
 
-    Seeds the replay handler and injects it on the strategy exactly as
+    Seeds the replay handler and binds it to the strategy exactly as
     ``Backtester`` does, wires the venue's execution client, and runs the
     strategy's own ``fetch`` → author body → venue fill loop as a single
     coroutine — the same one-loop driver the collapsed ``Backtester`` uses.
@@ -223,7 +224,7 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     )
     handler = BacktestDataHandler(loader=bt.data_handler.get_data)
     bt._source = handler
-    bt.strategy.data = handler
+    bt.strategy.bind_data(handler)
 
     strategy = bt.strategy
     strategy.client_name = "paper"  # bind the author body to the stub broker client

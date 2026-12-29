@@ -3,7 +3,7 @@
 Covers the ``live-trading`` spec's venue-resolution requirement: same-venue
 strategies share one venue instance, distinct ids become distinct concurrent
 venues, an unknown id fails loudly, and each venue id's data source is the one
-injected onto its own strategies (per-venue data sourcing).
+bound to its own strategies (per-venue data sourcing).
 """
 
 from __future__ import annotations
@@ -61,7 +61,13 @@ class _Strat(StrategyBase):
         self.name = name
         self.venue = venue
         self.config = _Cfg()
+        # The source the trader binds; kept on an attribute of this strategy's
+        # own choosing — the base has no data slot.
+        self.source = None
         super().__init__()
+
+    def bind_data(self, source) -> None:
+        self.source = source
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """No data reads in these venue-resolution tests — yield nothing."""
@@ -105,9 +111,9 @@ def test_unknown_venue_fails_loudly() -> None:
 
 
 def test_each_venue_serves_its_strategies_its_own_data_source() -> None:
-    """One venue per registered id, each with its own injected data source.
+    """One venue per registered id, each with its own bound data source.
 
-    The trader owns one source per venue id and injects it onto that venue's
+    The trader owns one source per venue id and binds it to that venue's
     strategies; the venue holds none. Stream provisioning is lazy and per read,
     so there is no basket to reconcile across venues.
     """
@@ -116,8 +122,8 @@ def test_each_venue_serves_its_strategies_its_own_data_source() -> None:
     trader = _make_trader([a, b])
 
     assert trader._data_sources["alpaca"] is not trader._data_sources["stub"]
-    assert a.data is trader._data_sources["alpaca"]
-    assert b.data is trader._data_sources["stub"]
+    assert a.source is trader._data_sources["alpaca"]
+    assert b.source is trader._data_sources["stub"]
     # The venue is not a data carrier in any form.
     for venue in trader.venues.values():
         assert not hasattr(venue, "data_source")
