@@ -16,11 +16,14 @@ holds no broker objects, wallets, or session trackers of its own.
    (default `"alpaca"`); one venue instance per distinct id is shared by its
    strategies. Distinct ids are NOT in conflict — they run concurrently.
 2. **Handlers are built per venue id and bound to the strategies.** The trader
-   owns one `AlpacaDataHandler` per venue id (`_data_sources`), reused across
-   config updates, and attaches it to each strategy that venue serves through
-   the strategy's own `bind_data(source)` when it defines one. A strategy with
-   no binder is skipped; a strategy that reads but finds nothing bound raises
-   its own clear error from `fetch`. A venue never holds a handler.
+   owns one handler per data role (`data_handlers`, starting with
+   `{"bars": AlpacaDataHandler(clients=...)}`), built once and reused across
+   config updates, and hands that named map to its loader. The loader
+   constructs each strategy through the builder its registry entry declares, so
+   the strategy holds its handlers from construction on. A strategy registered
+   without a builder is constructed bare; a strategy that reads but was built
+   without a handler raises its own clear error from `fetch`. A venue never
+   holds a handler.
 3. **The broker account is the source of truth.** Open positions + cash are
    read from the broker via the venue's account access
    (`venue.reconstruct_portfolio()` → a Qi `Portfolio`). No
@@ -56,10 +59,10 @@ holds no broker objects, wallets, or session trackers of its own.
   constructs new ones via `_build_one_venue` (the `alpaca` venue builds its own
   `LiveExecutionClient` and account access). A venue's execution-client strategy
   basket is resynced to the now-current group.
-- **Handler binding** — the same `_build_venues()` builds or reuses one
-  `AlpacaDataHandler(clients=...)` per venue id and calls each strategy's
-  `bind_data(source)`, so a config update that adds a strategy binds the new
-  instance before its worker starts.
+- **Handler composition** — the trader builds one handler per data role at
+  boot (`data_handlers`) and both load paths (boot and config update) hand that
+  map to `load_strategies`, whose builders construct each instance with the
+  roles it reads.
 - **Auth** — `quant.venue.alpaca.build_alpaca_clients()` is the single broker
   client ledger (`paper`/`paper1`/`paper2`/`prod` from env); it is built once
   by the trader, used to validate strategy client keys at load, and handed to
@@ -82,8 +85,9 @@ holds no broker objects, wallets, or session trackers of its own.
   id.
 - **Per-venue data handler** — the trader builds one handler per venue id;
   swap in your own object exposing `kinds` and
-  `get_data(instrument, kind, cadence, start, end)` and it reaches every
-  strategy of that venue through `bind_data` (see `agents/data-access.md`).
+  `get_data(instrument, kind, cadence, start, end)` into that role's slot and
+  every strategy whose builder asks for the role receives it (see
+  `agents/data-access.md`).
 - **Custom schedule** — a venue's `CalendarProtocol.open_close_for(on)` is the
   per-venue session gate (`StrategyBase._session_allows`); a strategy author
   owns finer cadence inside `fetch`.

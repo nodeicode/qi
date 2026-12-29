@@ -58,10 +58,11 @@ account for a true paper run; the live account state is read from the broker
 (the venue's account access is the source of truth) — no local portfolio
 snapshot file is read or written.
 
-At boot the trader builds one broker-backed data handler per venue id and binds
-it to every strategy that venue serves (through the strategy's own
-`bind_data`), so each strategy holds the series it reads; a config update binds
-any newly added strategy the same way, reusing the handler already built. On
+At boot the trader builds one broker-backed data handler per data role
+(`data_handlers`) and hands that named map to its loader, which constructs every
+strategy through the builder its registry entry declares, so each strategy holds
+its handlers from construction on; a config update composes any newly added
+strategy the same way, reusing the handlers already built. On
 shutdown each of those handlers is asked to stop its live ingestion, and reads
 fall back to the market-data cache, which lives at one machine-level root
 (`QI_CACHE_DIR`, else `~/.qi/cache`) shared by every checkout.

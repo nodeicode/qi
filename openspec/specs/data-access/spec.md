@@ -326,12 +326,13 @@ answer a given read; a handler declaring no offers stays resolvable by name.
 
 A strategy that reads data MUST own the handlers it reads as its own attributes
 and call `get_data` on them from its `fetch`; the base class holds no data slot,
-accepts no data keyword, and the venue serves no data. A strategy that wants a
-host to attach its handler MUST expose `bind_data(source)` and keep the argument
-on an attribute of its own choosing; a host MUST call it only when the strategy
-defines it, and a strategy with no binder MUST be left alone. A strategy that
-reads but has nothing bound MUST raise its own clear error naming what it reads
-and how the host should bind it.
+accepts no data keyword, and the venue serves no data. Handlers MUST arrive at
+construction: a strategy takes them as constructor keywords, and a strategy a
+generic host must build registers a `build=` instruction that receives the
+host's environment and returns a constructed instance. A host MUST NOT attach a
+handler to an instance after construction. A strategy that reads but was built
+without a handler MUST raise its own clear error naming what it reads and how
+it must be constructed.
 
 #### Scenario: One strategy holds several handlers
 - **GIVEN** a strategy that reads bars from one handler and quotes from another
@@ -339,22 +340,24 @@ and how the host should bind it.
 - **THEN** both are ordinary attributes of that strategy and each read names its
   own series at the call site
 
-#### Scenario: A host binds through the strategy's own convention
-- **GIVEN** a host that built a handler for a strategy defining `bind_data`
-- **WHEN** the host attaches it before the run
-- **THEN** the strategy holds the handler on its own attribute and reads it from
-  `fetch`
+#### Scenario: A host supplies handlers at construction
+- **GIVEN** a host that built the handlers a strategy reads
+- **WHEN** the host composes that strategy through its registered builder
+- **THEN** the strategy holds each handler on its own attribute from
+  construction on and reads them from `fetch`
 
-#### Scenario: A strategy with no binder is left alone
-- **GIVEN** a strategy that defines no `bind_data`
+#### Scenario: A strategy with no builder is constructed bare
+- **GIVEN** a strategy registered without a `build=` instruction
 - **WHEN** a host prepares the run
-- **THEN** it attaches nothing and the strategy runs unchanged
+- **THEN** it constructs the strategy with no arguments and does not attach
+  anything
 
-#### Scenario: Nothing bound fails loudly
-- **GIVEN** a strategy whose `fetch` reads a series and no handler was bound
+#### Scenario: A missing handler fails loudly
+- **GIVEN** a strategy whose `fetch` reads a series and which was constructed
+  without one
 - **WHEN** `fetch` starts
-- **THEN** it raises an error naming the series it reads and how the host
-  attaches it, rather than reading nothing
+- **THEN** it raises an error naming the series it reads and how the strategy
+  must be constructed, rather than reading nothing
 
 ### Requirement: Offline handler for keyless runs
 

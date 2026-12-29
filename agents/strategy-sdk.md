@@ -28,12 +28,14 @@ the loop. The public reference is `example_equity`
    `self.quotes`, …) and reads them in `fetch`; a strategy needing several
    handlers takes the extra ones through its own constructor. Nothing is
    declared up front — every read names its series at the call site.
-4. **`bind_data` is the host convention.** A strategy that wants a host to
-   attach a handler defines `bind_data(source)` and keeps the argument on an
-   attribute of its own choosing. The backtester binds its per-run replay
-   handler and the live trader binds each venue's broker-backed handler; both
-   call it only when the strategy defines it. A strategy that reads but has
-   nothing bound raises its own clear error from `fetch`.
+4. **A generic host builds it from the registry.** A strategy that needs
+   something injected registers a `build=` instruction: a callable that takes
+   the host's small environment (`LiveEnv` / `BacktestEnv`) and returns a
+   constructed instance. The environment carries the host's named handlers
+   (`env.handlers["bars"]`, `env.handlers["quotes"]`, …), so a strategy with
+   several of them takes all of them. Nothing is attached to a live instance,
+   and a strategy that reads but was built without a handler raises its own
+   clear error from `fetch`.
 5. **Decisions are typed and clock-free.** `decide` returns typed `Order`
    items only (built with `quant.order.make_order`) — an exit/reduce is an
    opposite-side `Order` sized by the author from the open position. No signal
@@ -112,19 +114,17 @@ class DemoMAConfig(BaseStrategyConfig):
 
 class DemoMAStrategy(StrategyBase):
     """Fast>slow → BUY, fast<slow → exit. One registry line; the bar handler
-    is bound onto ``self.bars`` through this strategy's own ``bind_data``."""
+    arrives through this strategy's own constructor keyword."""
 
     name: ClassVar[str] = "demo_ma"
 
-    def __init__(self, config: DemoMAConfig | None = None) -> None:
-        # The handler this strategy reads is its own attribute — the base has
-        # no data slot, so construction never takes one.
-        self.bars: Any = None
+    def __init__(
+        self, config: DemoMAConfig | None = None, *, bars: Any = None
+    ) -> None:
+        # The handlers this strategy reads are its own attributes — the base
+        # has no data slot, so construction takes them directly.
         super().__init__(config or DemoMAConfig())
-
-    def bind_data(self, source: Any) -> None:
-        """Attach the bar handler the host resolved for this strategy."""
-        self.bars = source
+        self.bars = bars
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """Read the daily window from the bound handler and yield one frame
@@ -170,8 +170,10 @@ Steps, in order:
 
 1. Subclass `quant.core.StrategyBase` and declare `name`, `config`,
    `instruments`, `venue`.
-2. Give the strategy the handlers it reads: a constructor keyword of your own,
-   and/or `bind_data(source)` for a host that attaches after construction.
+2. Give the strategy the handlers it reads: constructor keywords of your own,
+   and a `build=` instruction on its registry line so a generic host knows how
+   to construct it (`build=lambda env: MyStrategy(env.config,
+   bars=env.handlers["bars"])`).
 3. Implement `fetch(venue, *, stop=None, run_start=None)` — an async generator
    that reads from those handlers and yields one
    `Delivered(data, now, cadence)` per decision. `run_start` bounds a backtest
@@ -183,8 +185,8 @@ Steps, in order:
 5. Register it: `STRATEGY_REGISTRY["my_strategy"] = MyStrategy` (built-in
    registry) or the `quant.strategies` entry-point group — one line, no fork.
 
-The backtester hands a strategy its handle automatically: `Backtester(...,
+The backtester hands a strategy its handlers automatically: `Backtester(...,
 data_handler=<any handler with get_data>)` builds a per-run replay handler and
-calls `bind_data` on it, so the same strategy runs unchanged in research.
+passes it to `strategy_build`, so the same strategy runs unchanged in research.
 
 See `example_equity/strategy.py` and `docs/extensibility.md`.

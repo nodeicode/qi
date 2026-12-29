@@ -4,9 +4,9 @@
 
 Defines the live trader as a thin venue orchestrator: it resolves each declared
 strategy to a venue (which itself owns broker auth, the account, ordering, and
-its session) plus the broker-backed data handler that venue's strategies read,
-binds each handler onto its strategies through their own `bind_data`, and runs
-the shared decision pipeline through that venue — so a strategy's live
+its session), builds one broker-backed handler per data role, constructs each
+strategy with those handlers through the builder its registry entry declares,
+and runs the shared decision pipeline through that venue — so a strategy's live
 execution is a truthful preview of its backtest across any number of venues and
 handlers.
 
@@ -26,36 +26,39 @@ The live trader MUST resolve every declared strategy to a venue by the venue id 
 - **WHEN** the trader is constructed and runs a tick
 - **THEN** each strategy is dispatched through its own venue and neither is rejected for a conflicting declaration
 
-### Requirement: Live trader builds and binds one handler per venue id
+### Requirement: Live trader builds one handler per data role and composes with it
 
-The live trader MUST build one broker-backed data handler per venue id, owned by
-the trader and reused across config updates (so re-binding strategies never
-reopens credentials or discards a warm stream), and MUST attach it to every
-strategy that venue serves by calling the strategy's own `bind_data(source)`
-when the strategy defines one. A strategy that defines no binder MUST be left
-alone; a strategy that reads but finds nothing bound raises its own clear error
-from `fetch`. The trader MUST NOT hand a data handler to the venue — a venue
-serves no data — and MUST NOT hold a broker object, a separate portfolio, or a
-duplicate session tracker: broker auth and account state stay on the venue, and
-the data handlers stay on the strategies.
+The live trader MUST build one broker-backed data handler per data role
+("bars", "quotes", …), owned by the trader and reused across config updates (so
+composing a strategy never reopens credentials or discards a warm stream), and
+MUST hand that named map to its loader. The loader MUST construct each strategy
+through the builder its registry entry declares, passing an environment that
+carries the map, so the strategy holds its handlers from construction on; it
+MUST NOT attach anything to a constructed instance. A strategy registered
+without a builder MUST be constructed with no arguments; a strategy that reads
+but was built without a handler raises its own clear error from `fetch`. The
+trader MUST NOT hand a data handler to the venue — a venue serves no data — and
+MUST NOT hold a broker object, a separate portfolio, or a duplicate session
+tracker: broker auth and account state stay on the venue, and the handlers stay
+on the strategies.
 
-#### Scenario: A venue's strategies all hold its handler
-- **GIVEN** two strategies declaring the same venue id and one declaring another
-- **WHEN** the trader resolves its venues
-- **THEN** each strategy holds the handler built for its own venue id, and each
-  venue holds no data handler at all
+#### Scenario: Strategies hold the roles they read
+- **GIVEN** two strategies that read the "bars" role and one that reads "quotes"
+- **WHEN** the trader composes them
+- **THEN** each holds the handler the trader built for the role its builder
+  asked for, and every venue holds no data handler at all
 
-#### Scenario: A config update binds the newly added strategy
+#### Scenario: A config update composes the newly added strategy
 - **GIVEN** a running trader and a config update that adds a strategy
 - **WHEN** the trader reconciles the update
-- **THEN** the added instance is bound to its venue's handler before its worker
-  starts, and the existing handlers are reused rather than rebuilt
+- **THEN** the added instance is constructed with the named handlers before its
+  worker starts, and the existing handlers are reused rather than rebuilt
 
 #### Scenario: Strategies reading different series stay independent
 - **GIVEN** two strategies that read different series from their own handlers
 - **WHEN** both run
-- **THEN** each read resolves on the handler the trader bound to that strategy,
-  with no shared protocol between the two
+- **THEN** each read resolves on the handler the trader constructed that
+  strategy with, with no shared protocol between the two
 
 ### Requirement: Shutdown stops the handlers it started
 

@@ -34,9 +34,11 @@ strategy ──▶ StrategyBase.run(venue)
   the deterministic record — identical in both environments.
 - **Data** is the strategy's own: a strategy holds the handlers it reads
   (`self.bars`, …) and calls `get_data(instrument, kind, cadence, start, end)`
-  in `fetch`. A host attaches a handler through the strategy's `bind_data`
-  convention — the backtester binds a per-run replay handler, the live trader
-  binds each venue's broker-backed handler. Backtest and live therefore run the
+  in `fetch`. A host supplies them at construction — the backtester builds the
+  run's per-role replay handlers and constructs the strategy through
+  `strategy_build`; the live trader builds one handler per data role and its
+  loader constructs each strategy through the builder the registry declares.
+  Backtest and live therefore run the
   same read signature over the same canonical bar frame.
 - **Venue** is the environment seam: a broker-and-session unit that answers
   `session_for`, exposes account access and an `execution_client`, and holds no

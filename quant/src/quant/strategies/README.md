@@ -21,8 +21,8 @@ in the SDK.
 > submission, deterministic record — so your strategy never needs to know
 > whether it is running live or in backtest. The environment differences are
 > the venue object (its session calendar and execution client) and the data
-> handlers your strategy holds; a venue never serves market data. See
-> [`quant/core/README.md`](../core/README.md) for the run diagram.
+> handlers your strategy is constructed with; a venue never serves market
+> data. See [`quant/core/README.md`](../core/README.md) for the run diagram.
 
 ## 1. Directory Structure
 
@@ -62,17 +62,16 @@ def decide(self, data, portfolio) -> list[Order]:
 - `fetch` — the strategy-authored data entry; names its series at the call
   site and reads it from a handler the strategy holds,
   `self.bars.get_data(instrument, kind, cadence, start, end)`. Your strategy
-  owns that handler: it may take one in its own constructor (`bars=...`) or
-  expose the host convention `bind_data(source)`, which the trader and the
-  backtester call before the run when the method exists. Keep it on whatever
-  attribute reads best — and hold **several** handlers when you need several
-  series (bars from one, quotes from another, a reference series from a
-  third); each is bound from its own source and nothing requires them to share
-  an interface. `StrategyBase` itself has no data slot, so a strategy that
-  reads nothing needs neither the constructor argument nor `bind_data`. A
-  strategy that does read must raise its own clear error when no handler was
-  bound. `venue` is taken for the session gate and order submission only — it
-  never serves data, so never read bars through it.
+  owns that handler and receives it through its own constructor
+  (`def __init__(self, config=None, *, bars: Any = None)`), storing it on
+  whatever attribute reads best — and taking **several** parameters when you
+  need several series (bars from one, quotes from another, a reference series
+  from a third); nothing requires them to share an interface. `StrategyBase`
+  itself has no data slot, so a strategy that reads nothing takes neither the
+  parameter nor a handler. A strategy that does read must raise its own clear
+  error when it was constructed without one. `venue` is taken for the session
+  gate and order submission only — it never serves data, so never read bars
+  through it.
 - `decide` — the entire decision logic, run on one delivered frame at a time:
   `data` is the delivered window (closed adjusted bars; `events.bars(symbol)`
   style empty frames no longer exist — the frame itself is what was fetched);
@@ -103,10 +102,53 @@ Your strategy participates in steps 1's data production (via `fetch`) and
 step 2's decision only. Scheduling is bar-driven: `fetch` yields one frame per
 closed bar at the cadence it chooses, read through a handler it holds. Nothing
 is declared up front — the series is named at each read call, and the trader
-builds one data handler per venue id and binds it to every strategy that venue
-serves (through `bind_data` when the strategy defines it).
+builds one handler per data role and constructs every strategy with the named
+map.
 
-## 4. Example
+## 4. Registry entry: how a host builds your strategy
+
+One registry line registers the class under its name:
+
+```python
+register_strategy("my_strategy", MyStrategy)
+```
+
+A generic host (the live trader) must build the class itself, so a strategy
+that takes a data handler adds the construction instruction as well:
+
+```python
+register_strategy(
+    "my_strategy",
+    MyStrategy,
+    build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
+)
+```
+
+`env` is the small environment object the host defines — the live trader passes
+a `LiveEnv(handlers, client_name, config)`, where `handlers` maps the role a
+strategy reads ("bars", "quotes", …) to the handler the host built for it. A
+strategy with several handlers names each role:
+
+```python
+register_strategy(
+    "my_strategy",
+    MyStrategy,
+    build=lambda env: MyStrategy(
+        env.config,
+        bars=env.handlers["bars"],
+        quotes=env.handlers["quotes"],
+    ),
+)
+```
+
+The builder returns a fully constructed instance; no host inspects or patches
+it afterwards. The registry is a construction instruction, not a data
+interface: the strategy never sees it, and a role the host did not provide
+fails the build loudly instead of reading nothing. A strategy that needs
+nothing injected registers without `build=` and is constructed with no
+arguments.
+
+## 5. Example
 
 `quant/strategies/example_equity/` is the canonical reference: a 1h SPY
 moving-average crossover implementing exactly the surface above. Model new

@@ -135,8 +135,9 @@ client directly.
 `example_equity` MUST be the single canonical worked example of this surface
 (the reference the SDK, docs, and golden/parity tests use): it reads one series
 — closed `1h` `SPY` bars — from the handler it holds as `self.bars`, accepts
-that handler through its own constructor keyword or through `bind_data`, and
-spells out its declaration, data entry, and author body concretely:
+that handler through its own constructor keyword, registers a `build=`
+instruction a generic host follows, and spells out its declaration, data entry,
+and author body concretely:
 
 ```python
 # quant/strategies/example_equity/strategy.py
@@ -157,21 +158,16 @@ class ExampleEquityStrategy(StrategyBase):
         self.bars = bars
         self._last_delivered: pd.Timestamp | None = None
 
-    def bind_data(self, source):
-        """Attach the handler the host resolved for this strategy."""
-        self.bars = source
-
     async def fetch(self, venue, *, stop=None, run_start=None):
-        # Data entry: walk the bar-open stamps the bound handler serves and
+        # Data entry: walk the bar-open stamps the injected handler serves and
         # yield one Delivered window per closed bar (this loop is the schedule).
         # venue is taken for the session gate and fill routing — it serves no
         # data, so every read names its series on self.bars.
         source = self.bars
         if source is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads 1h bars but no bar handler is "
-                "bound; the host must pass one to the constructor or call "
-                "bind_data() before the run"
+                f"strategy {self.name!r} reads 1h bars but was constructed "
+                "without one; build it with bars=<handler>"
             )
         instrument = self.config.instruments[0]
         # A deliberately wide probe: the handler trims every read to the bars it
@@ -295,12 +291,16 @@ read them from `fetch(venue, *, stop=None, run_start=None)` — an async
 generator that yields one `Delivered` frame per decision. `StrategyBase` has no
 data slot and no `data=` keyword, and the venue serves no data, so every read
 names its series on a handler the strategy holds
-(`self.bars.get_data(instrument, kind, cadence, start, end)`). A strategy that
-wants the host to attach a handler MUST expose `bind_data(source)` and keep the
-argument on an attribute of its own choosing; a host MUST call it only when the
-strategy defines it, and a strategy needing several handlers takes the extra
-ones through its own constructor. `fetch` MUST NOT read a wall clock or poll —
-producers own timing — and `decide` MUST NOT read data at all.
+(`self.bars.get_data(instrument, kind, cadence, start, end)`). Handlers MUST
+arrive at construction: a strategy takes them as constructor keywords, and a
+strategy that a generic host must build registers a `build=` instruction with
+its name — a callable that takes the host's environment object and returns a
+constructed instance. A host MUST construct the strategy through that
+instruction and MUST NOT attach anything to an instance after construction. A
+strategy needing several handlers takes all of them through its constructor,
+and its builder reads one named role per handler from the host environment.
+`fetch` MUST NOT read a wall clock or poll — producers own timing — and
+`decide` MUST NOT read data at all.
 
 #### Scenario: fetch reads the strategy's own handler
 - **GIVEN** a strategy constructed with a bar handler
@@ -308,16 +308,17 @@ producers own timing — and `decide` MUST NOT read data at all.
 - **THEN** every read names its series on that handler, and no read goes through
   the venue
 
-#### Scenario: bind_data is the host convention
-- **GIVEN** a strategy defining `bind_data(source)`
-- **WHEN** a host attaches its handler before the run
-- **THEN** the strategy reads that handler from `fetch` and the base class was
-  not involved
+#### Scenario: A generic host builds through the registry instruction
+- **GIVEN** a strategy whose registry entry carries a `build=` callable
+- **WHEN** a host composes that strategy
+- **THEN** the host calls the builder with its environment, receives a
+  constructed instance, and never mutates an instance afterwards
 
-#### Scenario: A strategy with no binder is skipped
-- **GIVEN** a strategy defining no `bind_data`
+#### Scenario: A strategy with no builder is constructed bare
+- **GIVEN** a strategy registered without a `build=` callable
 - **WHEN** a host prepares the run
-- **THEN** the host attaches nothing and the strategy runs unchanged
+- **THEN** the host constructs it with no arguments and the strategy runs
+  unchanged
 
 #### Scenario: Several handlers on one strategy
 - **GIVEN** a strategy that reads bars and quotes

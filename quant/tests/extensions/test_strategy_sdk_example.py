@@ -6,7 +6,7 @@ green test, and the strategy-contract scenarios (missing method rejected,
 wrong config-type rejected, valid strategy accepted) hold for it. The example
 strategy is written against the strategy-driven surface: typed instrument +
 a venue, an async ``fetch`` reading windows from the bar handler the strategy
-holds (``self.bars``, attached through its own ``bind_data``), and a single
+holds (``self.bars``, injected through its own constructor), and a single
 author body ``decide``.
 """
 
@@ -68,24 +68,21 @@ class DemoMAConfig(BaseStrategyConfig):
 class DemoMAStrategy(StrategyBase):
     """Fast>slow → BUY, fast<slow → exit. One registry line; runs identically
     in backtest and live (fetch + venue are the only seams; the bar handler is
-    bound onto ``self.bars`` through ``bind_data``)."""
+    injected into ``self.bars`` by the constructor)."""
 
     name: ClassVar[str] = "demo_ma"
 
-    def __init__(self, config: DemoMAConfig | None = None) -> None:
-        self.bars: Any = None
+    def __init__(self, config: DemoMAConfig | None = None, *, bars: Any = None) -> None:
+        self.bars: Any = bars
         super().__init__(config or DemoMAConfig())
 
-    def bind_data(self, source: Any) -> None:
-        """Attach the bar handler the host resolved for this strategy."""
-        self.bars = source
-
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """Read the daily window from the bound handler and yield one frame
+        """Read the daily window from the injected handler and yield one frame
         per bar: the lookback window ending at that bar's close."""
         if self.bars is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads daily bars but no bar handler is bound"
+                f"strategy {self.name!r} reads daily bars but was constructed "
+                "without a bar handler; build it with bars=<handler>"
             )
         start = pd.Timestamp("2024-01-02") - pd.Timedelta(
             days=self.config.PRE_LOAD_DAYS
@@ -174,11 +171,14 @@ def test_run_drives_decide_and_buys() -> None:
     cfg = DemoMAConfig()
     bt = Backtester(
         cfg,
-        DemoMAStrategy(cfg),
+        None,
         "2024-01-02",
         "2024-06-28",
         "SPY",
         data_handler=SynthDataHandler(),
+        strategy_build=lambda env: DemoMAStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     assert len(trades) >= 1
@@ -237,11 +237,14 @@ def test_offline_backtest_round_trip() -> None:
     cfg = DemoMAConfig()
     bt = Backtester(
         cfg,
-        DemoMAStrategy(cfg),
+        None,
         "2024-01-02",
         "2024-06-28",
         "SPY",
         data_handler=SynthDataHandler(),
+        strategy_build=lambda env: DemoMAStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()

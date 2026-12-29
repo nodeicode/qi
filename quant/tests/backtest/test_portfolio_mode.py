@@ -35,17 +35,23 @@ def _run(
     n: int = 7,
 ) -> None:
     cfg = make_config()
-    strategy = GoldenEquityStrategy(cfg, n=n)
-    strategy.name = name
+
+    def _build(env):
+        """Construct the strategy with this run's replay handler and its name."""
+        strategy = GoldenEquityStrategy(env.config, bars=env.handlers["bars"], n=n)
+        strategy.name = name
+        return strategy
+
     bt = Backtester(
         cfg,
-        strategy,
+        None,
         START_DATE,
         END_DATE,
         ticker,
         verbose=False,
         data_handler=FakeDataHandler(days=80),
         portfolio=portfolio,
+        strategy_build=_build,
     )
     bt.run_backtest()
 

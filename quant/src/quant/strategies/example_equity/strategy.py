@@ -16,11 +16,10 @@ the entry decision sequence is stable over the shipped synthetic fixture — siz
 on the instrument (lot/price precision) against the injected, read-only
 portfolio.
 
-The strategy owns its handler: a host that builds the strategy may pass one as
-``bars=``, and a host that attaches it afterwards calls ``bind_data(source)`` —
-the strategy's own convention for "here is the series I read", which the base
-class knows nothing about. A host that provides neither is a wiring bug the
-strategy reports itself when ``fetch`` finds no handler bound.
+The strategy owns its handler: the host constructs it with the bar handler it
+must read (``bars=``), because nothing on ``StrategyBase`` holds data and there
+is no slot a host could fill later. A host that constructs it without one is a
+wiring bug the strategy reports itself when ``fetch`` finds no handler.
 """
 
 from __future__ import annotations
@@ -103,8 +102,8 @@ class ExampleEquityStrategy(StrategyBase):
 
     Reads one series — closed ``1h`` ``SPY`` bars — from the handler it holds as
     ``self.bars``. A strategy reading several series holds several such
-    attributes, each bound from its own handler; nothing about that is on
-    ``StrategyBase``.
+    attributes, each injected through its own constructor parameter; nothing
+    about that is on ``StrategyBase``.
     """
 
     name: ClassVar[str] = "example_equity"
@@ -120,8 +119,8 @@ class ExampleEquityStrategy(StrategyBase):
         # ``self.config`` instance attribute) so the subclass never shadows the
         # inherited class-attr declaration with a duplicate assignment — the
         # base also validates the venue id + config type at construction. The
-        # base takes no data handler: ``bars`` is this strategy's own slot, for
-        # a host that builds the strategy with its handler already in hand.
+        # base takes no data handler: ``bars`` is this strategy's own slot,
+        # filled here by the host that constructs it.
         super().__init__(config or ExampleEquityConfig())
         self.bars = bars
         # Live watermark: the newest bar already delivered. A live worker
@@ -129,19 +128,9 @@ class ExampleEquityStrategy(StrategyBase):
         # the served history or deciding the same bar twice.
         self._last_delivered: pd.Timestamp | None = None
 
-    def bind_data(self, source: Any) -> None:
-        """Attach the bar handler the host resolved for this strategy.
-
-        The host calls this before the run when the strategy defines it; a host
-        that already passed ``bars=`` to the constructor needs no second
-        binding. Only this strategy decides which attribute its handler lands
-        on.
-        """
-        self.bars = source
-
     # ── data entry ─────────────────────────────────────────────────────────
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """One decision per closed 1h bar, read from the bound bar handler.
+        """One decision per closed 1h bar, read from the injected bar handler.
 
         Reads the served ``(SPY, bars, 1h)`` bar-open stamps from ``self.bars``
         (the probe window — the source trims it to the bars it holds), then for
@@ -164,11 +153,11 @@ class ExampleEquityStrategy(StrategyBase):
         source = self.bars
         if source is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads 1h bars but no bar handler is "
-                "bound; the host that runs it must pass one to the constructor "
-                "or call bind_data() "
-                "(the trader attaches a broker-backed handler, the backtester "
-                "a replay handler) before the run"
+                f"strategy {self.name!r} reads 1h bars but no bar handler was "
+                "injected: the host that runs it must construct the strategy "
+                "with one (the live trader passes the broker-backed handler "
+                "for its venue, the backtester the replay handler for its "
+                "run), e.g. ExampleEquityStrategy(config, bars=handler)"
             )
         instrument = self.config.instruments[0]
         grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)

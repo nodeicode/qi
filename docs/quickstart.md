@@ -46,11 +46,14 @@ from quant.strategies.example_equity.strategy import (
 cfg = ExampleEquityConfig()
 bt = Backtester(
     cfg,
-    ExampleEquityStrategy(cfg),
+    None,
     "2024-01-02",
     "2024-06-28",
     "SPY",
     data_handler=SyntheticDataHandler(),
+    strategy_build=lambda env: ExampleEquityStrategy(
+        env.config, bars=env.handlers["bars"]
+    ),
 )
 trades = bt.run_backtest()
 bt.compute_equity_curve()
@@ -60,10 +63,10 @@ PY
 ```
 
 You get a deterministic result on any machine (synthetic bars, same inputs →
-same trades/metrics). The backtester builds a per-run replay handler over
-whatever `data_handler` you pass and binds it to the strategy through the
-strategy's own `bind_data`, so `fetch` reads it exactly as a live strategy reads
-its broker-backed handler. Drop the argument and the default live handler
+same trades/metrics). The backtester builds the run's replay handler over
+whatever `data_handler` you pass and constructs the strategy with it through
+`strategy_build`, so `fetch` reads it exactly as a live strategy reads its
+broker-backed handler. Drop the argument and the default live handler
 fetches real history instead — the run is still a backtest through the backtest
 venue's fill simulation; only the handler bound to the strategy and the venue's
 execution client differ (see `docs/deployment.md`).

@@ -2,8 +2,8 @@
 
 Covers the ``live-trading`` spec's venue-resolution requirement: same-venue
 strategies share one venue instance, distinct ids become distinct concurrent
-venues, an unknown id fails loudly, and each venue id's data source is the one
-bound to its own strategies (per-venue data sourcing).
+venues, an unknown id fails loudly, and each venue id owns one cached broker
+handler (per-venue data sourcing).
 """
 
 from __future__ import annotations
@@ -57,17 +57,14 @@ class _Cfg(BaseStrategyConfig):
 
 
 class _Strat(StrategyBase):
-    def __init__(self, name: str, venue: str) -> None:
+    def __init__(self, name: str, venue: str, *, bars=None) -> None:
         self.name = name
         self.venue = venue
         self.config = _Cfg()
-        # The source the trader binds; kept on an attribute of this strategy's
-        # own choosing — the base has no data slot.
-        self.source = None
+        # The handler the host injects at construction; kept on an attribute of
+        # this strategy's own choosing — the base has no data slot.
+        self.bars = bars
         super().__init__()
-
-    def bind_data(self, source) -> None:
-        self.source = source
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """No data reads in these venue-resolution tests — yield nothing."""
@@ -79,7 +76,7 @@ class _Strat(StrategyBase):
 
 
 def _make_trader(strategies) -> UnifiedTrader:
-    # A distinct handler per construction: the trader builds one data source per
+    # A distinct handler per construction: the trader builds one handler per
     # venue id, so a single shared return value would hide that.
     with (
         patch(
@@ -110,22 +107,34 @@ def test_unknown_venue_fails_loudly() -> None:
         _make_trader([_Strat("a_paper", "no_such_venue")])
 
 
-def test_each_venue_serves_its_strategies_its_own_data_source() -> None:
-    """One venue per registered id, each with its own bound data source.
+def test_the_trader_owns_one_handler_per_data_role() -> None:
+    """Data roles are the trader's, keyed by what a strategy reads — not by venue.
 
-    The trader owns one source per venue id and binds it to that venue's
-    strategies; the venue holds none. Stream provisioning is lazy and per read,
-    so there is no basket to reconcile across venues.
+    Every strategy, whatever venue serves it, is composed with the same named
+    handlers; the venue holds none. Stream provisioning is lazy and per read, so
+    there is no basket to reconcile across venues.
     """
     a = _Strat("a_paper", "alpaca")
     b = _Strat("b_paper", "stub")
     trader = _make_trader([a, b])
 
-    assert trader._data_sources["alpaca"] is not trader._data_sources["stub"]
-    assert a.source is trader._data_sources["alpaca"]
-    assert b.source is trader._data_sources["stub"]
+    assert set(trader.data_handlers) == {"bars"}
+    bars_handler = trader.data_handlers["bars"]
+    assert isinstance(bars_handler, MagicMock)  # one instance, built once
     # The venue is not a data carrier in any form.
     for venue in trader.venues.values():
         assert not hasattr(venue, "data_source")
     assert trader.venue_for["a_paper"] is trader.venues["alpaca"]
+
+
+def test_stop_streams_stops_every_handler_the_trader_holds() -> None:
+    """Shutdown tears down every handler the trader built, whatever its role."""
+    trader = _make_trader([_Strat("a_paper", "alpaca"), _Strat("b_paper", "stub")])
+    quotes_handler = MagicMock()
+    trader.data_handlers["quotes"] = quotes_handler
+
+    trader._stop_streams()
+
+    for handler in trader.data_handlers.values():
+        handler.stop_streams.assert_called_once_with()
     assert trader.venue_for["b_paper"] is trader.venues["stub"]

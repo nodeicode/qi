@@ -29,8 +29,8 @@ from quant.strategies.example_equity.strategy import ExampleEquityConfig
 
 A strategy is one class (``StrategyBase``: ``fetch`` + ``decide``) + one
 registry line. It owns the handlers it reads: the bar handler lands on
-``self.bars`` — through the constructor or through its own ``bind_data``, which
-the backtester calls with its per-run replay handler.
+``self.bars`` through its constructor, and the backtester constructs the
+strategy with its per-run replay handler through ``strategy_build``.
 
 ```bash
 uv run python - <<'PY'
@@ -50,12 +50,8 @@ class MyStrategy(StrategyBase):
     instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
 
     def __init__(self, config, bars=None):
-        self.bars = bars            # this strategy's own handler attribute
         super().__init__(config)
-
-    def bind_data(self, source):
-        """The host convention: attach the handler this strategy reads."""
-        self.bars = source
+        self.bars = bars            # this strategy's own handler attribute
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         # Data entry: read the served bar index from the bound handler, then
@@ -97,17 +93,18 @@ STRATEGY_REGISTRY["my_strategy"] = MyStrategy   # one registry line
 
 cfg = ExampleEquityConfig()
 bt = Backtester(
-    cfg, MyStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
+    cfg, None, "2024-01-02", "2024-03-29", "SPY",
     data_handler=SyntheticDataHandler(),
+    strategy_build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
 )
 trades = bt.run_backtest()
 print("trade-log rows:", len(trades))            # 1 — entered at the first bar
 PY
 ```
 
-The backtester builds a per-run replay handler over `data_handler` and calls
-`bind_data` on it before the run, so the strategy reads its window exactly the
-way a live strategy reads its broker-backed handler.
+The backtester builds the run's replay handler over `data_handler` and
+constructs the strategy with it before the run, so the strategy reads its window
+exactly the way a live strategy reads its broker-backed handler.
 
 To ship a strategy as a plugin **without SDK changes**, register it under the
 `quant.strategies` entry-point group in your own distribution (see
@@ -171,12 +168,9 @@ class ThrottledStrategy(StrategyBase):
     venue = "backtest"
     instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
 
-    def __init__(self, config):
-        self.bars = None
+    def __init__(self, config, *, bars=None):
         super().__init__(config)
-
-    def bind_data(self, source):
-        self.bars = source
+        self.bars = bars
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         instrument = self.instruments[0]
@@ -204,8 +198,11 @@ class ThrottledStrategy(StrategyBase):
 
 cfg = ExampleEquityConfig()
 bt = Backtester(
-    cfg, ThrottledStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
+    cfg, None, "2024-01-02", "2024-03-29", "SPY",
     data_handler=SyntheticDataHandler(),
+    strategy_build=lambda env: ThrottledStrategy(
+        env.config, bars=env.handlers["bars"]
+    ),
 )
 bt.run_backtest()
 print("decisions over the window:", len(bt.strategy.records))   # 21
@@ -237,12 +234,9 @@ class SentimentStrategy(StrategyBase):
     venue = "backtest"
     instruments = [EquityInstrument(symbol="SPY", venue="backtest")]
 
-    def __init__(self, config):
-        self.bars = None
+    def __init__(self, config, *, bars=None):
         super().__init__(config)
-
-    def bind_data(self, source):
-        self.bars = source
+        self.bars = bars
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         instrument = self.instruments[0]
@@ -275,8 +269,11 @@ class SentimentStrategy(StrategyBase):
 
 cfg = ExampleEquityConfig()
 bt = Backtester(
-    cfg, SentimentStrategy(cfg), "2024-01-02", "2024-03-29", "SPY",
+    cfg, None, "2024-01-02", "2024-03-29", "SPY",
     data_handler=SyntheticDataHandler(),
+    strategy_build=lambda env: SentimentStrategy(
+        env.config, bars=env.handlers["bars"]
+    ),
 )
 trades = bt.run_backtest()
 print("sentiment-gated entries:", len(trades))                 # 1

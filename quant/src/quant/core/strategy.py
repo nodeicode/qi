@@ -22,10 +22,20 @@ The base knows nothing about data: it holds no source, accepts no source, and
 reads nothing. A strategy that reads market data owns the handlers it needs as
 its own attributes — one handler, or several (bars from one, quotes from
 another, a reference series from a third) — because only the strategy knows how
-many series its decisions need. A strategy that wants the host to attach its
-handler defines ``bind_data(source)`` and keeps the argument on an attribute of
-its own choosing; the host (the trader, the backtester) calls it before the run
-when the method exists. A strategy that reads nothing needs neither.
+many series its decisions need. Those handlers arrive through the strategy's
+own constructor: the subclass declares the parameters, stores them on its own
+attributes, and is complete the moment it is constructed. Nothing is attached
+to a live instance afterwards, so a strategy can never be in a half-wired
+state while it runs.
+
+Who constructs the strategy is the host's business. The live trader and the
+backtest driver are composition roots: they own the data handlers for their
+environment and build one strategy per configured instance. A host that must
+build a strategy it did not write follow that strategy's registered builder
+(``quant.strategies.register_strategy(name, cls, build=...)``), which receives
+the host's small environment object and returns the constructed instance; a
+strategy needing nothing injected registers no builder and is constructed with
+no arguments.
 
 Construction validates the declarative surface: callable ``fetch`` and
 ``decide`` (naming what is missing), a ``BaseStrategyConfig`` instance, and a
@@ -126,6 +136,13 @@ class StrategyBase:
     inherit :meth:`run` plus the dispatch record. Construction rejects a
     strategy missing ``fetch`` or ``decide``, a non-``BaseStrategyConfig``
     config, or an unregistered venue id — each error names what is wrong.
+
+    A subclass taking data handlers overrides ``__init__``, stores them, and
+    forwards a config to this constructor; the base stores no handler, so the
+    subclass's own parameters are the whole wiring surface. The host that runs
+    it injects them (see the module docstring): the trader through the
+    strategy's registered builder, the backtest driver through
+    ``strategy_build``.
     """
 
     #: Human-readable strategy name (registry key / log prefix).

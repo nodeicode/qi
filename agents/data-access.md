@@ -33,7 +33,8 @@ can answer in a `kinds` tuple and rejects anything else.
    session bar.
 4. **Ownership is the strategy's.** `StrategyBase` has no data slot and no
    `data=` keyword; the venue serves no data. A strategy that reads owns the
-   handler(s) and exposes `bind_data(source)` if it wants a host to attach one.
+   handler(s) and takes them as constructor keywords; a host builds it with
+   them through the construction instruction its registry entry declares.
 5. **Answers come from memory when covered, else cache/REST with a log.** A
    request covered by the in-memory store is answered without disk or network; a
    miss falls back to cache/REST and logs the miss.
@@ -91,8 +92,8 @@ returning an empty frame.
 - **New handler** (a provider, a local parquet store, an event replay): write a
   concrete object with `kinds` and
   `get_data(instrument, kind, cadence, start, end, *, use_cache=True)`, and hand
-  it to the strategies that read it — pass it to the strategy's constructor or
-  let the host bind it through `bind_data`. No protocol conformance is required;
+  it to the strategies that read it — construct them with it, or register a
+  `build=` instruction a generic host follows. No protocol conformance is required;
   the pipeline stays deterministic as long as the bars it returns are adjusted
   and trimmed to closed bars.
 - **Another live fast path / admission policy** — build behind the handler;

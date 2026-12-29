@@ -130,24 +130,20 @@ class DummyStrategy(StrategyBase):
     name = "DummyStrategy_paper"
     venue = "alpaca"
 
-    def __init__(self, name: str = "DummyStrategy_paper") -> None:
+    def __init__(self, name: str = "DummyStrategy_paper", *, bars: Any = None) -> None:
         self.name = name
         self.config = DummyConfig()
         self.instruments = list(self.config.instruments)
-        # The bar handler the host binds before the run — this strategy's own
-        # attribute; the base class carries no data slot.
-        self.bars: Any = None
+        # The bar handler the host injects at construction — this strategy's
+        # own attribute; the base class carries no data slot.
+        self.bars: Any = bars
         self.env = "paper"
         self.client_name = "paper"
         self.exit_on = False
         super().__init__()
 
-    def bind_data(self, source: Any) -> None:
-        """Attach the bar handler the trader resolved for this venue id."""
-        self.bars = source
-
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
-        """Replay the bound handler's ``(SPY, bars, 1m)`` grid — the same
+        """Replay the injected handler's ``(SPY, bars, 1m)`` grid — the same
         handler-driven walk the backtest fetch uses, so live and backtest
         read identically."""
         instrument = self.config.instruments[0]
@@ -213,18 +209,15 @@ def _stub_bars(now):
     return df
 
 
-def _build_trader(
-    strategy: DummyStrategy,
-) -> tuple[UnifiedTrader, _Broker, MagicMock]:
+def _build_trader(strategy: DummyStrategy) -> tuple[UnifiedTrader, _Broker]:
     """Build a broker-backed trader + rewire the alpaca venue to the broker
-    account. Returns (trader, broker, mock_data_handler) — the strategy keeps
-    the deterministic handler the trader bound as its bar handler."""
+    account. The strategy arrives composed (its bar handler is the one its
+    constructor was given), which is what the real loader does for it."""
     broker = _Broker()
-    mock_dh = MagicMock()
 
     with (
         patch("quant.live.trader.load_strategies", return_value=[strategy]),
-        patch("quant.live.trader.AlpacaDataHandler", return_value=mock_dh),
+        patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
     ):
         trader = UnifiedTrader()
 
@@ -233,7 +226,6 @@ def _build_trader(
         strategies=[strategy],
         account=AlpacaAccount({"paper": broker}),
     )
-    assert strategy.bars is mock_dh  # injected by the trader, per venue id
     venue.execution_client = _SeamExecutionClient(broker)
     # The decision pipeline drives a fixed 09:30 clock, outside the venue's
     # default US-session window; force it open so orders are not gated.
@@ -242,7 +234,7 @@ def _build_trader(
     trader.venues = {"alpaca": venue}
     trader.venue_for = {strategy.name: venue}
     trader._strategies_by_venue = {"alpaca": [strategy]}
-    return trader, broker, mock_dh
+    return trader, broker
 
 
 def _fresh_portfolio(trader, now):
@@ -258,10 +250,11 @@ class TestUnifiedTraderE2E(unittest.TestCase):
         """A declarative equity strategy runs through the live venue: the
         author body's order reaches the broker and the venue-derived account
         (broker source of truth) reflects the fill."""
-        strategy = DummyStrategy()
-        trader, broker, mock_dh = _build_trader(strategy)
+        handler = MagicMock()
+        strategy = DummyStrategy(bars=handler)
+        trader, broker = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        handler.get_data.return_value = _stub_bars(now)
 
         venue = trader.venue_for[strategy.name]
         asyncio.run(strategy.run(venue))
@@ -275,10 +268,11 @@ class TestUnifiedTraderE2E(unittest.TestCase):
     def test_manage_exit_flows_through_decide(self) -> None:
         """A manage-pass exit is decided in the author body, routed to the
         venue, and closes the broker position (venue account reflects it)."""
-        strategy = DummyStrategy()
-        trader, broker, mock_dh = _build_trader(strategy)
+        handler = MagicMock()
+        strategy = DummyStrategy(bars=handler)
+        trader, broker = _build_trader(strategy)
         now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
-        mock_dh.get_data.return_value = _stub_bars(now)
+        handler.get_data.return_value = _stub_bars(now)
         venue = trader.venue_for[strategy.name]
 
         asyncio.run(strategy.run(venue))  # entry
@@ -287,7 +281,7 @@ class TestUnifiedTraderE2E(unittest.TestCase):
         # Toggle the manage exit and advance to the next due bar minute.
         strategy.exit_on = True
         now2 = now + datetime.timedelta(minutes=1)
-        mock_dh.get_data.return_value = _stub_bars(now2)
+        handler.get_data.return_value = _stub_bars(now2)
         asyncio.run(strategy.run(venue))  # exit pass
 
         assert broker.positions.get("SPY", 0) == 0  # broker-side closed

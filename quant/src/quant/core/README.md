@@ -16,13 +16,14 @@ one `Delivered` frame per decision, a single author body (`decide`) that
 generates entries and evaluates the portfolio's open positions for exits, and
 an inherited `run` that consumes `fetch` serially — session gate, author body,
 venue submission, deterministic record. Backtest and live execute the exact
-same `run`; the only differences are the data handlers the strategy was bound
-to and the venue object (its session calendar and execution client):
+same `run`; the only differences are the data handlers the strategy was
+constructed with and the venue object (its session calendar and execution
+client):
 
 | | Backtest | Live |
 |---|---|---|
 | **Venue** | backtest session calendar, simulated fills | live session calendar, venue execution client |
-| **Data** | a replay handler bound via `strategy.bind_data(source)` | a broker-backed handler bound the same way |
+| **Data** | a replay handler passed to the strategy's constructor by `Backtester` | a broker-backed handler passed the same way by the trader |
 | **Decision body** | `strategy.decide(data, portfolio)` | same `decide` — identical |
 | **Record** | deterministic record | deterministic record — identical shape |
 
@@ -31,14 +32,15 @@ to and the venue object (its session calendar and execution client):
 The caller drives a single method — `run(venue, stop=)` — shared verbatim by
 backtest and live. There is no executor in the middle: the `venue` object is
 the only environment difference (its session calendar gates intraday frames,
-its `execution_client` fills orders), plus the data handlers the host bound to
-the strategy before the run. A venue never serves market data. This is the
+its `execution_client` fills orders), plus the data handlers the host
+constructed the strategy with. A venue never serves market data. This is the
 parity guarantee: strategy-authored `fetch` produces the same frames in both
 environments (the strategy reads data the same way, from its own handlers),
-and everything environment-specific lives on the venue or in a bound handler.
+and everything environment-specific lives on the venue or in an injected
+handler.
 
 ```
-fetch(venue)          async generator: read a bound handler, yield one
+fetch(venue)          async generator: read its own handler, yield one
                       Delivered(data, now, cadence) per decision
 run(venue, stop=)     consume fetch serially →
   session gate          intraday frames gated by venue.is_open_at; daily-or-
@@ -58,11 +60,28 @@ The base carries no data slot: `StrategyBase` never stores, accepts or reads a
 handler. A strategy that reads market data owns the handlers it needs as its
 own attributes — one, or several (bars from one handler, quotes from another,
 a reference series from a third), because only the strategy knows how many
-series its decisions need. The host convention is duck-typed: a strategy that
-wants its handler attached defines `bind_data(source)` and keeps the argument
-on an attribute of its own choosing, and the trader and the backtester call it
-before the run when the method exists. A strategy that reads nothing defines
-neither.
+series its decisions need. They arrive through the strategy's own constructor
+(`def __init__(self, config, *, bars=None)`), so the instance is complete when
+it exists and no host can leave it half-wired.
+
+The hosts are the composition roots and inject those handlers:
+
+- **`Backtester`** builds one replay handler per data role for the run and,
+  when the caller passes `strategy_build=lambda env: MyStrategy(env.config,
+  bars=env.handlers["bars"])`, constructs the strategy with them (`env` is a
+  `BacktestEnv`: the named `handlers`, the served `window`, the run
+  `start`/`end`, the run `config`). A strategy passed ready-made keeps the
+  handlers it was constructed with.
+- **The live trader** keeps one broker-backed handler per data role ("bars",
+  "quotes", …) and hands its loader that named map; the loader constructs each
+  strategy through the builder its registry entry declares, passing a `LiveEnv`
+  (`handlers`, `client_name`, `config`). A role is what a strategy reads, not
+  which venue serves it, so the same builder works in both environments.
+
+A host that did not write the strategy learns how to build it from
+`quant.strategies.register_strategy(name, cls, build=...)` — nothing is guessed
+from the instance. A strategy that reads nothing registers no builder and is
+constructed with no arguments.
 
 ## Assets
 
@@ -82,7 +101,7 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
 - **`PositionDict`** (`quant.utils.positions`, re-exported here) — the legacy
   position-mapping helper. Handlers are plain objects the strategy holds (see
   [Data handlers](#data-handlers)) — there is no shared data protocol class,
-  and no such thing is owned by the venue.
+  no locator, and no such thing is owned by the venue.
 - **Leaf helpers** (`quant.core._utils` unless noted)
   - `tick_dispatch_ns` / `set_tick_dispatch_ns` — the trader's dispatch-jitter
     context read by the monitor plane
@@ -97,15 +116,24 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
 ### Live (trader.py)
 The trader runs each strategy in its own worker thread:
 `asyncio.run(strategy.run(venue, stop=stop_event))` — no shared engine or tick.
+It builds the strategy first, with the broker-backed handler for its venue.
 
 ### Backtest
 ```python
 from quant.backtest.backtester import Backtester
 
-# The backtester binds a replay handler to the strategy (through the
-# strategy's own bind_data), then drives the strategy's own run once; the
-# venue simulates fills and prices exits in tradable space (adjusted bars for
-# decisions, raw close for execution).
-trader = Backtester(cfg, strategy, start, end, symbol, data_handler=...)
-trades = trader.run_backtest()
+# The backtester builds the run's replay handler, constructs the strategy with
+# it, then drives the strategy's own run once; the venue simulates fills and
+# prices exits in tradable space (adjusted bars for decisions, raw close for
+# execution).
+bt = Backtester(
+    cfg,
+    None,
+    start,
+    end,
+    symbol,
+    data_handler=...,
+    strategy_build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
+)
+trades = bt.run_backtest()
 ```

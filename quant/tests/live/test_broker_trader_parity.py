@@ -100,22 +100,18 @@ class _Strat(StrategyBase):
     name = "parity_paper"
     venue = "alpaca"
 
-    def __init__(self) -> None:
+    def __init__(self, *, bars: Any = None) -> None:
         self.config = _Cfg()
         self.instruments = list(self.config.instruments)
-        # The bar handler the trader binds before the run — this strategy's own
-        # attribute; the base class carries no data slot.
-        self.bars: Any = None
+        # The bar handler the trader injects at construction — this strategy's
+        # own attribute; the base class carries no data slot.
+        self.bars: Any = bars
         self.env = "paper"
         self.client_name = "paper"
         super().__init__()
 
-    def bind_data(self, source: Any) -> None:
-        """Attach the bar handler the trader resolved for this venue id."""
-        self.bars = source
-
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
-        """Replay the bound handler's ``(SPY, bars, 1m)`` grid — the same
+        """Replay the injected handler's ``(SPY, bars, 1m)`` grid — the same
         handler-driven walk the backtest fetch uses."""
         instrument = self.config.instruments[0]
         grid = self.bars.get_data(instrument, "bars", "1m", _PROBE_START, _PROBE_END)
@@ -222,31 +218,29 @@ def _bars(now: datetime.datetime) -> pd.DataFrame:
 def _build_broker_trader():
     """Build a broker-backed ``UnifiedTrader`` against a fresh mocked broker.
 
-    Strategy loading + the data handler are stubbed so the trader constructs
-    as in production (no network/credentials); the ``alpaca`` venue is then
-    re-wired to the mocked broker account (venue-owned auth + account access),
-    while the strategy keeps the deterministic bar handler the trader bound
-    as its data source.
+    Strategy loading is stubbed so the trader constructs as in production (no
+    network/credentials); the strategy arrives composed with its deterministic
+    bar handler, exactly as the real loader composes it. The ``alpaca`` venue
+    is then re-wired to the mocked broker account (venue-owned auth + account
+    access); the venue serves no data.
     """
     broker = _Broker()
     mock_dh = MagicMock()
-    strategy = _Strat()
+    strategy = _Strat(bars=mock_dh)
 
     with (
         patch("quant.live.trader.load_strategies", return_value=[strategy]),
-        patch("quant.live.trader.AlpacaDataHandler", return_value=mock_dh),
+        patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
     ):
         trader = UnifiedTrader()
 
     # Rewire the alpaca venue: broker-backed clients + account access (broker
-    # positions/cash). The strategy already holds its bar handler, bound by the
-    # trader above; the venue serves no data.
+    # positions/cash). The venue serves no data.
     venue = AlpacaVenue(
         clients={"paper": broker},
         strategies=[strategy],
         account=AlpacaAccount({"paper": broker}),
     )
-    assert strategy.bars is mock_dh  # the trader's per-venue source injection
     venue.execution_client = _SeamExecutionClient(broker)
     # The mocked-broker test drives the decision pipeline at a fixed 09:30
     # clock, outside the venue's default US-session window; force it open so

@@ -28,8 +28,9 @@ The driver (backtester on the backtest root; trader on the live root) MUST
 resolve `config.venue` (a registered venue id) to a `Venue` instance wired
 with its `execution_client` (`quant/venue/base.py` +
 `quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`. The
-venue serves no market data: the driver binds the run's data handlers on the
-strategy itself (`bind_data`).
+venue serves no market data: the driver constructs the strategy with the run's
+data handlers (`strategy_build` in the backtester, the registered builder in
+the live loader).
 Backtest resolves the backtest venue (deterministic fills); live resolves the
 registered live venue (broker-bound). An unknown venue id MUST fail
 construction loudly.

@@ -33,8 +33,10 @@ from quant.strategies.example_equity.strategy import (
     ExampleEquityConfig, ExampleEquityStrategy,
 )
 cfg = ExampleEquityConfig()
-bt = Backtester(cfg, ExampleEquityStrategy(cfg), "2024-01-02",
-                "2024-06-28", "SPY", data_handler=SyntheticDataHandler())
+bt = Backtester(cfg, None, "2024-01-02", "2024-06-28", "SPY",
+                data_handler=SyntheticDataHandler(),
+                strategy_build=lambda env: ExampleEquityStrategy(
+                    env.config, bars=env.handlers["bars"]))
 trades = bt.run_backtest(); bt.compute_equity_curve()
 print("entries:", len(trades))
 PY

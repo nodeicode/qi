@@ -102,8 +102,8 @@ venue `"backtest"`, whose `fetch` reads `1h` bars from the handler it holds as
 `self.bars` and yields one `Delivered` window per closed bar, and whose
 `decide(data, portfolio)` exits positions whose risk hit then buys on a
 fast/slow MA cross over the delivered window. The backtester
-(`quant.backtest.Backtester`) builds a per-run replay handler, binds it through
-the strategy's own `bind_data`, and runs one
+(`quant.backtest.Backtester`) builds the run's per-role replay handlers, constructs the strategy with them
+through `strategy_build`, and runs one
 `asyncio.run(strategy.run(venue, run_start=...))` — the venue's execution client
 simulates fills into the shared `Portfolio`. See `docs/quickstart.md` for the
 runnable offline example and `agents/strategy-sdk.md` for the authoring surface.

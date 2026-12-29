@@ -2,9 +2,9 @@
 
 ## Purpose
 
-The backtest driver: build a per-run replay handler, bind it to the strategy
-through the strategy's own `bind_data`, then let the strategy's `fetch` read
-from it through the shared decision pipeline with an execution client that
+The backtest driver: build the run's per-role replay handlers, construct the
+strategy with them through `strategy_build`, then let the strategy's `fetch`
+read from them through the shared decision pipeline with an execution client that
 simulates fills, producing trades, an equity curve, and performance metrics —
 identical decision code to live, so a backtest result is a truthful preview of
 the live path.
@@ -14,9 +14,10 @@ the live path.
 ### Requirement: Driver loop
 
 `Backtester.run_backtest()` MUST drive the strategy's own pipeline: build one
-per-run replay handler over the run's data handler and window, bind it to the
-strategy with `bind_data` when the strategy defines that method, wire the
-backtest venue's execution client, and execute one
+per-run replay handler per data role over the run's data handlers and window,
+construct the strategy with them through `strategy_build` (the caller's
+composition of the strategy), wire the backtest venue's execution client, and
+execute one
 `asyncio.run(strategy.run(venue, run_start=...))`. Nothing is declared up front:
 the strategy names its series at each read and the replay handler loads it
 lazily. The execution client MUST simulate fills for the orders the strategy
