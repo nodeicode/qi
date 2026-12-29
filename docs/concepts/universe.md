@@ -1,12 +1,12 @@
 # Universe — a contract-flavor concept
 
 A **universe** is a composition of three existing primitives, not a 9th one:
-**instruments** (`quant.instruments`) ∘ **data** (a `DataSourceProtocol` view)
+**instruments** (`quant.instruments`) ∘ **data** (a handler's point-in-time view)
 ∘ a **membership rule** (which instruments qualify). Its one hard requirement
 is **point-in-time identity**: the member set at any past date must be the same
-whether computed on the backtest root or the live root. That makes the universe
-parity-sensitive, so it ships as a *contract* with a runnable check (spec
-`agent-context`: reference concept documents).
+whether it comes from the replay handler in a backtest or the live handler.
+That makes the universe parity-sensitive, so it ships as a *contract* with a
+runnable check (spec `agent-context`: reference concept documents).
 
 The classic failure is **survivorship bias**: a naive "current list" omits
 instruments that have since been delisted, so a past-date universe computed
@@ -17,7 +17,7 @@ detects exactly that.
 
 The exact block is guarded by the conformance test
 `quant/tests/extensions/test_universe_concept.py`, which runs it against both
-the backtest and live roots.
+the backtest and live views.
 
 ```python
 # compose instruments ∘ data ∘ membership rule, point-in-time
@@ -54,10 +54,10 @@ def pit_universe(listings, membership_rule, as_of: datetime) -> list[str]:
 def check_survivorship(pit_view, live_view, membership_rule, as_of: datetime) -> None:
     """Assert the as-of universe is identical across backtest + live views.
 
-    `pit_view` is the backtest root's point-in-time listing history (includes
-    delisted instruments). `live_view` is the live root's *daily* snapshot —
-    the symbols the live data source reports for `as_of`. A live view built
-    from today's list instead is survivorship-biased and fails loudly here.
+    `pit_view` is the backtest handler's point-in-time listing history
+    (includes delisted instruments). `live_view` is the live handler's *daily*
+    snapshot — the symbols it reports for `as_of`. A live view built from
+    today's list instead is survivorship-biased and fails loudly here.
     """
     expected = pit_universe(pit_view, membership_rule, as_of)
     actual = sorted(s for s in live_view if membership_rule(s))
@@ -94,10 +94,10 @@ survivorship bias — missing members ['DINO']
 
 ## The contract in practice
 
-- **Backtest root**: the data source serves point-in-time listing history
+- **Backtest handler**: the replay series carries point-in-time listing history
   (active windows incl. delistings).
-- **Live root**: the data source serves the daily snapshot (the symbols actually
-  reported for each date).
+- **Live handler**: the live series carries the daily snapshot (the symbols
+  actually reported for each date).
 - **Composition**: `members(rule, data, as_of)` — the membership rule is yours;
   the point-in-time windowing is the contract. Any implementation that passes
   the check is survivorship-safe for those dates; any that fails must not be

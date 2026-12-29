@@ -1,19 +1,23 @@
 # Venue — `quant.venue` (spec `venue`)
 
 The venue is the single, swappable unit a strategy trades through: **identity +
-session/calendar state + market-data source + execution client** in one object.
-A strategy/engine addresses every broker-and-session concern through its venue
-— it never scrapes calendars, bars, or order plumbing from scattered modules.
-`AlpacaVenue` (live) and `BacktestVenue` (simulation) ship; extra venues
-register by name, and swapping one for the other leaves strategy and decision
-code unchanged.
+session/calendar state + account access + execution client** in one object, and
+nothing else. A strategy/engine addresses every broker-and-session concern
+through its venue — it never scrapes calendars, accounts, or order plumbing
+from scattered modules. `AlpacaVenue` (live) and `BacktestVenue` (simulation)
+ship; extra venues register by name, and swapping one for the other leaves
+strategy and decision code unchanged.
+
+A venue **never holds or serves market data**. Data lives in the data leaf
+(`quant.data`): each strategy owns the concrete handler its host injected and
+calls it from `fetch` (see `agents/data-access.md`).
 
 ## Invariants (do not break without discussion)
 
-1. **One object serves session + broker roles.** Open/close times, historical
-   bars (`data_source`), and order submission (`execution_client`) all come
-   from the venue object. There is no supported path that reads these from
-   elsewhere.
+1. **One object serves session, account, and broker roles.** Open/close times,
+   the account view, and order submission (`execution_client`) all come from
+   the venue object. There is no supported path that reads these from
+   elsewhere — and no data surface on it at all.
 2. **Naive-UTC decision boundary.** Timezone-aware values live *inside* venue
    adapters; everything crossing into the decision path is UTC-naive. The only
    sanctioned conversion is `to_utc_naive`. A value that violates this is a
@@ -33,45 +37,52 @@ code unchanged.
 5. **The order seam is typed orders in, fills out.** `execution_client`
    accepts the typed `Order` the author body builds via
    `make_order(instrument, …)` (`quant.order`;
-   `ExecutionClientProtocol.submit(order)`) and reports a `Fill`; a reported
-   fill feeds the shared `Portfolio` the strategy reads. The strategy never
-   holds a broker object — only the venue declaration and its typed seams.
-6. **Rollover recomputes.** Session state re-resolves per date; a query after
+   `ExecutionClientProtocol.submit(order)`), with the decision instant and bar
+   cadence forwarded so the venue owns the fill clock, and reports a `Fill`; a
+   reported fill feeds the shared `Portfolio` the strategy reads. The strategy
+   never holds a broker object — only the venue declaration and its typed
+   seams.
+6. **The account is derived from the venue, never injected into the pipeline.**
+   `reconstruct_portfolio(now)` re-materialises the venue's account as a Qi
+   `Portfolio` (live: the broker account; backtest: the simulation ledger).
+   `StrategyBase._portfolio_view` reads it every frame, so a venue fill appears
+   on the next frame's view.
+7. **Rollover recomputes.** Session state re-resolves per date; a query after
    date rollover refreshes open/close/forced-close from the calendar rather
    than reusing a cached previous-day window.
 
 ## The venue surface (`quant.venue.base`)
 
-The `Venue` Protocol composes four concerns:
+The `Venue` Protocol composes three concerns plus identity:
 
-- **`.data_source`** — a `DataSourceProtocol | None`. Bars come from
-  `data_source.get_data(subscription, start, end, ...)`, the subscription-based
-  seam (a typed `(instrument, datatype, cadence)` request returning the
-  canonical `BARS_COLUMNS` shape; see `agents/data-access.md`).
-- **`.execution_client`** — an `ExecutionClientProtocol | None`. Orders go
-  through `execution_client.submit(order) -> Fill | None`; a `None` return
-  means the order was not filled on this attempt (gated/rejected).
-- **Session/calendar** — `session_for(now) -> SessionDay`,
-  `is_open_at(now)`, and `allows_entry_at(now)` drive scheduling. `SessionDay`
-  is the frozen `(on, open, close, forced_close)` UTC-naive window for one
-  trading day with `is_open(now)` / `allows_entry(now)`. Calls go through
-  `BaseVenue`, which recomputes on date rollover and falls back to documented
-  default hours with a log when the calendar is unavailable.
 - **`.id`** — a stable string identifying the venue (registry key).
+- **Session/calendar** — `session_for(now) -> SessionDay`, `is_open_at(now)`,
+  and `allows_entry_at(now)` drive scheduling. `SessionDay` is the frozen
+  `(on, open, close, forced_close)` UTC-naive window for one trading day with
+  `is_open(now)` / `allows_entry(now)`. Calls go through `BaseVenue`, which
+  recomputes on date rollover and falls back to documented default hours with
+  a log when the calendar is unavailable.
+- **Account access** — `.portfolio` plus `reconstruct_portfolio(now)`, the
+  derived `Portfolio` the engine injects into the author body.
+- **`.execution_client`** — an `ExecutionClientProtocol | None`. Orders go
+  through `execution_client.submit(order, now=…, cadence=…) -> Fill | None`; a
+  `None` return means the order was not filled on this attempt
+  (gated/rejected). The client also carries the broker `clients` ledger on a
+  live venue, so broker auth lives with the venue, not with a data handler.
 
-Hosts may leave `data_source` / `execution_client` unset at construction and
-attach them later (the backtester wires its windowed handler and fill engine in
-its simulation loop; the live trader wires the broker source and execution
-client). `BaseVenue` provides the shared session/calendar resolution; concrete
+A host may leave `execution_client` / `portfolio` unset at construction and
+attach them later (the backtester wires its fill engine and simulation ledger
+in its run; the live trader wires the execution client and reads the broker
+account). `BaseVenue` provides the shared session/calendar resolution; concrete
 venues subclass it.
 
 ## Where it lives
 
 | Path | Responsibility |
 |---|---|
-| `quant/src/quant/venue/base.py` | `Venue` / `CalendarProtocol` / `DataSourceProtocol` / `ExecutionClientProtocol` protocols, `BaseVenue` (session resolution), `to_utc_naive`, `SessionDay` |
+| `quant/src/quant/venue/base.py` | `Venue` / `CalendarProtocol` / `ExecutionClientProtocol` protocols, `BaseVenue` (session resolution + account access), `to_utc_naive`, `SessionDay` |
 | `quant/src/quant/venue/backtest.py` | `BacktestVenue` — deterministic simulation-timeline venue; `BacktestExecutionClient` — the backtest fill engine (typed-`Order` seam + run ledger + end-of-run forced-close) |
-| `quant/src/quant/venue/alpaca.py` | `AlpacaCalendar` + `AlpacaVenue` — live NY→UTC calendar + injectable data/execution |
+| `quant/src/quant/venue/alpaca.py` | `AlpacaCalendar` + `AlpacaVenue` — live NY→UTC calendar, broker account access, injectable execution |
 | `quant/src/quant/venue/live.py` | `LiveExecutionClient` — live gated submission + partial-fill reconciliation feeding the shared `Portfolio` |
 | `quant/src/quant/venue/_registry.py` | `register_venue` / `venue_by_name` (built-ins `alpaca`, `backtest`) |
 
@@ -82,10 +93,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from quant.data import Datatype, Subscription, SyntheticDataHandler
-from quant.instruments import EquityInstrument
 from quant.venue import BacktestVenue, to_utc_naive, venue_by_name
-from quant.venue.base import DataSourceProtocol
 
 # Deterministic backtest venue: answers session state from the simulated
 # timestamp, never the wall clock. Defaults: 13:30–20:00 UTC equity window.
@@ -95,30 +103,22 @@ print(venue.id)                       # "backtest"
 print(venue.is_open_at(datetime(2024, 6, 3, 15, 0)))   # True   (in window)
 print(venue.is_open_at(datetime(2024, 6, 3, 9, 0)))    # False  (pre-open)
 
+# Forced close is derived from the close in effect, minus a 15-minute buffer.
+session = venue.session_for(datetime(2024, 6, 3, 15, 0))
+print(session.open, session.close, session.forced_close)
+
 # Canonical boundary: tz-naive UTC everywhere decisions run.
 print(to_utc_naive(pd.Timestamp("2024-06-03 15:00", tz="UTC")))
 # 2024-06-03 15:00:00
 
-
-# The data source is a `DataSourceProtocol` duck-type attached to the venue,
-# fulfilling typed subscriptions via get_data(subscription, start, end).
-instrument = EquityInstrument(symbol="SPY", venue="backtest",
-                              price_precision=2, lot_size=1)
-sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
-
-source = SyntheticDataHandler()                   # offline, keyless bars
-assert isinstance(source, DataSourceProtocol)     # runtime-checkable
-
-venue = BacktestVenue(data_source=source)
-df = venue.data_source.get_data(sub, "2024-01-02", "2024-03-29")
-print(df.columns.tolist())                        # Open/High/Low/Close/Volume
-
 # Venues also resolve by name from config.
-print(venue_by_name("backtest").id)               # "backtest"
+print(venue_by_name("backtest").id)   # "backtest"
 ```
 
-The same strategy/engine code runs identically against `AlpacaVenue` (live) —
-only the venue object differs; decisions and session semantics are unchanged.
+Data is not part of this object: a strategy reads the handler its host
+injected (`agents/data-access.md`), so the same strategy code runs against
+`AlpacaVenue` (live) and `BacktestVenue` (simulation) with only the venue object
+and the injected handler differing.
 
 ## Extension points
 
@@ -129,15 +129,6 @@ only the venue object differs; decisions and session semantics are unchanged.
 - **Real calendar** — implement `CalendarProtocol.open_close_for(on)` returning
   `(open_utc_naive, close_utc_naive)` (or `None` for a closure) and inject it.
   `AlpacaCalendar` is the shipped live reference.
-- **Data source** — attach any `DataSourceProtocol`
-  (`get_data(subscription, start, end)`); the engine stays deterministic as
-  long as bars are adjusted + bar-driven.
-- **Execution client** — inject an execution client with your broker's fill
-  semantics; only the venue's execution surface changes.
-
-## Verify
-
-The quickstart above was validated by executing its code paths (`uv run python -
-<<'PY' ... PY`): venue identity, `is_open_at` on/off window, `to_utc_naive`, the
-`DataSourceProtocol` runtime check, the `venue.data_source.get_data(sub, ...)`
-read, and `venue_by_name("backtest")` all returned the expected outputs.
+- **Account reader / fill pricing** — override `reconstruct_portfolio` and
+  inject an execution client with your broker's fill semantics; the broker
+  remains the source of truth.

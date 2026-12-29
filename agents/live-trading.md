@@ -1,13 +1,14 @@
 # Live trading — `quant.live.trader` (spec `live-trading`)
 
 The live trader (`UnifiedTrader`) is a **thin venue orchestrator**: it
-resolves each declared strategy to a `Venue` and starts one
-`strategy.run(venue, stop=...)` per strategy as a task on a single shared
-event loop — the strategy's own `fetch` loop drives the decisions, and a run
-that is waiting for a bar holds no thread; there is no engine tick and nothing
-polls a strategy. The venue is the self-contained live execution context (broker
-auth + data sourcing + account access + ordering + session), so the trader
-holds no broker objects, data handlers, wallets, or session trackers.
+resolves each declared strategy to a `Venue`, injects the broker-backed data
+handler that strategy reads, and starts one `strategy.run(venue, stop=...)` per
+strategy as a task on a single shared event loop — the strategy's own `fetch`
+loop drives the decisions, and a run that is waiting for a bar holds no thread;
+there is no engine tick and nothing polls a strategy. The venue is the live
+execution context (broker auth + account access + ordering + session) and never
+serves data, so the trader holds no broker objects, no shared portfolio, and no
+session trackers beyond the per-venue handler registry.
 
 ## Invariants (do not break without discussion)
 
@@ -20,10 +21,11 @@ holds no broker objects, data handlers, wallets, or session trackers.
    `trader_state.json` snapshot is read or written; there is no parallel
    live-position mirror. A persisted `Portfolio` snapshot is a core portfolio
    feature (tested in `test_portfolio.py`) but the live trader does not use it.
-3. **The pipeline takes no portfolio.** `StrategyBase` has no `portfolio` /
-   `data_handler` inputs; it sources the account snapshot from the venue on
-   every frame (`venue.reconstruct_portfolio`). Neither the trader nor the
-   backtester hands the strategy a portfolio.
+3. **The pipeline takes no portfolio.** `StrategyBase` takes a config, the
+   injected `data` handler, and an optional monitor hook — never a portfolio;
+   it sources the account snapshot from the venue on every frame
+   (`venue.reconstruct_portfolio`). Neither the trader nor the backtester hands
+   the strategy a portfolio.
 4. **Session comes from the venue.** `StrategyBase._session_allows` gates
    each frame on the venue's session calendar (`is_open_at`), bypassed for
    daily-or-longer cadences. There is no separate `MarketSchedule`.
@@ -31,18 +33,27 @@ holds no broker objects, data handlers, wallets, or session trackers.
    `reconstruct_portfolio()` (keyed by `now`, thread-safely);
    `StrategyBase._portfolio_view` reads that snapshot on every frame. A fill
    reconciled with the broker appears on the next frame's reconstruction
-   (frames are bar-driven, so this matches scheduling).
-6. **Module imports are deliberate.** The trader's only function-level imports
+   (frames arrive on bar settlement, so this matches scheduling).
+6. **One shared loop, one task per strategy.** Every run is
+   `strategy.run(venue, stop=stop_event)` awaited exactly once as a task on one
+   process-wide asyncio loop on a dedicated thread. A run that is waiting for a
+   bar holds no thread and is never polled, ticked, or restarted; a run that
+   ends on its own is logged loudly and left finished. The only periodic act in
+   the process is the runtime-config poll (the config plane), and an adopted
+   change is applied on the strategy loop so the book cannot mutate mid-decision.
+7. **Module imports are deliberate.** The trader's only function-level imports
    are the lazy ones (SSM boto3, otel monitor), each annotated
    `# noqa: PLC0415`. The project linter enables `PLC0415`, so accidental
    inline imports are caught.
 
 ## Wire-up
 
-- **Venue construction** — `_build_venues()` groups strategies by venue id,
-  reuses an already-built venue (same data source + execution client) on config
-  update, and constructs new ones via `_build_one_venue` (the `alpaca` venue
-  builds its own `AlpacaDataHandler` and `LiveExecutionClient`). A venue's
+- **Venue and handler construction** — `_build_venues()` groups strategies by
+  venue id, reuses an already-built venue (same execution client) and its data
+  handler on config update, and constructs new ones via `_build_one_venue` (the
+  `alpaca` venue builds its own `LiveExecutionClient`). It then sets
+  `strategy.data` to that venue id's `AlpacaDataHandler`, so a newly added
+  strategy is bound to its source before its run starts. A venue's
   execution-client strategy basket is resynced to the now-current group.
 - **Auth** — `quant.venue.alpaca.build_alpaca_clients()` is the single broker
   client ledger (`paper`/`paper1`/`paper2`/`prod` from env); it is built once
@@ -61,11 +72,11 @@ holds no broker objects, data handlers, wallets, or session trackers.
 ## Extension points
 
 - **New live venue** — implement the `Venue` protocol and own its auth (client
-  ledger), data source, account access, ordering, and session; register it so a
-  strategy's `config.venue` resolves to it. The trader builds one per declared
-  id.
-- **Per-venue data source** — attach any `DataSourceProtocol` to the venue;
-  the strategy's `fetch` reads bars from `venue.data_source`.
+  ledger), account access, ordering, and session; register it so a strategy's
+  `config.venue` resolves to it. The trader builds one per declared id.
+- **New live data backend** — the trader builds one handler per venue id and
+  injects it onto each strategy; swap it for a concrete handler with `feed` and
+  `get_data` and the strategy's `fetch` keeps working unchanged.
 - **Custom schedule** — a venue's `CalendarProtocol.open_close_for(on)` is the
   per-venue session gate (`StrategyBase._session_allows`); a strategy author
   owns finer cadence inside `fetch`.

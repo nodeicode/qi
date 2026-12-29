@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the live trader as a thin venue orchestrator: it resolves each declared strategy to a venue (which itself owns broker auth, data sourcing, the portfolio, ordering, and its session) and runs the shared decision engine through that venue, so a strategy's live execution is a truthful preview of its backtest across any number of venues and handlers.
+Defines the live trader as a thin venue orchestrator: it resolves each declared strategy to a venue (which itself owns broker auth, the account, ordering, and its session), injects the concrete data handler that strategy reads, and runs the shared decision engine through that venue, so a strategy's live execution is a truthful preview of its backtest across any number of venues and handlers.
 
 ## Requirements
 
@@ -20,19 +20,24 @@ The live trader MUST resolve every declared strategy to a venue by the venue id 
 - **WHEN** the trader is constructed and runs a tick
 - **THEN** each strategy is dispatched through its own venue and neither is rejected for a conflicting declaration
 
-### Requirement: Live trader addresses broker/data/account concerns through the venue
+### Requirement: The trader injects each strategy's handler and addresses broker concerns through the venue
 
-The live trader MUST obtain broker clients, served data, order placement, the portfolio, and the session for a strategy exclusively through that strategy's venue. It MUST NOT hold a broker object, a global data handler, a separate portfolio, or a duplicate session tracker; per-venue data sourcing and account state happen inside the venue.
+The live trader MUST build one broker-backed data handler per venue id and inject it onto every strategy that venue serves, so each strategy owns the handler it reads in `fetch`. The trader MUST obtain broker clients, order placement, the account, and the session for a strategy exclusively through that strategy's venue, and it MUST NOT hold a broker object, a shared portfolio, or a duplicate session tracker. A venue MUST NOT serve data: data sourcing lives in the handler the trader builds and injects.
 
-#### Scenario: Data sourcing and account live behind the venue
+#### Scenario: Every strategy is handed its handler
+- **GIVEN** a trader booting a book of strategies
+- **WHEN** the runs start
+- **THEN** each strategy's `data` attribute is the broker-backed handler for its venue id, and its `fetch` reads that handler
+
+#### Scenario: A config update binds the new handler
+- **GIVEN** a running trader whose config adds a strategy
+- **WHEN** the update is applied
+- **THEN** the new instance is bound to its venue's handler before its run starts, so no strategy runs without a source
+
+#### Scenario: Account and session live behind the venue
 - **GIVEN** a strategy bound to a venue
-- **WHEN** the trader warms up, serves bars, evaluates the session, or persists account state
-- **THEN** every one of those reads goes through the venue (its data source, portfolio, and session), never through trader-held singletons
-
-#### Scenario: Multiple data sources are per-venue
-- **GIVEN** a configuration selecting a distinct data source per venue
-- **WHEN** both venues have active strategies
-- **THEN** each strategy's bars are served by its own venue's data source
+- **WHEN** the pipeline reads its account or evaluates its session
+- **THEN** both reads go through the venue, never through trader-held singletons
 
 ### Requirement: Live trader gates the tick on the venue session
 
@@ -95,36 +100,42 @@ The live trader module MUST place framework imports at module level; a function-
 - **WHEN** the module is inspected
 - **THEN** the import is inline and carries a comment naming the deferred dependency
 
-### Requirement: One worker thread per strategy runs strategy.run
+### Requirement: One shared loop runs one task per strategy
 
-The trader MUST supervise one `asyncio.run(strategy.run(venue, stop=...))` per
-strategy in its own daemon worker thread — the strategy's own `fetch` loop
-drives its cadence; there is no shared engine tick. Because a live `fetch`
-delivers the bars it can serve and returns when caught up (it MUST NOT replay
-the served history or block waiting for the next bar), the worker MUST
-re-invoke `run` until the stop event is set, with a bounded wait between passes
-so a caught-up tail cannot spin. A live `fetch` MUST start at the newest closed
-bar on a fresh boot and at a strategy-held watermark afterwards, so each pass
-picks up only newly closed bars and never decides the same bar twice. The
-supervisor loop only polls the config backend and sleeps; a worker that dies
-MUST log loudly and is not silently restarted.
+The trader MUST run every strategy's `run(venue, stop=...)` as one task on a
+single process-wide asyncio loop served by one daemon thread, awaited exactly
+once. A live run awaits the frame its handler delivers, so a waiting run MUST
+cost no thread and MUST NOT be polled, ticked, or restarted: there is no shared
+heartbeat and no engine clock on the strategy path. A run that ends on its own
+— its source stopped delivering, or the strategy raised — MUST be logged
+loudly and left finished, never silently restarted, so the monitor plane sees a
+stopped strategy rather than a revived one. Stopping MUST set each run's stop
+event and wait (bounded) for its task to end before the loop goes away.
+
+The supervisor's own loop is the config plane: its only periodic act is
+polling the runtime-config backend, and an adopted change is applied on the
+strategy loop so the book can never mutate in the middle of a decision.
 
 A venue id that cannot be constructed as a live venue MUST fail at boot with an
 actionable message naming the fix, never a bare constructor error.
 
-#### Scenario: Strategies drive themselves
+#### Scenario: Strategies drive themselves on one loop
 - **GIVEN** a trader with two strategies
 - **WHEN** it starts
-- **THEN** one worker thread per strategy runs `strategy.run(venue,
-  stop=...)`, re-invoking it until stopped, and stopping the trader sets each
-  worker's stop event and joins it
+- **THEN** each strategy's `run(venue, stop=...)` is one task on the shared
+  loop, awaited once, and stopping the trader sets each run's stop event and
+  waits for its task to end
 
-#### Scenario: A live pass delivers only newly closed bars
-- **GIVEN** a live data source holding a long bar history
-- **WHEN** the strategy's `fetch` runs for the first time and again after a new
-  bar closes
-- **THEN** the first pass starts at the newest closed bar (not the history) and
-  the second pass delivers only bars past the watermark
+#### Scenario: A waiting run holds no thread
+- **GIVEN** a live run awaiting its handler's next frame
+- **WHEN** the process's threads are inspected
+- **THEN** the run occupies no thread of its own — the loop's single thread
+  serves the whole book
+
+#### Scenario: A run that ends by itself is reported, not restarted
+- **GIVEN** a strategy run whose source stopped delivering for good
+- **WHEN** the run's task completes
+- **THEN** the trader logs it loudly and starts no replacement run
 
 #### Scenario: A non-live venue id fails with an actionable message
 - **GIVEN** a strategy config declaring a venue id that is not a live venue
@@ -135,8 +146,8 @@ actionable message naming the fix, never a bare constructor error.
 ### Requirement: No supervisor heartbeat or supervisor telemetry
 
 The supervisor MUST emit no heartbeat and no telemetry of its own; each
-strategy's worker rows (spans + decision records) carry the monitor plane's
-view. The supervisor loop is a config poll and a sleep, nothing more.
+strategy run's rows (spans + decision records) carry the monitor plane's view.
+The supervisor loop is a config poll and an idle wait, nothing more.
 
 #### Scenario: The supervisor loop stays quiet
 - **GIVEN** a running supervisor with monitoring enabled

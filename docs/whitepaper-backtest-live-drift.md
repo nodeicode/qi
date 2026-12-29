@@ -64,9 +64,11 @@ Two invariants make this sound rather than cosmetic:
   decision bar (factor 1.0 after the last corporate action), the strategy sees
   the same price in backtest and live — no lookahead from unadjusted history, and
   no "different data" excuse for divergence.
-- **Bar-driven scheduling.** Both worlds are driven by bars, not by ad-hoc
-  clocks or intra-signal fetches. A bar is a bar whether it comes from history
-  or the feed, so the decision cadence is identical by construction.
+- **Event-driven delivery.** Both worlds decide when a settled bar is
+  delivered — by a replayed series in backtest, by the live stream in
+  production — not on ad-hoc clocks or intra-body reads. A bar is a bar whether
+  it comes from history or the feed, so the decision cadence is identical by
+  construction.
 
 ## 3. Enforcing trust at runtime: the sidecar
 

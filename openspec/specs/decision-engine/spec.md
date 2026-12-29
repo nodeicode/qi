@@ -5,7 +5,8 @@
 The shared, deterministic decision pipeline: backtest and live execute the
 same `StrategyBase.run` over the same decisions, so research-to-live parity is
 structural, not duplicated. The pipeline is the one place Qi is opinionated;
-everything else is replaceable via protocols and the venue seam.
+everything else is replaceable behind the venue seam and the handler the host
+injects onto the strategy.
 
 ## Requirements
 
@@ -78,14 +79,16 @@ generator) + `decide` (the author body) + `run` (dispatch) are the whole path.
 `run` consumes `fetch` serially and per frame: session gate, venue portfolio
 snapshot, author body, typed-`Order` submission to the venue's execution
 client, deterministic record. Backtest and live MUST invoke the same `run`
-over the same frame stream; the venue is the only divergence.
+over the same frame stream; the environment (the injected handler and the
+venue's execution client) is the only divergence.
 
 #### Scenario: Backtest and live drive the same function
 - **GIVEN** a backtest run and a live run of the same strategy
 - **WHEN** each delivered frame is processed
 - **THEN** both invoke the same `StrategyBase.run` path over the same frame
   shape, and any divergence between simulated and live outcomes is
-  attributable only to the venue
+  attributable only to the environment (the injected handler's series and the
+  venue's fills)
 
 #### Scenario: Deterministic rerun
 - **GIVEN** the same strategy, config, and seeded bar timeline
@@ -93,20 +96,30 @@ over the same frame stream; the venue is the only divergence.
 - **THEN** the recorded decision records (entries, exits, sizes, orders) are
   identical
 
-### Requirement: Bar-driven scheduling
+### Requirement: Event-driven delivery
 
-The strategy's `fetch` MUST walk closed bars served through the venue and
-yield one `Delivered` frame per decision; uneven or non-calendar cadences are
-loop conditions in `fetch`, not config maps. Producers own timing: no ad-hoc
-clocks and no intra-`fetch` data fetches beyond lookback windows. The venue
-session calendar bounds the run via `_session_allows` (daily-or-longer
-cadences bypass the gate).
+A strategy's `fetch` MUST await the `feed` of the handler it was given and
+yield one `Delivered` frame per item the handler delivers. The handler owns
+waiting: it hands over a frame when a bar settles (live) or when it replays
+one from the series it holds (backtest). Nothing on the consumer path may
+poll, sleep, or read a clock to discover that a bar closed; a `fetch` that
+wants an uneven or non-calendar cadence expresses that as a loop condition
+over the delivered items, not as a config map or a timer. The venue session
+calendar bounds the run via `_session_allows` (daily-or-longer cadences
+bypass the gate).
 
-#### Scenario: Manage-only bar skips signal work
-- **GIVEN** a frame with no newly closed bar for the signal cadence
-- **WHEN** `fetch` decides the frame
-- **THEN** the author body's manage pass (evaluating portfolio positions) may
-  run without signal work or signal fetches
+#### Scenario: Frames arrive by delivery, not by polling
+- **GIVEN** a strategy whose `fetch` awaits its handler's feed
+- **WHEN** the handler settles a bar
+- **THEN** the awaited item resolves and `fetch` yields one `Delivered` frame,
+  with no clock read or sleep in the `fetch` body
+
+#### Scenario: An empty frame still dispatches
+- **GIVEN** a delivered item whose frame is empty (the event precedes every bar
+  the handler holds)
+- **WHEN** `fetch` yields it
+- **THEN** the author body runs on the empty payload rather than the frame
+  being skipped or the run stalling
 
 #### Scenario: Closed session gates the run
 - **GIVEN** a frame outside the venue's session calendar
@@ -122,10 +135,11 @@ cadences bypass the gate).
 
 ### Requirement: Adjusted-bar invariant
 
-Decision frames MUST be built from adjusted bars only in both environments,
-binding per datatype as datatypes ship on the subscription port. Raw-close
-pricing MUST be confined to backtest-only execution (tradable-space exits)
-and MUST NOT be readable by the author body on the live path.
+Decision frames MUST be built from adjusted bars only in both environments:
+a handler answers the adjusted kind for decisions and a separate raw kind for
+execution pricing. Raw-close pricing MUST be confined to backtest-only
+execution (tradable-space exits) and MUST NOT be readable by the author body
+on the live path.
 
 #### Scenario: Raw close not available to decisions
 GIVEN the live path
@@ -234,7 +248,7 @@ delivered frame and a `read_only()` portfolio and returns `list[Order]`
 never `None`; the injected portfolio is always constructed, never `None`. The
 deleted node Input/Output contract does not exist on this surface.
 
-#### Scenario: Non-advanced subscription yields an empty frame
+#### Scenario: An empty delivered frame is not `None`
 - **GIVEN** a strategy whose `fetch` yields a frame with no new closed bar
 - **WHEN** the author body reads it
 - **THEN** it receives the delivered payload (an empty window when no bar
@@ -287,9 +301,10 @@ The pipeline MUST NOT accept a `Portfolio` as host input. On every frame
 `StrategyBase._portfolio_view` MUST obtain the account view injected to the
 author body from the given venue's account access
 (`venue.reconstruct_portfolio(now)` or `venue.portfolio`, falling back to a
-fresh `Portfolio` seeded with the config's `INITIAL_CAPITAL`) and serve data
-through `venue.data_source`. A host MUST be able to run a strategy for a venue
-that owns both account access and a data source without injecting either.
+fresh `Portfolio` seeded with the config's `INITIAL_CAPITAL`). The pipeline
+MUST NOT hold, fetch, or serve data: the strategy reads the handler the host
+injected onto it. A host MUST be able to run a strategy for a venue that owns
+account access without also handing the pipeline an account.
 
 #### Scenario: Author body account comes from the venue
 - **GIVEN** a strategy driven through a venue that owns account access
@@ -297,10 +312,11 @@ that owns both account access and a data source without injecting either.
 - **THEN** the author body receives a `read_only()` view of the venue-derived
   `Portfolio`, and no portfolio was passed to the strategy
 
-#### Scenario: Data is served from the venue
-- **GIVEN** a strategy whose venue owns a data source
-- **WHEN** `fetch` reads a window through the venue
-- **THEN** bars come from the venue's data source
+#### Scenario: Data is served by the injected handler, not the pipeline
+- **GIVEN** a strategy whose host injected a handler and a venue
+- **WHEN** `fetch` awaits that handler's feed
+- **THEN** bars come from the handler the strategy holds, and the pipeline
+  itself holds and reads no data
 
 #### Scenario: Backtest parity is preserved
 - **GIVEN** a backtest venue whose account access is its simulation ledger
@@ -329,6 +345,33 @@ frame payload (no feed identity).
   `BaseStrategyConfig` and a registered venue id
 - **WHEN** it is constructed
 - **THEN** construction succeeds and `run(venue)` drives the pipeline
+
+### Requirement: The run owns cancellation
+
+`run(venue, stop=...)` MUST own cancellation: with a stop event, every awaited
+next frame MUST be raced against that event, so a feed blocked on a bar that
+never settles ends as soon as the caller stops. The stop MUST win by
+cancelling the pending frame wait and then closing the generator, so the
+author's `finally` cleanup and the handler's own teardown run before the run
+returns, no task is left pending, and the run returns the records collected so
+far. Without a stop event the frames MUST be awaited plainly, and an exhausted
+source MUST end the run normally.
+
+#### Scenario: A blocked feed ends on stop
+- **GIVEN** a strategy feed blocked awaiting a bar that never settles
+- **WHEN** its stop event is set
+- **THEN** the pending frame wait is cancelled, the generator is closed, its
+  `finally` runs, and the run returns the records collected so far
+
+#### Scenario: A finished run leaves nothing pending
+- **GIVEN** a run that completed or was stopped
+- **WHEN** the event loop inspects its tasks
+- **THEN** no task or callback from the run is left pending
+
+#### Scenario: No stop event means plain awaits
+- **GIVEN** a run started without a stop event
+- **WHEN** its source is exhausted
+- **THEN** the run ends normally and returns every record it produced
 
 ### Requirement: Per-frame dispatch order
 

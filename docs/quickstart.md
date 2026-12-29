@@ -60,9 +60,13 @@ PY
 ```
 
 You get a deterministic result on any machine (synthetic bars, same inputs →
-same trades/metrics). Drop `data_handler=SyntheticDataHandler()` for a real venue
-and `Backtester` runs the same pipeline against live bars — only the venue's
-execution seam changes (see `docs/deployment.md`).
+same trades/metrics). This synthetic series is daily, while the reference
+strategy decides on 1h bars, so every delivered frame falls outside the equity
+session and its trade log is empty — a daily-cadence strategy does trade the
+same series (`docs/extensibility.md` §1). Swap in your own handler with
+`data_handler=…` and `Backtester` runs the same pipeline against your bars; only
+the injected handler and the venue's execution seam change (see
+`docs/extensibility.md`).
 
 ## 3. Paper dry-run (zero-AWS dev mode)
 
@@ -98,9 +102,9 @@ print("paper dry-run complete; exiting cleanly")
 PY
 ```
 
-The full paper/live trader turns this poller into a run loop — see
-`docs/deployment.md` for the runnable `UnifiedTrader` snippet (a script or
-systemd unit).
+The full paper/live trader turns this poller into a supervisor that starts each
+strategy's run as a task on one shared event loop — see `docs/deployment.md` for
+the runnable `UnifiedTrader` snippet (a script or systemd unit).
 
 ## 4. Verify the full suite (optional)
 

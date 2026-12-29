@@ -6,14 +6,14 @@ next*, the intended direction across releases. It is not a promise or a
 schedule — it records direction so agents and contributors can tell "in
 scope for later" from "out of scope, deliberately."
 
-## Current focus: the strategy-as-dataflow surface
+## Current focus: the strategy-as-event-stream surface
 
-Qi is re-orienting its strategy-authoring surface from "a passive protocol the
-engine drives through a fixed 3-method pipeline" toward "**an author-owned body
-that ingests typed data + portfolio/account state and produces typed Orders to
-a venue**." The engine stops owning decisions and becomes the determinism /
-replay / parity harness. This is being shaped in the active change
-`strategy-dataflow` and is the foundation everything below builds on.
+The strategy-authoring surface is shipped: **an author-owned body that ingests
+frames its data handler delivers plus portfolio/account state, and produces
+typed Orders to a venue**. The engine owns no decisions; it is the determinism /
+replay / parity harness. A strategy's `fetch` awaits its handler's `feed` (one
+decision frame per settled bar) and the run owns cancellation. Everything below
+builds on that shape.
 
 ## Long-term goals
 
@@ -22,19 +22,20 @@ replay / parity harness. This is being shaped in the active change
 Support every data *type* Nautilus Trader does, on a schedule that keeps Qi
 boring and truthful while it broadens:
 
-- **[in progress] Bars first.** The dataflow surface ships bars-only
-  (`bars@interval`), matching today's OHLCV reality, so the new strategy shape
+- **[in progress] Bars first.** The shipped handlers serve bars only
+  (`bars` / `raw_bars`), matching today's OHLCV reality, so the strategy shape
   and venue-order seam land without a data-breadth dependency.
 - **Ticks / trades** next — quote/trade streams for the same instruments.
-- **Order-book (L1 → L2)** — top-of-book and depth/delta subscriptions for
+- **Order-book (L1 → L2)** — top-of-book and depth/delta frames for
   quote-driven and market-making strategies.
 - **Multi-asset / derived markets** — an underlier plus its option chain, a
   future's front/back monthly contracts, options-on-futures; one strategy
   acting across several instruments.
 
-Each step is a *data-port* widening, not a strategy-surface change: strategies
-declare subscriptions, the cross-strategy data port decides how to fulfill them
-in backtest (replay) and live (stream).
+Each step is a handler widening, not a strategy-surface change: a handler
+offers one more `kind`, its `feed` delivers one more frame shape, and a
+strategy reads it from the handler its host injected — replaying that same
+series in backtest and streaming it live.
 
 ### 2. Re-derive and re-document the correctness story
 
@@ -70,14 +71,14 @@ official deployment"; each is a documented starting point.
 
 Concrete, scoped work deferred out of the P0/P1 lean-engine hygiene PR. Each is
 self-contained and keeps the invariants (one pipeline, adjusted bars,
-bar-driven scheduling, determinism, import layering) intact. Tracked here so
+event-driven delivery, determinism, import layering) intact. Tracked here so
 nothing dangles; open a small issue or change per item when picked up.
 
 1. **Split the data primitive.** `AlpacaDataHandler` (≈1200 LOC) is a monolith:
    broker TradingClients, REST + Databento fetch, the MemBars fast path, the
    Arrow cache facade, ws-stream lifecycle, and options reference data. Extract
    into `providers/` (Alpaca REST, Databento), a `mem/` fast path, and a thin
-   handler, keeping the `get_data(subscription)` seam and canonical
+   handler, keeping the `feed` / `get_data` surfaces and the canonical
    `BARS_COLUMNS` shape identical. Golden/determinism + live tests gate it.
 2. **Extract `get_historical_data`'s nested paths.** The MemBars / gap-repair /
    full-fetch branches deserve dedicated `_serve_from_mem` / `_repair_gaps` /
@@ -96,14 +97,13 @@ nothing dangles; open a small issue or change per item when picked up.
    unparseable cadence; unify the intraday interval tables and raise instead of
    assuming a default.
 6. **Sector-rebalance recipe: read-only turnover / trade-history / tax-lot
-   context on `Portfolio`.** The ingest surface (`DataAdapter` → `events.data`)
-   and multi-position views already exist; `decide` still lacks turnover, trade
-   history, and tax-lot context. Requires a real fill ledger (closed positions
-   zero their exit/price facts today). A *concept*, not a new primitive.
+   context on `Portfolio`.** The delivered frame and the multi-position views
+   already exist; `decide` still lacks turnover, trade history, and tax-lot
+   context. Requires a real fill ledger (closed positions zero their
+   exit/price facts today). A *concept*, not a new primitive.
 
-Small hygiene nits also left for a P2 pass: single `BUFFER_MAXLEN` constant,
-`PipelineNodes.by_name` as a module constant, and module docstrings for
-`base_backtest.py` / `backtest/utils.py` / `market_schedule.py`.
+Small hygiene nits also left for a P2 pass: single `BUFFER_MAXLEN` constant and
+module docstrings for `base_backtest.py` / `backtest/utils.py`.
 
 ## Cross-cutting constraints
 

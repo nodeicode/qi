@@ -26,10 +26,11 @@ THEN the round-tripped order equals the original, and the venue/portfolio seams 
 
 The driver (backtester on the backtest root; trader on the live root) MUST
 resolve `config.venue` (a registered venue id) to a `Venue` instance wired
-with its `data_source` and `execution_client` (`quant/venue/base.py` +
+with its `execution_client` and its account access (`quant/venue/base.py` +
 `quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`.
 Backtest resolves the backtest venue (deterministic fills); live resolves the
-registered live venue (broker-bound). An unknown venue id MUST fail
+registered live venue (broker-bound). The venue serves no data: the driver
+injects the data handler the strategy reads. An unknown venue id MUST fail
 construction loudly.
 
 #### Scenario: Backtest resolves the backtest venue
@@ -49,7 +50,7 @@ construction loudly.
 - **WHEN** the driver resolves it
 - **THEN** construction fails loudly with the available venue ids
 
-### Requirement: Executor protocol contract
+### Requirement: Execution-client contract
 
 Orders MUST flow through the venue's execution client: `StrategyBase._submit`
 routes every returned typed `Order` to `venue.execution_client.submit(order,
@@ -64,7 +65,7 @@ seam; the pipeline is decoupled from broker APIs.
 - **GIVEN** a strategy run through a venue
 - **WHEN** orders are submitted
 - **THEN** the pipeline only ever talks to `venue.execution_client` — no
-  broker SDK type or executor object is injected separately
+  broker SDK type is held by the pipeline
 
 #### Scenario: Both environments implement the protocol
 - **GIVEN** a backtest execution client and a live execution client
@@ -211,7 +212,8 @@ filled per venue+asset: one fill per instrument (per-leg style), or one fill
 on a synthetic key at a net price (collapse style), with the same style applied
 in backtest and live. Fills may carry venue-defined addon_data; the choice MUST
 NOT require portfolio or engine changes. A venue that introduces a synthetic
-key MUST resolve its price lookups through its own data source.
+key MUST resolve its price lookups through a concrete data handler; a venue
+itself holds no data.
 
 #### Scenario: Both fill styles settle in the common ledger
 GIVEN a composite order filled per-leg and the same order collapsed to one
@@ -226,8 +228,8 @@ WHEN each reports fills for the same composite order
 THEN both report the same fill style (per-leg or collapsed), differing only in
 fill prices
 
-#### Scenario: Synthetic keys price through the venue's data source
+#### Scenario: Synthetic keys price through an injected handler
 GIVEN a venue that collapsed an order onto a synthetic key
 WHEN the portfolio prices that position from the pricing source
-THEN the venue's data source resolves a mark for the synthetic key, and the
+THEN the injected data handler resolves a mark for the synthetic key, and the
 position is priced rather than silently skipped

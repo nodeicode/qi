@@ -3,8 +3,9 @@
 Live configuration is a **passive, version-checked poll** with pluggable
 backends. Local env/file are the defaults so the SDK runs with zero AWS; SSM
 Parameter Store is an opt-in prod backend (`quant[ssm]` extra, resolved lazily
-so `import quant.config` never touches boto3). Config applies synchronously
-between ticks — no restarts, no threads in the hot path.
+so `import quant.config` never touches boto3). An adopted config is applied on
+the strategy loop between decisions — no restarts, and no config work on the
+decision path.
 
 ## Invariants (do not break without discussion)
 
@@ -35,6 +36,11 @@ between ticks — no restarts, no threads in the hot path.
 | `quant/src/quant/config/sync.py` | `ConfigSync` — the generic version/validate/apply shell |
 | `quant/src/quant/config/ssm.py` | `SSMConfigSource` — prod backend (`quant[ssm]`), lazy import |
 | `quant/src/quant/config/_registry.py` | `register_source` / `config_source_by_name` (built-ins `file`, `env`; `ssm` lazy) |
+
+The live trader owns the only periodic act in the process: it polls this
+backend on the config plane, and an adopted payload is handed to the strategy
+loop, where it is applied between a strategy's decisions. Strategies never see
+a config tick.
 
 ## Quickstart — local-first config offline
 

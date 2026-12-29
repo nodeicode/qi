@@ -12,9 +12,8 @@ so it cannot silently rot as the codebase grows.
 ### Requirement: Live layer imports only public quant surfaces
 
 The live layer (`python/`) MUST import `quant` only through public homes
-(`quant.utils.*`, `quant.core.protocols` for protocol re-exports, and
-`quant.core.strategy` / `quant.core` for `StrategyBase` — the one strategy
-base) and MUST NOT import `quant.backtest`, `quant.strategies`,
+(`quant.utils.*`, and `quant.core` / `quant.core.strategy` for the one
+strategy base and its frame type) and MUST NOT import `quant.backtest`, `quant.strategies`,
 `quant.core._utils`, `quant.data._times`, or any other `quant/*/_*.py` private
 module. The `python/` lint configuration MUST ban these modules at the AST
 level (ruff `TID251` `banned-api`). There is no `quant.core.engine` anymore —
@@ -60,26 +59,26 @@ imports from `quant/core/`); the dependency edge runs strictly
   library, never from `quant.core.*`, keeping the utils → core dependency edge
   at zero
 
-### Requirement: Protocol definitions have a single home
+### Requirement: Shared types have a single home
 
-The shared protocol types MUST be defined once: `DataHandlerProtocol` is the
-venue's `DataSourceProtocol` (defined in `quant/venue/base.py`) re-exported as
-`DataHandlerProtocol` from `quant/core/protocols.py`; `PositionDict` is
-defined in `quant/utils/positions.py` and re-exported there. The deleted
+Every shared type MUST be defined once and re-exported from its public home.
+`PositionDict` is defined in `quant/utils/positions.py` and re-exported from
+`quant.core`; the strategy surface (`StrategyBase`, `Delivered`) is defined in
+`quant/core/strategy.py` and re-exported from `quant.core`. There is no shared
+data-type module and no protocol re-export module: each data handler is
+concrete, and a strategy calls the handler its host injected. The deleted
 engine-era types (`TradingEngine`, `StrategyProtocol`, `ExecutorProtocol`) have
-no home. The live layer MUST import these types from `quant.core.protocols`
-(or their defining modules), never from a `quant.core.engine` module that no
+no home, and nothing may be imported from a `quant.core.engine` module that no
 longer exists.
 
-#### Scenario: Live layer imports a protocol type
-- **WHEN** `python/trader.py` or `python/protocols.py` imports
-  `DataHandlerProtocol` or `PositionDict`
-- **THEN** the import statement reads `from quant.core.protocols import ...`,
-  and any `from quant.core.engine import ...` fails lint because the module is
-  gone
+#### Scenario: Live layer imports a shared type
+- **WHEN** `quant/live/` code imports `PositionDict`, `StrategyBase`, or
+  `Delivered`
+- **THEN** the import reads `from quant.core import ...`, and any
+  `from quant.core.engine import ...` fails lint because the module is gone
 
 #### Scenario: Runtime re-export from the engine is impossible
-- **WHEN** code tries to import a protocol type from `quant.core.engine`
+- **WHEN** code tries to import a type from `quant.core.engine`
 - **THEN** the import fails — the engine module was deleted with the
   strategy-driven rewrite; types live in their single homes above
 
@@ -97,8 +96,7 @@ via ruff `TID251` `banned-api`. Per-file `TID251` exemptions MUST be limited
 to `src/quant/backtest/**`, `src/quant/strategies/**`, and `tests/**`, keeping
 the bans active by default in `core`, `utils`, `data`, and any new package.
 `quant.core.engine` no longer exists, so nothing is (or may be) re-exported
-from it; protocol types are imported from `quant.core.protocols` or their
-defining modules.
+from it; shared types are imported from their single defining modules.
 
 #### Scenario: Core imports the simulator
 - **WHEN** a module under `src/quant/core/` adds `import quant.backtest`
@@ -114,8 +112,8 @@ defining modules.
 - **WHEN** `quant` code tries to import a protocol type from
   `quant.core.engine`
 - **THEN** the import fails — the engine module was deleted — and the type is
-  imported from `quant.core.protocols` or its defining module
-  (`quant.utils.positions` / `quant.venue.base`)
+  imported from its single defining module (`quant.utils.positions` /
+  `quant.core.strategy`)
 
 ### Requirement: quant.core._utils stays private to core
 

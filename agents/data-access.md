@@ -1,114 +1,131 @@
-# Data access — `quant.data` + `DataSourceProtocol` (spec `data-access`)
+# Data access — `quant.data` (spec `data-access`)
 
-Data is the primitive every strategy touches regardless of venue or asset. The
-SDK exposes **one** protocol — `DataSourceProtocol.get_data(subscription,
-start, end, ...) -> DataFrame` — fulfilled by the live handler (REST +
-persistent cache + in-memory fast path), the backtest handler (windowed views
-of pre-loaded frames), and the offline synthetic handler (generated bars), so
-decisions read **identical-shaped bars** in research, backtest, and live.
-`DataSourceProtocol` lives in `quant.venue.base` (the venue owns its data
-source); it is re-exported as `DataHandlerProtocol` in `quant.core.protocols`.
-Any handler that implements it drops into a venue and an engine unchanged.
+Data is the primitive every strategy touches regardless of venue or asset. There
+is **no shared data protocol**: each handler is a concrete source, and a
+strategy calls whatever the handler its host injected offers. The shipped
+handlers — the live `AlpacaDataHandler` (live bar stream + persistent cache +
+in-memory store), the backtest `BacktestDataHandler` (a replay over the run
+window), and the offline `SyntheticDataHandler` — all offer the same two
+surfaces over their own series:
 
-A request is a typed `Subscription(instrument, datatype, cadence)` (defined in
-`quant.data.subscription` alongside `Datatype`, `BARS_COLUMNS`, and
-`normalize_bars_frame`), not a bare ticker — so the handler returns bars for a
-specific instrument at a specific cadence with the canonical OHLCV shape.
-The ticker-based REST method `get_historical_data` (argued by ``ticker``,
-``start``, ``end``, ``interval``) lives **only** on `AlpacaDataHandler` as its
-own broker method (and its subscription form `get_data` routes into it); it is
-never the protocol/engine seam.
+- **`feed(instrument, kind, cadence, *, lookback=None, since=None)`** — the
+  decision read: an async iterator of `(frame, stamp)` pairs, one per settled
+  bar, ascending. `stamp` is the settled bar's open stamp (the event's decision
+  instant), and `frame` is the handler's closed slice of
+  `[closed - lookback, closed]`, so the frame's right edge trails the stamp by
+  the closed-bar rule.
+- **`get_data(instrument, kind, cadence, start, end, *, use_cache=True)`** —
+  the research read: a pull of the bars that exist in a window (the
+  backtester's loader, the equity curve, a benchmark).
+
+Data lives in this leaf. A **venue never holds or serves data** — it is
+identity, session, account, and execution only.
 
 ## Invariants (do not break without discussion)
 
-1. **One shape for live, backtest, and offline.** Same `Subscription` and
-   `[start, end]` range → every handler returns frames carrying the same column
-   names (`BARS_COLUMNS`, enforced by `normalize_bars_frame`: required columns
-   first in canonical order, any extra column the feed publishes kept after
-   them) and the same timestamp normalization (tz-naive UTC). A handler for an
-   instrument with no corporate-action adjustments accepts and ignores the
-   `adjustment` argument.
-2. **Adjusted bars are the decision surface.** Signals run on adjusted bars
-   only; `Raw_Close` is backtest-only execution, never readable on the live
-   decision path.
-3. **Only fully-settled bars are served.** The live in-memory store appends a
-   bucket only when all its minutes have arrived — a partially formed bar is
-   never visible to a read. Reads never get a bar newer than the live stream
-   has closed; the backtest handler likewise trims still-forming bars at
-   `end`.
-4. **Answers come from memory when covered, else cache/REST with a log.** A
-   request covered by a seeded buffer or the in-memory store is answered
-   without disk or network; a miss falls back to cache/REST and logs the miss.
-5. **Persistent cache is byte-stable.** Fetched history is cached to disk per
-   (ticker/interval/adjustment); `use_cache=True` serves cached windows without
-   re-fetching and the cached frame equals the one a fetch would return.
-6. **Cache root is machine-level, never repo-local.** The cache lives at one
+1. **No shared data interface.** There is no data protocol, no declared
+   subscription type, and no `stream`/`Bar`/`Datatype` abstraction shared
+   across handlers. `self.data` on a strategy is typed `Any` on purpose: the
+   strategy and its host agree on a concrete handler, not on a protocol.
+2. **One shape across live, backtest, and offline.** The same
+   `(instrument, kind, cadence)` read returns frames carrying the canonical
+   bar columns (`BARS_COLUMNS`, enforced by `validate_bars`) and the canonical
+   naive-UTC index, in every handler.
+3. **Adjusted bars are the decision surface.** `kind="bars"` is the adjusted
+   series decisions run on; `kind="raw_bars"` is the unadjusted series
+   backtest execution prices from. `Raw_Close` is never readable on the live
+   decision path. A handler asked for a kind it cannot answer raises.
+4. **Only fully settled bars are served.** The live in-memory store appends a
+   bucket only when all its minutes have arrived, so a partially formed bar is
+   never visible; a bounded read stops at the last bar closed as of its end
+   bound; the replay handlers apply the same closed-bar rule, so a fed frame
+   and a pulled frame cannot disagree about which bars had closed.
+5. **Waiting is the handler's job.** The live feed hands a frame over when its
+   aggregator settles a bucket; the replay feeds hand over bars they already
+   hold. Nothing on the consumer path sleeps, polls a clock, or re-reads the
+   store to discover that a bar closed.
+6. **Answers come from memory when covered, else cache/REST with a log.** A
+   read covered by a seeded store or resident frame is answered without disk
+   or network; a miss falls back to cache/REST and logs the miss.
+7. **Persistent cache is byte-stable.** Fetched history is cached to disk keyed
+   by provider, symbol, cadence, and adjustment space; `use_cache=True` serves
+   cached windows without re-fetching and the cached frame equals the one a
+   fetch would return.
+8. **Cache root is machine-level, never repo-local.** The cache lives at one
    user-writable root shared by all checkouts: `QI_CACHE_DIR` if set, else
-   `~/.qi/cache` (POSIX) or `%LOCALAPPDATA%/qi/cache` (Windows). The default is
-   never inside the repository, so worktrees and clones share one populated
-   cache; an explicit `cache_dir` overrides resolution per handler.
+   `~/.qi/cache` (POSIX) or `%LOCALAPPDATA%/qi/cache` (Windows). An explicit
+   `cache_dir` overrides resolution per handler.
 
 ## Where it lives
 
 | Path | Responsibility |
 |---|---|
-| `quant/src/quant/venue/base.py` | `DataSourceProtocol` — the data primitive's contract (`get_data(...)`) |
-| `quant/src/quant/core/protocols.py` | `DataHandlerProtocol` — re-export of `DataSourceProtocol` |
-| `quant/src/quant/data/subscription.py` | `Subscription` / `Datatype` / `BARS_COLUMNS` / `normalize_bars_frame` |
-| `quant/src/quant/data/data_handler.py` | `AlpacaDataHandler` — live handler: REST (`get_historical_data`) + persistent cache + MemBars fast path |
-| `quant/src/quant/backtest/backtest_data_handler.py` | `BacktestDataHandler` — windowed views of pre-loaded frames |
-| `quant/src/quant/data/synthetic_data_handler.py` | `SyntheticDataHandler` — deterministic offline bars (no network/keys) |
+| `quant/src/quant/data/data_handler.py` | `AlpacaDataHandler` — live handler: `feed` off the settled bar stream, `get_data` into REST + cache + in-memory store |
+| `quant/src/quant/backtest/backtest_data_handler.py` | `BacktestDataHandler` — replay of a lazily loaded resident frame (`feed` and `get_data`) |
+| `quant/src/quant/data/synthetic_data_handler.py` | `SyntheticDataHandler` — deterministic offline bars (no network, no keys) |
+| `quant/src/quant/data/_frames.py` | `replay_frames` / `closed_window` — the one replay rule both offline feeds share |
+| `quant/src/quant/data/_registry.py` | `get_datasource` / `register_datasource` / `find_sources` (built-ins `alpaca`, `backtest`) |
 | `quant/src/quant/data/_times.py` | canonical tz-naive UTC timestamp normalization |
+| `quant/src/quant/data/cache/` | persistent disk cache behind the live handler |
 
 ## Quickstart — the data primitive offline
 
 ```python
+import asyncio
+
 import pandas as pd
 
-from quant.data import Datatype, Subscription, SyntheticDataHandler
+from quant.backtest.backtest_data_handler import BacktestDataHandler
+from quant.data import SyntheticDataHandler
 from quant.instruments import EquityInstrument
-from quant.venue import BacktestVenue
-from quant.venue.base import DataSourceProtocol
 
-# A typed subscription the handlers all fulfill: (instrument, datatype, cadence).
-instrument = EquityInstrument(symbol="SPY", venue="backtest",
-                              price_precision=2, lot_size=1)
-sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
+instrument = EquityInstrument(symbol="SPY", venue="backtest")
 
-# Any object implementing the protocol is a data source. SyntheticDataHandler is
-# the offline, keyless example (deterministic generated bars).
+# A research read: the bars that exist in a window (no network, no keys).
 source = SyntheticDataHandler()
-assert isinstance(source, DataSourceProtocol)   # runtime-checkable
+df = source.get_data(instrument, "bars", "1d", "2024-01-02", "2024-01-10")
+print(df.columns.tolist())      # Open/High/Low/Close/Volume
+print(len(df))
 
-# A venue owns its data source; the engine reads bars through the same object.
-venue = BacktestVenue(data_source=source)
-df = venue.data_source.get_data(sub, "2024-01-02", "2024-03-29")
-print(df.columns.tolist())          # Open/High/Low/Close/Volume
-print(df.Close.iloc[-1])            # last synthetic close
+# A decision feed: one (frame, stamp) item per settled bar, ascending. The
+# frame ends at the last bar closed as of the bar's open stamp, so its right
+# edge trails the stamp.
+idx = pd.date_range("2024-01-02 08:00", periods=6, freq="1h")
+frame = pd.DataFrame(
+    {"Open": 1.0, "High": 2.0, "Low": 0.5, "Close": 1.5, "Volume": 1000.0},
+    index=idx,
+)
+replay = BacktestDataHandler(frames={("SPY", "bars", "1h"): frame})
+
+async def first_items():
+    out = []
+    async for bars, stamp in replay.feed(
+        instrument, "bars", "1h", lookback=pd.Timedelta(hours=2)
+    ):
+        out.append((stamp, len(bars)))
+    return out
+
+print(asyncio.run(first_items()))
+# [(2024-01-02 08:00:00, 0), (2024-01-02 09:00:00, 0),
+#  (2024-01-02 10:00:00, 1), (2024-01-02 11:00:00, 2),
+#  (2024-01-02 12:00:00, 2), (2024-01-02 13:00:00, 2)]
 ```
 
-The same `get_data(subscription, start, end)` call works against
-`AlpacaDataHandler` (live — routes into its REST `get_historical_data` plus
-cache/MemBars) and `BacktestDataHandler` (backtest — `searchsorted` windows over
-pre-loaded frames). `adjustment` is tolerated even for instruments with no
-corporate actions, and the tz-naive-UTC index matches all roots for the same
-subscription/range.
+The same two calls work against `AlpacaDataHandler` (live: `feed` off the
+settled bar stream, `get_data` into REST plus the disk cache and in-memory
+store) and against `BacktestDataHandler` (backtest: `searchsorted` windows over
+a resident frame). `SyntheticDataHandler` is the keyless third.
 
 ## Extension points
 
-- **New data source** (a provider, a local parquet store, an event replay):
-  implement `DataSourceProtocol` (`get_data(subscription, start, end)`) and
-  drop it into a venue / engine. The engine stays deterministic as long as
-  bars are adjusted + bar-driven.
-- **Another live fast path / admission policy** — build on the cache + in-memory
-  store behind the protocol; only the handler changes.
-- **Registration/discovery** — as the sibling of the strategy registry, data
-  sources resolve by name; a `quant.datasources` entry-point group lets an
-  external distribution register one with no SDK change.
-
-## Verify
-
-The quickstart above was validated by executing its code paths (`uv run python -
-<<'PY' ... PY`): the `DataSourceProtocol` runtime check, the venue-owned
-`data_source.get_data(sub, ...)` call, and the column / shape assertions
-matched.
+- **New data backend** (a provider, a local parquet store, an event replay):
+  write a concrete handler with `feed` and `get_data` over your series, then
+  hand it to the run — the backtester takes any handler as its
+  `data_handler`, and the live trader builds the one its venue needs. Declare
+  the `kinds` you answer and raise on a kind you do not.
+- **Register it by name** — `register_datasource("my_backend", factory, offers=...)`
+  with the `(venue, symbol, kind, cadence)` read keys you serve, or publish it
+  under the `quant.datasources` entry-point group, so config can select it by
+  name with no SDK change.
+- **Another live fast path / admission policy** — build on the cache and the
+  in-memory store behind `get_data`; only the handler changes.

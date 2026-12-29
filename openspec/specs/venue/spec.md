@@ -2,23 +2,30 @@
 
 ## Purpose
 
-The venue primitive: one swappable unit that is simultaneously the "broker" and the "market session" a strategy trades through — identity, session/calendar state, market-data source, and execution client. Lean and DX-friendly, inspired by the venue concept in Nautilus Trader, without its framework weight.
+The venue primitive: one swappable unit that is simultaneously the "broker" and the "market session" a strategy trades through — identity, session/calendar state, account access, and execution client. Lean and DX-friendly, inspired by the venue concept in Nautilus Trader, without its framework weight.
 
 ## Requirements
 
 ### Requirement: Venue as a cohesive unit
 
-A venue MUST expose: an identity (`id`), current session/calendar state (open/close/forced-close for the trading date), a market-data source (implementing `DataSourceProtocol`), and an execution client (implementing the execution interface). A strategy/engine MUST address all broker-and-session concerns through its venue object, never scraping them from scattered modules.
+A venue MUST expose exactly four concerns: an identity (`id`), session/calendar state (open/close/forced-close for the trading date), account access (a derived `Portfolio`), and an execution client (implementing the execution interface). A strategy/engine MUST address all broker-and-session concerns through its venue object, never scraping them from scattered modules.
+
+A venue MUST NOT hold, attach, dispatch to, or expose a market-data source. Data is the data leaf's concern: each strategy owns the concrete handler its host injected and calls it from `fetch`.
 
 #### Scenario: One object serves session and broker roles
 GIVEN a strategy bound to a venue
-WHEN it needs open/close times, historical bars, or order submission
-THEN it obtains them from the same venue object via its session, data, and execution surfaces
+WHEN it needs open/close times, its account, or order submission
+THEN it obtains them from the same venue object via its session, account, and execution surfaces
 
 #### Scenario: Venue type swappable
 GIVEN a strategy configured with `AlpacaVenue` (live) and with `BacktestVenue` (simulation)
 WHEN it runs in each environment
 THEN only the venue differs; strategy and decision code are unchanged
+
+#### Scenario: A venue has no data surface
+GIVEN any constructed venue
+WHEN its attributes are inspected
+THEN no data source, data handler, or bar read is reachable from it
 
 ### Requirement: Session/calendar state
 

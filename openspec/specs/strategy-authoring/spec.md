@@ -3,20 +3,20 @@
 ## Purpose
 
 The declarative strategy surface: a strategy is declare + react. It declares
-typed instruments, typed data subscriptions, and a venue, then runs a single
-author-owned body (`decide`) over typed data events and the injected,
-read-only Portfolio. `decide` **replaces both halves of the legacy pipeline**
-— it both generates entries (what `generate_signals` + sizing did) and
-evaluates existing positions held in the Portfolio for exits (what
-`manage_trade` + `evaluate_manage_exit` did). Sizing is strategy-owned from
-instrument contract facts + the Portfolio; typed `Order`s built via
+typed instruments and a venue, then runs a single author-owned body (`decide`)
+over the frames its data handler delivers and the injected, read-only
+Portfolio. `decide` **replaces both halves of the legacy pipeline** — it both
+generates entries (what `generate_signals` + sizing did) and evaluates
+existing positions held in the Portfolio for exits (what `manage_trade` +
+`evaluate_manage_exit` did). Sizing is strategy-owned from instrument
+contract facts + the Portfolio; typed `Order`s built via
 `quant.order.make_order(instrument, ...)` are submitted to the venue.
 
-The one call chain is: `StrategyBase.run(venue)` → `fetch` reads closed bars
-through the venue → per frame: session gate → venue portfolio snapshot →
-`decide(data, portfolio)` → the strategy evaluates existing positions AND
-generates entries → returns typed `Order`s → orders route to the venue
-execution client → fills feed the Portfolio.
+The one call chain is: `StrategyBase.run(venue)` → `fetch` awaits the feed of
+the handler the host injected → per frame: session gate → venue portfolio
+snapshot → `decide(data, portfolio)` → the strategy evaluates existing
+positions AND generates entries → returns typed `Order`s → orders route to
+the venue execution client → fills feed the Portfolio.
 
 ## Requirements
 
@@ -33,7 +33,7 @@ frame a decision consumes. The 3-method contracted
 (`calculate_indicators`/`generate_signals`/`manage_trade`) and its signal
 strings MUST NOT appear on this surface.
 
-#### Scenario: Bar-driven strategy constructs and resolves
+#### Scenario: A delivered-frame strategy constructs and resolves
 - **GIVEN** a strategy declaring an equity instrument and a venue, with
   `fetch` and `decide` implemented
 - **WHEN** it is constructed
@@ -129,36 +129,29 @@ be validated exactly. Its declaration, data entry, and author body MUST be
 spelled out concretely:
 
 ```python
-# quant/strategies/example_equity/strategy.py (strategy-driven rewrite)
+# quant/strategies/example_equity/strategy.py (the shipped reference)
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Subscription, Datatype
 from quant.order import make_order
 
 class ExampleEquityStrategy(StrategyBase):
     name = "example_equity"
 
-    def __init__(self, config):
-        self.config = config
-        super().__init__()
-        self.subscriptions = [
-            Subscription(self.config.instruments[0], Datatype.BARS, "1h"),
-        ]
+    def __init__(self, config, *, data=None):
+        # The base owns ``self.config`` and validates the config type and the
+        # declared venue id; ``data`` is the handler the host injected.
+        super().__init__(config or ExampleEquityConfig(), data=data)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        # Data entry: walk the venue-served bar index and yield one
-        # Delivered window per closed bar (the schedule is this loop).
-        sub = self.subscriptions[0]
-        grid = venue.get_data(sub, "2000-01-01", "2030-12-31")
-        if grid is None or grid.empty:
-            return
-        at_least = pd.Timestamp(run_start) if run_start is not None else grid.index.min()
-        for ts in grid.sort_index().index:
-            if ts < at_least:
-                continue
-            window = venue.get_data(sub, ts - pd.Timedelta(days=120), ts)
-            yield Delivered(window, ts, "1h")
+        # Data entry: await the injected handler's feed and type each item
+        # into a Delivered. The handler owns waiting and the closed-bar slice.
+        async for frame, stamp in self.data.feed(
+            self.config.instruments[0], "bars", "1h",
+            lookback=pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS),
+            since=run_start,
+        ):
+            yield Delivered(frame, stamp, "1h")
 
     def decide(self, data, portfolio) -> list:
         bars = data                     # adjusted Close only (invariant)
@@ -253,17 +246,36 @@ GIVEN an open position of 10 units
 WHEN the author body returns an opposite-side order for 15 units
 THEN the fill closes the 10 and the residual 5 opens a position on the opposite side (existing fill/submit reconciliation semantics)
 
-### Requirement: fetch is the strategy's data entry
+### Requirement: fetch is a stateless adapter over the injected feed
 
 `fetch(venue, *, stop=None, run_start=None)` MUST be an async generator that
-reads data through the venue and yields one `Delivered` frame per decision:
-it reads windows via the venue's data source (`venue.get_data(subscription,
-start, end)`) and never reaches into a data handler directly or polls a
-clock; producers own timing. `run_start` bounds a backtest's delivery to the
-run window.
+awaits the `feed` of the handler the host injected onto `self.data` and yields
+one `Delivered` frame per delivered item. It MUST hold no state, read no
+clock, and poll nothing: the handler owns the series and its timing, and
+`fetch` only types each `(frame, stamp)` item into a `Delivered`. `run_start`
+MUST be passed through as the feed's `since` so a backtest's delivery is
+bounded to its run window.
+
+The strategy owns its handler; the venue never serves data. The host injects
+the handler before the run (the trader a broker-backed live handler, the
+backtester a replay handler over the run window), so a strategy MUST raise a
+readable error of its own when it reads and finds no handler rather than
+failing obscurely later.
 
 #### Scenario: Decisions are fetch-driven
-- **GIVEN** a strategy whose `fetch` yields one frame per closed bar
+- **GIVEN** a strategy whose `fetch` yields one frame per delivered item
 - **WHEN** its `run` executes
 - **THEN** `decide` is called exactly once per yielded frame and the records
-  match the fetched frames in order
+  match the delivered frames in order
+
+#### Scenario: fetch holds no state and reads no clock
+- **GIVEN** a `fetch` body implemented against the injected feed
+- **WHEN** it is inspected
+- **THEN** it awaits the handler's feed and yields `Delivered` frames only —
+  no cursor it advances itself, no timer, no clock read
+
+#### Scenario: A strategy with no handler fails loudly
+- **GIVEN** a strategy that reads bars but was constructed without a handler
+- **WHEN** its `fetch` first runs
+- **THEN** it raises a readable error naming the missing source and the hosts
+  that inject one

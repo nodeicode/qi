@@ -2,15 +2,17 @@
 
 ## Purpose
 
-The backtest driver: prefetch the lookback data once, then replay bars through the shared decision pipeline with an executor that simulates fills, producing trades, an equity curve, and performance metrics — identical decision code to live, so a backtest result is a truthful preview of the live path.
+The backtest driver: inject a replay data handler over the run window, then replay that series through the shared decision pipeline with an execution client that simulates fills, producing trades, an equity curve, and performance metrics — identical decision code to live, so a backtest result is a truthful preview of the live path.
 
 ## Requirements
 
 ### Requirement: Driver loop
 
-`Backtester.run_backtest()` MUST drive the strategy's own pipeline: prefetch
-each declared subscription's windows, seed a per-run handler into the backtest
-venue, and execute one `asyncio.run(strategy.run(venue, run_start=...))`. The
+`Backtester.run_backtest()` MUST drive the strategy's own pipeline: build a
+per-run replay data handler over the run window, inject it as the strategy's
+`data`, and execute one `asyncio.run(strategy.run(venue, run_start=...))`. The
+replay handler MUST load lazily from the run's loader, so the strategy's first
+read pulls the window once and later reads come from the resident frame. The
 venue's execution client MUST simulate fills for the orders the strategy
 submits; positions still open at the end of the window MUST be forced-closed;
 equity curve and metrics are computed after the run.
@@ -20,6 +22,12 @@ equity curve and metrics are computed after the run.
 - **WHEN** `run_backtest()` executes over its declared venue
 - **THEN** the same `strategy.run` drives it — the backtester adds no strategy
   type knowledge
+
+#### Scenario: The strategy is handed the replay handler
+- **GIVEN** a backtest run
+- **WHEN** the strategy's `fetch` awaits its handler's feed
+- **THEN** the handler is the run's replay handler over the run window, and
+  the venue holds no data
 
 #### Scenario: Ledger records every trade
 - **GIVEN** a completed backtest run
