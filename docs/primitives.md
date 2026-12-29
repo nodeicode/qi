@@ -16,7 +16,7 @@ numbering is for counting/indexing, never ranking.
 
 - **pinned** — the spine: engine decisions, portfolio/position accounting,
   instrument-ontology root rules;
-- **port** — replaceable behind conformance: venue, data source, executor,
+- **port** — replaceable behind conformance: venue, data handler, executor,
   instrument type.
 
 ## The closed 8
@@ -29,7 +29,7 @@ numbering is for counting/indexing, never ranking.
 | 4 | instrument | `quant.instruments` | parity-load-bearing | port (type) / pinned (ontology root) |
 | 5 | observability | `quant.observability` | universal-seam | port (emitter) / pinned (span-key set) |
 | 6 | config | `quant.config` | universal-seam | port |
-| 7 | data | `quant.data` / `DataSourceProtocol` | universal-seam | port |
+| 7 | data | `quant.data` (concrete handlers) | universal-seam | port |
 | 8 | engine | `quant.core.strategy` | parity-load-bearing | pinned |
 
 ## What is deliberately NOT a primitive
@@ -50,6 +50,14 @@ roots is parity-safe; one that does not must not paper/live a run.
 
 This index is mirrored in root `AGENTS.md`; keep the two in sync when the set
 changes (membership is derived by test, so a change starts there).
+
+## What the data primitive is
+
+`quant.data` is the read every strategy makes: a handler exposes
+`get_data(instrument, kind, cadence, start, end)` and the `kinds` it answers,
+and returns the canonical `BARS_COLUMNS` frame trimmed to closed bars. There is
+no protocol to conform to — a replacement is any concrete object with that read,
+held by the strategy that reads it (see `agents/data-access.md`).
 
 ## Add-on channel on the traded primitives
 

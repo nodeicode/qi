@@ -5,7 +5,8 @@
 The shared, deterministic decision pipeline: backtest and live execute the
 same `StrategyBase.run` over the same decisions, so research-to-live parity is
 structural, not duplicated. The pipeline is the one place Qi is opinionated;
-everything else is replaceable via protocols and the venue seam.
+everything else is replaceable at its own seam — the venue's execution client,
+and the concrete handlers a host binds onto the strategy.
 
 ## Requirements
 
@@ -93,20 +94,29 @@ over the same frame stream; the venue is the only divergence.
 - **THEN** the recorded decision records (entries, exits, sizes, orders) are
   identical
 
-### Requirement: Bar-driven scheduling
+### Requirement: The strategy's fetch is its own schedule
 
-The strategy's `fetch` MUST walk closed bars served through the venue and
-yield one `Delivered` frame per decision; uneven or non-calendar cadences are
-loop conditions in `fetch`, not config maps. Producers own timing: no ad-hoc
-clocks and no intra-`fetch` data fetches beyond lookback windows. The venue
-session calendar bounds the run via `_session_allows` (daily-or-longer
-cadences bypass the gate).
+The strategy's `fetch` MUST own delivery: it reads the series it needs from the
+handlers it holds (`self.bars.get_data(instrument, kind, cadence, start, end)`)
+and yields one `Delivered(data, now, cadence)` frame per decision, at whatever
+cadence or schedule the strategy chooses. Uneven or non-calendar cadences are
+loop conditions in `fetch`, not config maps, and there is no declared
+subscription set for a host to fulfil. Producers own timing: `fetch` MAY read
+lookback windows but MUST NOT read a wall clock or poll. The venue session
+calendar bounds the run via `_session_allows` (daily-or-longer cadences and
+cadence-less frames bypass the gate).
 
-#### Scenario: Manage-only bar skips signal work
-- **GIVEN** a frame with no newly closed bar for the signal cadence
-- **WHEN** `fetch` decides the frame
-- **THEN** the author body's manage pass (evaluating portfolio positions) may
-  run without signal work or signal fetches
+#### Scenario: Decisions are driven by the strategy's generator
+- **GIVEN** a strategy whose `fetch` yields one frame per closed bar
+- **WHEN** its `run` executes
+- **THEN** `decide` is called exactly once per yielded frame and the records
+  match the fetched frames in order
+
+#### Scenario: An author-chosen cadence is a loop condition
+- **GIVEN** a strategy that decides on every third closed bar
+- **WHEN** `fetch` walks the served bar index
+- **THEN** it yields a frame only on those bars, with no config map or
+  host-side schedule involved
 
 #### Scenario: Closed session gates the run
 - **GIVEN** a frame outside the venue's session calendar
@@ -122,10 +132,11 @@ cadences bypass the gate).
 
 ### Requirement: Adjusted-bar invariant
 
-Decision frames MUST be built from adjusted bars only in both environments,
-binding per datatype as datatypes ship on the subscription port. Raw-close
-pricing MUST be confined to backtest-only execution (tradable-space exits)
-and MUST NOT be readable by the author body on the live path.
+Decision frames MUST be built from adjusted bars only in both environments: the
+series a strategy reads for signals is the adjusted `bars` series, and a
+handler that also serves unadjusted `raw_bars` keeps that as a separate read.
+Raw-close pricing MUST be confined to backtest-only execution (tradable-space
+exits) and MUST NOT be readable by the author body on the live path.
 
 #### Scenario: Raw close not available to decisions
 GIVEN the live path
@@ -234,10 +245,10 @@ delivered frame and a `read_only()` portfolio and returns `list[Order]`
 never `None`; the injected portfolio is always constructed, never `None`. The
 deleted node Input/Output contract does not exist on this surface.
 
-#### Scenario: Non-advanced subscription yields an empty frame
-- **GIVEN** a strategy whose `fetch` yields a frame with no new closed bar
+#### Scenario: A frame with no new closed bar yields an empty payload
+- **GIVEN** a strategy whose `fetch` yields a frame over an empty window
 - **WHEN** the author body reads it
-- **THEN** it receives the delivered payload (an empty window when no bar
+- **THEN** it receives the delivered payload (an empty frame when no bar
   closed), not `None`
 
 #### Scenario: Portfolio is always present
@@ -287,9 +298,10 @@ The pipeline MUST NOT accept a `Portfolio` as host input. On every frame
 `StrategyBase._portfolio_view` MUST obtain the account view injected to the
 author body from the given venue's account access
 (`venue.reconstruct_portfolio(now)` or `venue.portfolio`, falling back to a
-fresh `Portfolio` seeded with the config's `INITIAL_CAPITAL`) and serve data
-through `venue.data_source`. A host MUST be able to run a strategy for a venue
-that owns both account access and a data source without injecting either.
+fresh `Portfolio` seeded with the config's `INITIAL_CAPITAL`). A host MUST be
+able to run a strategy for a venue that owns account access and an execution
+client without injecting either; the data handlers the strategy reads are the
+strategy's own attributes, not host input to the pipeline.
 
 #### Scenario: Author body account comes from the venue
 - **GIVEN** a strategy driven through a venue that owns account access
@@ -297,10 +309,10 @@ that owns both account access and a data source without injecting either.
 - **THEN** the author body receives a `read_only()` view of the venue-derived
   `Portfolio`, and no portfolio was passed to the strategy
 
-#### Scenario: Data is served from the venue
-- **GIVEN** a strategy whose venue owns a data source
-- **WHEN** `fetch` reads a window through the venue
-- **THEN** bars come from the venue's data source
+#### Scenario: Reads come from the strategy's own handler
+- **GIVEN** a strategy holding a bar handler it was bound
+- **WHEN** `fetch` reads a window
+- **THEN** bars come from that handler, and the venue takes no part in the read
 
 #### Scenario: Backtest parity is preserved
 - **GIVEN** a backtest venue whose account access is its simulation ledger
@@ -312,8 +324,10 @@ that owns both account access and a data source without injecting either.
 
 A strategy MUST be one class on `StrategyBase`: it carries the declarative
 surface (`name`, `config`, `instruments`, `venue`), implements `fetch` (an
-async generator — the data entry) and `decide` (the single author body
-returning typed `Order`s only), and inherits `run(venue)`. Construction MUST
+async generator — the data entry that reads the handlers the strategy owns)
+and `decide` (the single author body returning typed `Order`s only), and
+inherits `run(venue)`. The base carries no data slot, accepts no data keyword,
+and reads nothing. Construction MUST
 reject a strategy missing `fetch` or `decide`, carrying a non-
 `BaseStrategyConfig` config, or declaring an unregistered venue id — each
 error names what is missing. `Delivered(data, now, cadence)` is the minimal

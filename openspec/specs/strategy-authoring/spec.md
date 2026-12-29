@@ -3,20 +3,22 @@
 ## Purpose
 
 The declarative strategy surface: a strategy is declare + react. It declares
-typed instruments, typed data subscriptions, and a venue, then runs a single
-author-owned body (`decide`) over typed data events and the injected,
-read-only Portfolio. `decide` **replaces both halves of the legacy pipeline**
-— it both generates entries (what `generate_signals` + sizing did) and
-evaluates existing positions held in the Portfolio for exits (what
-`manage_trade` + `evaluate_manage_exit` did). Sizing is strategy-owned from
-instrument contract facts + the Portfolio; typed `Order`s built via
-`quant.order.make_order(instrument, ...)` are submitted to the venue.
+typed instruments and a venue, owns the data handlers it reads as its own
+attributes, and runs a single author-owned body (`decide`) over the frames its
+`fetch` yields and the injected, read-only Portfolio. `decide` **replaces both
+halves of the legacy pipeline** — it both generates entries (what
+`generate_signals` + sizing did) and evaluates existing positions held in the
+Portfolio for exits (what `manage_trade` + `evaluate_manage_exit` did). Sizing
+is strategy-owned from instrument contract facts + the Portfolio; typed
+`Order`s built via `quant.order.make_order(instrument, ...)` are submitted to
+the venue.
 
-The one call chain is: `StrategyBase.run(venue)` → `fetch` reads closed bars
-through the venue → per frame: session gate → venue portfolio snapshot →
-`decide(data, portfolio)` → the strategy evaluates existing positions AND
-generates entries → returns typed `Order`s → orders route to the venue
-execution client → fills feed the Portfolio.
+The one call chain is: `StrategyBase.run(venue)` → `fetch` reads the series it
+needs from the handlers the strategy holds and yields one frame per decision →
+per frame: session gate → venue portfolio snapshot → `decide(data, portfolio)`
+→ the strategy evaluates existing positions AND generates entries → returns
+typed `Order`s → orders route to the venue execution client → fills feed the
+Portfolio.
 
 ## Requirements
 
@@ -26,19 +28,27 @@ A strategy MUST subclass `quant.core.StrategyBase` and carry the declarative
 surface: `name` (registry key / log prefix), `config: BaseStrategyConfig`
 with declarative fields (`instruments`, `venue`), plus the two implemented
 pieces of the one pipeline — `fetch` (an async generator, the data entry) and
-`decide` (the author body). Construction MUST validate the surface: callable
+`decide` (the author body). There is no declared subscription set on the
+config or the strategy: the series a strategy reads are named at each read
+call inside `fetch`. Construction MUST validate the surface: callable
 `fetch` and `decide` (naming what is missing), a `BaseStrategyConfig`
 instance, and a registered venue id. `Delivered(data, now, cadence)` is the
 frame a decision consumes. The 3-method contracted
 (`calculate_indicators`/`generate_signals`/`manage_trade`) and its signal
 strings MUST NOT appear on this surface.
 
-#### Scenario: Bar-driven strategy constructs and resolves
+#### Scenario: Strategy constructs with resolvable declarations
 - **GIVEN** a strategy declaring an equity instrument and a venue, with
   `fetch` and `decide` implemented
 - **WHEN** it is constructed
 - **THEN** the declarations resolve against `quant/venue` and `decide` is
   callable over delivered frames
+
+#### Scenario: No declared subscription is required
+- **GIVEN** a strategy that reads one series from one handler
+- **WHEN** it is constructed and run
+- **THEN** nothing was declared up front — `fetch` named the series at its read
+  call — and the strategy still produces its decisions
 
 #### Scenario: Decision body runs over typed data
 - **GIVEN** a delivered frame passed to the author body
@@ -55,8 +65,8 @@ strings MUST NOT appear on this surface.
   at any fraction of the open quantity — the legacy `manage_trade` role is
   folded into `decide`
 
-#### Scenario: Exit intent closes a position on manage-cadence data
-- **GIVEN** an open position and its manage-cadence bars
+#### Scenario: An exit closes a position on a delivered frame
+- **GIVEN** an open position and the frame the strategy's `fetch` delivers next
 - **WHEN** the author body returns an opposite-side `Order` to close or reduce
   it
 - **THEN** the pipeline routes the order to the venue — no engine-side
@@ -122,61 +132,86 @@ client directly.
 
 ### Requirement: Reference strategy — canonical worked example
 
-The change MUST rewrite `example_equity` as the single canonical worked
-example of the strategy-driven surface (the reference the SDK, docs, and
-golden/parity tests use), preserving its pre-change entry behavior so it can
-be validated exactly. Its declaration, data entry, and author body MUST be
-spelled out concretely:
+`example_equity` MUST be the single canonical worked example of this surface
+(the reference the SDK, docs, and golden/parity tests use): it reads one series
+— closed `1h` `SPY` bars — from the handler it holds as `self.bars`, accepts
+that handler through its own constructor keyword or through `bind_data`, and
+spells out its declaration, data entry, and author body concretely:
 
 ```python
-# quant/strategies/example_equity/strategy.py (strategy-driven rewrite)
+# quant/strategies/example_equity/strategy.py
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Subscription, Datatype
-from quant.order import make_order
+from quant.order import Order, make_order
+from quant.utils.time import closed_bar_asof
 
 class ExampleEquityStrategy(StrategyBase):
     name = "example_equity"
+    venue = "backtest"
 
-    def __init__(self, config):
-        self.config = config
-        super().__init__()
-        self.subscriptions = [
-            Subscription(self.config.instruments[0], Datatype.BARS, "1h"),
-        ]
+    def __init__(self, config=None, *, bars=None):
+        super().__init__(config or ExampleEquityConfig())
+        # The handler this strategy reads is its OWN attribute: the base has no
+        # data slot. A host that builds the strategy may pass it here.
+        self.bars = bars
+        self._last_delivered: pd.Timestamp | None = None
+
+    def bind_data(self, source):
+        """Attach the handler the host resolved for this strategy."""
+        self.bars = source
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        # Data entry: walk the venue-served bar index and yield one
-        # Delivered window per closed bar (the schedule is this loop).
-        sub = self.subscriptions[0]
-        grid = venue.get_data(sub, "2000-01-01", "2030-12-31")
+        # Data entry: walk the bar-open stamps the bound handler serves and
+        # yield one Delivered window per closed bar (this loop is the schedule).
+        # venue is taken for the session gate and fill routing — it serves no
+        # data, so every read names its series on self.bars.
+        source = self.bars
+        if source is None:
+            raise RuntimeError(
+                f"strategy {self.name!r} reads 1h bars but no bar handler is "
+                "bound; the host must pass one to the constructor or call "
+                "bind_data() before the run"
+            )
+        instrument = self.config.instruments[0]
+        # A deliberately wide probe: the handler trims every read to the bars it
+        # actually holds, so this grid is exactly the bars this run may decide.
+        grid = source.get_data(
+            instrument, "bars", "1h",
+            pd.Timestamp("2000-01-01"), pd.Timestamp("2030-12-31"),
+        )
         if grid is None or grid.empty:
             return
-        at_least = pd.Timestamp(run_start) if run_start is not None else grid.index.min()
+        lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
+        at_least = pd.Timestamp(run_start) if run_start is not None else None
         for ts in grid.sort_index().index:
-            if ts < at_least:
+            if at_least is not None and ts < at_least:
                 continue
-            window = venue.get_data(sub, ts - pd.Timedelta(days=120), ts)
+            # The window ending at the last closed bar for this tick: the same
+            # closed-bar trim the backtest replay handler applies per bar.
+            window = source.get_data(
+                instrument, "bars", "1h",
+                closed_bar_asof(ts, "1h") - lookback, closed_bar_asof(ts, "1h"),
+            )
             yield Delivered(window, ts, "1h")
 
-    def decide(self, data, portfolio) -> list:
+    def decide(self, data, portfolio) -> list[Order]:
         bars = data                     # adjusted Close only (invariant)
         fast = bars["Close"].rolling(self.config.fast_window).mean()
         slow = bars["Close"].rolling(self.config.slow_window).mean()
         instrument = self.config.instruments[0]
-        out: list = []
+        out: list[Order] = []
 
         # Manage pass — the folded manage_trade/evaluate_manage_exit role:
         # exits are opposite-side orders sized from the open position.
         for pos in portfolio.open_positions(self.name):
-            if exit_risk_hit(pos, self.config) or crossed(fast, slow, down=True):
+            if exit_risk_hit(pos, self.config) or _crossed(fast, slow, down=True):
                 side = Side.SELL if pos.direction > 0 else Side.BUY
                 out.append(make_order(instrument, side, pos.qty,
                                       strategy=self.name, tag="exit"))
 
         # Signal pass — the folded generate_signals + sizing role.
-        if crossed(fast, slow, down=False) and not portfolio.open_positions(self.name):
+        if _crossed(fast, slow, down=False) and not portfolio.open_positions(self.name):
             qty = size_equity_lot(portfolio, float(bars["Close"].iloc[-1]),
                                   instrument=instrument,
                                   buying_power_fraction=self.config.buying_power_fraction)
@@ -253,14 +288,48 @@ GIVEN an open position of 10 units
 WHEN the author body returns an opposite-side order for 15 units
 THEN the fill closes the 10 and the residual 5 opens a position on the opposite side (existing fill/submit reconciliation semantics)
 
-### Requirement: fetch is the strategy's data entry
+### Requirement: The strategy owns the handlers it reads
 
-`fetch(venue, *, stop=None, run_start=None)` MUST be an async generator that
-reads data through the venue and yields one `Delivered` frame per decision:
-it reads windows via the venue's data source (`venue.get_data(subscription,
-start, end)`) and never reaches into a data handler directly or polls a
-clock; producers own timing. `run_start` bounds a backtest's delivery to the
-run window.
+A strategy that reads data MUST hold the handlers as its own attributes and
+read them from `fetch(venue, *, stop=None, run_start=None)` — an async
+generator that yields one `Delivered` frame per decision. `StrategyBase` has no
+data slot and no `data=` keyword, and the venue serves no data, so every read
+names its series on a handler the strategy holds
+(`self.bars.get_data(instrument, kind, cadence, start, end)`). A strategy that
+wants the host to attach a handler MUST expose `bind_data(source)` and keep the
+argument on an attribute of its own choosing; a host MUST call it only when the
+strategy defines it, and a strategy needing several handlers takes the extra
+ones through its own constructor. `fetch` MUST NOT read a wall clock or poll —
+producers own timing — and `decide` MUST NOT read data at all.
+
+#### Scenario: fetch reads the strategy's own handler
+- **GIVEN** a strategy constructed with a bar handler
+- **WHEN** `fetch` runs
+- **THEN** every read names its series on that handler, and no read goes through
+  the venue
+
+#### Scenario: bind_data is the host convention
+- **GIVEN** a strategy defining `bind_data(source)`
+- **WHEN** a host attaches its handler before the run
+- **THEN** the strategy reads that handler from `fetch` and the base class was
+  not involved
+
+#### Scenario: A strategy with no binder is skipped
+- **GIVEN** a strategy defining no `bind_data`
+- **WHEN** a host prepares the run
+- **THEN** the host attaches nothing and the strategy runs unchanged
+
+#### Scenario: Several handlers on one strategy
+- **GIVEN** a strategy that reads bars and quotes
+- **WHEN** it is constructed with one handler per series
+- **THEN** each attribute is read independently in `fetch`, with no shared
+  protocol between them
+
+#### Scenario: decide reads nothing
+- **GIVEN** a delivered frame and the read-only portfolio
+- **WHEN** the author body runs
+- **THEN** it performs no data read, no poll and no clock read, and returns
+  typed `Order`s only
 
 #### Scenario: Decisions are fetch-driven
 - **GIVEN** a strategy whose `fetch` yields one frame per closed bar

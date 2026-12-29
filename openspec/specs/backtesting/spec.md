@@ -2,17 +2,25 @@
 
 ## Purpose
 
-The backtest driver: prefetch the lookback data once, then replay bars through the shared decision pipeline with an executor that simulates fills, producing trades, an equity curve, and performance metrics — identical decision code to live, so a backtest result is a truthful preview of the live path.
+The backtest driver: build a per-run replay handler, bind it to the strategy
+through the strategy's own `bind_data`, then let the strategy's `fetch` read
+from it through the shared decision pipeline with an execution client that
+simulates fills, producing trades, an equity curve, and performance metrics —
+identical decision code to live, so a backtest result is a truthful preview of
+the live path.
 
 ## Requirements
 
 ### Requirement: Driver loop
 
-`Backtester.run_backtest()` MUST drive the strategy's own pipeline: prefetch
-each declared subscription's windows, seed a per-run handler into the backtest
-venue, and execute one `asyncio.run(strategy.run(venue, run_start=...))`. The
-venue's execution client MUST simulate fills for the orders the strategy
-submits; positions still open at the end of the window MUST be forced-closed;
+`Backtester.run_backtest()` MUST drive the strategy's own pipeline: build one
+per-run replay handler over the run's data handler and window, bind it to the
+strategy with `bind_data` when the strategy defines that method, wire the
+backtest venue's execution client, and execute one
+`asyncio.run(strategy.run(venue, run_start=...))`. Nothing is declared up front:
+the strategy names its series at each read and the replay handler loads it
+lazily. The execution client MUST simulate fills for the orders the strategy
+submits; positions still open at the end of the window MUST be force-closed;
 equity curve and metrics are computed after the run.
 
 #### Scenario: Strategy-agnostic run

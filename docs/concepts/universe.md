@@ -1,8 +1,8 @@
 # Universe — a contract-flavor concept
 
 A **universe** is a composition of three existing primitives, not a 9th one:
-**instruments** (`quant.instruments`) ∘ **data** (a `DataSourceProtocol` view)
-∘ a **membership rule** (which instruments qualify). Its one hard requirement
+**instruments** (`quant.instruments`) ∘ **data** (a handler's point-in-time
+listing view) ∘ a **membership rule** (which instruments qualify). Its one hard requirement
 is **point-in-time identity**: the member set at any past date must be the same
 whether computed on the backtest root or the live root. That makes the universe
 parity-sensitive, so it ships as a *contract* with a runnable check (spec
@@ -27,7 +27,7 @@ from datetime import datetime
 
 @dataclass(frozen=True)
 class Listing:
-    """An instrument's active window at a venue (the data source's view)."""
+    """An instrument's active window at a venue (the handler's view)."""
 
     symbol: str
     listed: datetime
@@ -56,7 +56,7 @@ def check_survivorship(pit_view, live_view, membership_rule, as_of: datetime) ->
 
     `pit_view` is the backtest root's point-in-time listing history (includes
     delisted instruments). `live_view` is the live root's *daily* snapshot —
-    the symbols the live data source reports for `as_of`. A live view built
+    the symbols the live data handler reports for `as_of`. A live view built
     from today's list instead is survivorship-biased and fails loudly here.
     """
     expected = pit_universe(pit_view, membership_rule, as_of)
@@ -94,9 +94,9 @@ survivorship bias — missing members ['DINO']
 
 ## The contract in practice
 
-- **Backtest root**: the data source serves point-in-time listing history
-  (active windows incl. delistings).
-- **Live root**: the data source serves the daily snapshot (the symbols actually
+- **Backtest root**: the handler serves point-in-time listing history (active
+  windows incl. delistings).
+- **Live root**: the handler serves the daily snapshot (the symbols actually
   reported for each date).
 - **Composition**: `members(rule, data, as_of)` — the membership rule is yours;
   the point-in-time windowing is the contract. Any implementation that passes

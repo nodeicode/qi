@@ -60,9 +60,13 @@ PY
 ```
 
 You get a deterministic result on any machine (synthetic bars, same inputs →
-same trades/metrics). Drop `data_handler=SyntheticDataHandler()` for a real venue
-and `Backtester` runs the same pipeline against live bars — only the venue's
-execution seam changes (see `docs/deployment.md`).
+same trades/metrics). The backtester builds a per-run replay handler over
+whatever `data_handler` you pass and binds it to the strategy through the
+strategy's own `bind_data`, so `fetch` reads it exactly as a live strategy reads
+its broker-backed handler. Drop the argument and the default live handler
+fetches real history instead — the run is still a backtest through the backtest
+venue's fill simulation; only the handler bound to the strategy and the venue's
+execution client differ (see `docs/deployment.md`).
 
 ## 3. Paper dry-run (zero-AWS dev mode)
 
@@ -109,11 +113,11 @@ uv run test
 ```
 
 Runs the whole suite (engine + data + backtest + live goldens) under the same
-environment. Expect the full suite to pass (~650 tests).
+environment. Expect the full suite to pass (640 tests).
 
 ## Next steps
 
-- `docs/extensibility.md` — add your own strategy / data source / venue / execution client.
+- `docs/extensibility.md` — add your own strategy / data handler / venue / execution client.
 - `docs/architecture.md` — how the one pipeline stays parity-safe.
 - `docs/deployment.md` — paper is the default; the SSM-backed prod path.
 

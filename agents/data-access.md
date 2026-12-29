@@ -1,48 +1,47 @@
-# Data access — `quant.data` + `DataSourceProtocol` (spec `data-access`)
+# Data access — `quant.data` (spec `data-access`)
 
 Data is the primitive every strategy touches regardless of venue or asset. The
-SDK exposes **one** protocol — `DataSourceProtocol.get_data(subscription,
-start, end, ...) -> DataFrame` — fulfilled by the live handler (REST +
-persistent cache + in-memory fast path), the backtest handler (windowed views
-of pre-loaded frames), and the offline synthetic handler (generated bars), so
+SDK exposes **one plain read** — `get_data(instrument, kind, cadence, start,
+end) -> DataFrame` — implemented by concrete handlers: the live handler (REST +
+persistent cache + an in-memory store fed by a stream), the backtest replay
+handler (windows over a lazily-loaded resident frame), and the offline
+synthetic handler (deterministic generated bars). There is no protocol class to
+subclass and no `Subscription` value to construct: a strategy holds the
+handlers it reads as its own attributes and calls that read directly, so
 decisions read **identical-shaped bars** in research, backtest, and live.
-`DataSourceProtocol` lives in `quant.venue.base` (the venue owns its data
-source); it is re-exported as `DataHandlerProtocol` in `quant.core.protocols`.
-Any handler that implements it drops into a venue and an engine unchanged.
 
-A request is a typed `Subscription(instrument, datatype, cadence)` (defined in
-`quant.data.subscription` alongside `Datatype`, `BARS_COLUMNS`, and
-`normalize_bars_frame`), not a bare ticker — so the handler returns bars for a
-specific instrument at a specific cadence with the canonical OHLCV shape.
-The ticker-based REST method `get_historical_data` (argued by ``ticker``,
-``start``, ``end``, ``interval``) lives **only** on `AlpacaDataHandler` as its
-own broker method (and its subscription form `get_data` routes into it); it is
-never the protocol/engine seam.
+`kind` names **which series** a read wants, not a column layout: `bars` is the
+adjusted series, `raw_bars` the unadjusted one. Each handler publishes what it
+can answer in a `kinds` tuple and rejects anything else.
 
 ## Invariants (do not break without discussion)
 
-1. **One shape for live, backtest, and offline.** Same `Subscription` and
-   `[start, end]` range → every handler returns frames carrying the same column
-   names (`BARS_COLUMNS`, enforced by `normalize_bars_frame`: required columns
-   first in canonical order, any extra column the feed publishes kept after
-   them) and the same timestamp normalization (tz-naive UTC). A handler for an
-   instrument with no corporate-action adjustments accepts and ignores the
-   `adjustment` argument.
-2. **Adjusted bars are the decision surface.** Signals run on adjusted bars
-   only; `Raw_Close` is backtest-only execution, never readable on the live
-   decision path.
-3. **Only fully-settled bars are served.** The live in-memory store appends a
-   bucket only when all its minutes have arrived — a partially formed bar is
-   never visible to a read. Reads never get a bar newer than the live stream
-   has closed; the backtest handler likewise trims still-forming bars at
-   `end`.
-4. **Answers come from memory when covered, else cache/REST with a log.** A
-   request covered by a seeded buffer or the in-memory store is answered
-   without disk or network; a miss falls back to cache/REST and logs the miss.
-5. **Persistent cache is byte-stable.** Fetched history is cached to disk per
-   (ticker/interval/adjustment); `use_cache=True` serves cached windows without
-   re-fetching and the cached frame equals the one a fetch would return.
-6. **Cache root is machine-level, never repo-local.** The cache lives at one
+1. **One shape for live, backtest, and offline.** Same handler read semantics →
+   every handler returns frames carrying the same column names
+   (`BARS_COLUMNS`: `Open`, `High`, `Low`, `Close`, `Volume` — enforced by
+   `validate_bars`, which orders them first, keeps any extra column the source
+   publishes after them, and refuses a frame missing one) and the same tz-naive
+   UTC index.
+2. **Adjusted bars are the decision surface.** Signals run on adjusted `bars`
+   only; `raw_bars` is execution's series, never readable on the live decision
+   path.
+3. **Only closed bars are served.** The live in-memory store appends a bucket
+   only when all its minutes have arrived — a partially formed bar is never
+   visible to a read, and a read never gets a bar newer than the stream has
+   closed. The replay handler applies the same rule: it trims to the last bar
+   closed at `end` (`closed_bar_asof`), daily windows dropping the still-forming
+   session bar.
+4. **Ownership is the strategy's.** `StrategyBase` has no data slot and no
+   `data=` keyword; the venue serves no data. A strategy that reads owns the
+   handler(s) and exposes `bind_data(source)` if it wants a host to attach one.
+5. **Answers come from memory when covered, else cache/REST with a log.** A
+   request covered by the in-memory store is answered without disk or network; a
+   miss falls back to cache/REST and logs the miss.
+6. **Persistent cache is byte-stable and series-keyed.** Fetched history is
+   cached per (provider, symbol, interval, adjustment); `use_cache=True` serves
+   cached windows without re-fetching and the cached frame equals the one a
+   fetch would return.
+7. **Cache root is machine-level, never repo-local.** The cache lives at one
    user-writable root shared by all checkouts: `QI_CACHE_DIR` if set, else
    `~/.qi/cache` (POSIX) or `%LOCALAPPDATA%/qi/cache` (Windows). The default is
    never inside the repository, so worktrees and clones share one populated
@@ -52,63 +51,63 @@ never the protocol/engine seam.
 
 | Path | Responsibility |
 |---|---|
-| `quant/src/quant/venue/base.py` | `DataSourceProtocol` — the data primitive's contract (`get_data(...)`) |
-| `quant/src/quant/core/protocols.py` | `DataHandlerProtocol` — re-export of `DataSourceProtocol` |
-| `quant/src/quant/data/subscription.py` | `Subscription` / `Datatype` / `BARS_COLUMNS` / `normalize_bars_frame` |
-| `quant/src/quant/data/data_handler.py` | `AlpacaDataHandler` — live handler: REST (`get_historical_data`) + persistent cache + MemBars fast path |
-| `quant/src/quant/backtest/backtest_data_handler.py` | `BacktestDataHandler` — windowed views of pre-loaded frames |
-| `quant/src/quant/data/synthetic_data_handler.py` | `SyntheticDataHandler` — deterministic offline bars (no network/keys) |
-| `quant/src/quant/data/_times.py` | canonical tz-naive UTC timestamp normalization |
+| `quant/src/quant/data/data_handler.py` | `AlpacaDataHandler` — live handler: REST (`get_historical_data`) + persistent cache + in-memory store; `kinds = ("bars", "raw_bars")` |
+| `quant/src/quant/data/ws/` | the live stream: minute buckets, the settled-bar aggregator (`MemBarsAggregator`), the per-symbol worker |
+| `quant/src/quant/backtest/backtest_data_handler.py` | `BacktestDataHandler` — replay over a lazily-loaded resident frame; `kinds = ("bars",)` |
+| `quant/src/quant/data/synthetic_data_handler.py` | `SyntheticDataHandler` — deterministic offline bars (no network/keys); `kinds = ("bars",)` |
+| `quant/src/quant/data/bars.py` | `BARS_COLUMNS` + `validate_bars` — the one frame-shape check |
+| `quant/src/quant/data/_times.py` | canonical tz-naive UTC normalization |
+| `quant/src/quant/data/_registry.py` | `get_datasource` / `register_datasource` / `find_sources` — name-based resolution and discovery |
+| `quant/src/quant/data/cache/` | the on-disk Arrow cache + root resolution |
 
 ## Quickstart — the data primitive offline
 
 ```python
-import pandas as pd
-
-from quant.data import Datatype, Subscription, SyntheticDataHandler
+from quant.data import BARS_COLUMNS, SyntheticDataHandler
 from quant.instruments import EquityInstrument
-from quant.venue import BacktestVenue
-from quant.venue.base import DataSourceProtocol
 
-# A typed subscription the handlers all fulfill: (instrument, datatype, cadence).
+# A concrete handler: no base class, no protocol. `kinds` says what it serves.
 instrument = EquityInstrument(symbol="SPY", venue="backtest",
                               price_precision=2, lot_size=1)
-sub = Subscription(instrument=instrument, datatype=Datatype.BARS, cadence="1d")
-
-# Any object implementing the protocol is a data source. SyntheticDataHandler is
-# the offline, keyless example (deterministic generated bars).
 source = SyntheticDataHandler()
-assert isinstance(source, DataSourceProtocol)   # runtime-checkable
+print(source.kinds)                 # ('bars',)
 
-# A venue owns its data source; the engine reads bars through the same object.
-venue = BacktestVenue(data_source=source)
-df = venue.data_source.get_data(sub, "2024-01-02", "2024-03-29")
-print(df.columns.tolist())          # Open/High/Low/Close/Volume
-print(df.Close.iloc[-1])            # last synthetic close
+# One read names the series at the call site: instrument, kind, cadence, window.
+df = source.get_data(instrument, "bars", "1d", "2024-01-02", "2024-03-29")
+print(df.columns.tolist())          # ['Open', 'High', 'Low', 'Close', 'Volume']
+print(tuple(df.columns) == BARS_COLUMNS)   # True
+print(df.index.tz)                  # None  (naive UTC)
 ```
 
-The same `get_data(subscription, start, end)` call works against
-`AlpacaDataHandler` (live — routes into its REST `get_historical_data` plus
-cache/MemBars) and `BacktestDataHandler` (backtest — `searchsorted` windows over
-pre-loaded frames). `adjustment` is tolerated even for instruments with no
-corporate actions, and the tz-naive-UTC index matches all roots for the same
-subscription/range.
+The same read shape works against `AlpacaDataHandler` (live — routes into its
+REST `get_historical_data` plus cache and the in-memory store) and
+`BacktestDataHandler` (backtest — slices its resident frame and trims the
+still-forming bar at `end`). A handler whose `kinds` does not cover the
+requested kind raises a `ValueError` naming what it serves rather than
+returning an empty frame.
 
 ## Extension points
 
-- **New data source** (a provider, a local parquet store, an event replay):
-  implement `DataSourceProtocol` (`get_data(subscription, start, end)`) and
-  drop it into a venue / engine. The engine stays deterministic as long as
-  bars are adjusted + bar-driven.
-- **Another live fast path / admission policy** — build on the cache + in-memory
-  store behind the protocol; only the handler changes.
-- **Registration/discovery** — as the sibling of the strategy registry, data
-  sources resolve by name; a `quant.datasources` entry-point group lets an
-  external distribution register one with no SDK change.
+- **New handler** (a provider, a local parquet store, an event replay): write a
+  concrete object with `kinds` and
+  `get_data(instrument, kind, cadence, start, end, *, use_cache=True)`, and hand
+  it to the strategies that read it — pass it to the strategy's constructor or
+  let the host bind it through `bind_data`. No protocol conformance is required;
+  the pipeline stays deterministic as long as the bars it returns are adjusted
+  and trimmed to closed bars.
+- **Another live fast path / admission policy** — build behind the handler;
+  only the handler changes.
+- **Registration/discovery** — as the sibling of the venue and strategy
+  registries, handlers resolve by name (`get_datasource`) and a
+  `quant.datasources` entry-point group lets an external distribution register
+  one with no SDK change. A handler MAY declare the
+  `(venue, symbol, kind, cadence)` read keys it can fulfil so `find_sources`
+  can report which registered handlers answer a given read.
 
 ## Verify
 
-The quickstart above was validated by executing its code paths (`uv run python -
-<<'PY' ... PY`): the `DataSourceProtocol` runtime check, the venue-owned
-`data_source.get_data(sub, ...)` call, and the column / shape assertions
-matched.
+The quickstart was validated by executing its code paths: `SyntheticDataHandler`
+returns the canonical column tuple for a `bars` read over the requested window
+with a tz-naive index, and an unserved kind raises the documented `ValueError`.
+The cross-handler shape agreement is guarded by
+`quant/tests/data/test_bars_parity.py`.
