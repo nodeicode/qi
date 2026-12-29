@@ -86,8 +86,9 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
 ## Usage
 
 ### Live (trader.py)
-The trader runs each strategy in its own worker thread:
-`asyncio.run(strategy.run(venue, stop=stop_event))` — no shared engine or tick.
+The trader runs every strategy as a task on one shared event loop: each task
+awaits `strategy.run(venue, stop=stop_event)` once, so a run that is waiting
+for a bar costs no thread — no shared engine, no tick, no polling.
 
 ### Backtest
 ```python

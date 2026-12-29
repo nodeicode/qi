@@ -4,6 +4,7 @@ Tests for python/trader.py — core UnifiedTrader methods (venue-orchestrator fo
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import os
@@ -60,6 +61,8 @@ class DeclarativeTestConfig(BaseStrategyConfig):
 
 
 class CoreTestStrategy:
+    """A minimal strategy double: records what its run was handed, then returns."""
+
     def __init__(self, name: str = "CoreStrategy_paper") -> None:
         self.name = name
         self.config = DeclarativeTestConfig()
@@ -68,13 +71,64 @@ class CoreTestStrategy:
         self.venue = "alpaca"
         # Recorded by the worker: (venue, stop_event) the run was called with.
         self.ran_with = None
+        # Runs started, and the loop/thread each one ran on.
+        self.runs = 0
+        self.ran_on: asyncio.AbstractEventLoop | None = None
+        self.ran_in: threading.Thread | None = None
+        # Set once a run has begun, so a test can wait on it without sleeping.
+        self.started = threading.Event()
 
     async def run(self, venue, *, stop=None):
+        self.runs += 1
         self.ran_with = (venue, stop)
+        self.ran_on = asyncio.get_running_loop()
+        self.ran_in = threading.current_thread()
+        self.started.set()
         return []
 
     def decide(self, data, portfolio) -> list:
         return []
+
+
+class AwaitingTestStrategy(StrategyBase):
+    """A live-shaped strategy: ``fetch`` awaits a bar its source never settles.
+
+    It runs the real ``StrategyBase.run``, so the stop path exercised here is
+    the shipping one: the run races its wait for the next frame against the
+    stop event and closes ``fetch`` however the run ends, which is what runs the
+    author's ``finally`` cleanup.
+    """
+
+    venue = "alpaca"
+
+    def __init__(self, name: str = "AwaitingStrategy_paper") -> None:
+        self.name = name
+        self.config = DeclarativeTestConfig()
+        self.env = "paper"
+        self.client_name = "paper"
+        self.runs = 0
+        self.ran_with = None
+        self.awaiting = threading.Event()
+        self.cleaned_up = threading.Event()
+        super().__init__()
+
+    async def fetch(self, venue, *, stop=None, run_start=None):
+        try:
+            self.awaiting.set()
+            # A source that settles nothing: the run waits here until its stop
+            # signal wins.
+            await asyncio.Event().wait()
+            yield  # pragma: no cover - unreachable; marks an async generator
+        finally:
+            self.cleaned_up.set()
+
+    def decide(self, data, portfolio) -> list:
+        return []
+
+    async def run(self, venue, *, stop=None, run_start=None):
+        self.runs += 1
+        self.ran_with = (venue, stop)
+        return await super().run(venue, stop=stop, run_start=run_start)
 
 
 # ---------------------------------------------------------------------------
@@ -82,14 +136,17 @@ class CoreTestStrategy:
 # ---------------------------------------------------------------------------
 
 
-def _make_trader(strategy_name: str = "CoreStrategy_paper") -> UnifiedTrader:
-    strategy = CoreTestStrategy(strategy_name)
+def _build_trader(*strategies) -> UnifiedTrader:
+    """Build a trader over the given strategy instances (external deps mocked)."""
     with (
         patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
-        patch("quant.live.trader.load_strategies", return_value=[strategy]),
+        patch("quant.live.trader.load_strategies", return_value=list(strategies)),
     ):
-        trader = UnifiedTrader()
-    return trader
+        return UnifiedTrader()
+
+
+def _make_trader(strategy_name: str = "CoreStrategy_paper") -> UnifiedTrader:
+    return _build_trader(CoreTestStrategy(strategy_name))
 
 
 def _install_venue(trader, is_open_side_effect):
@@ -105,7 +162,7 @@ def _install_venue(trader, is_open_side_effect):
 
 
 # ===========================================================================
-# Worker lifecycle — one asyncio.run(strategy.run(venue, stop)) per strategy
+# Worker lifecycle — one task per strategy on the shared strategy loop
 # ===========================================================================
 
 
@@ -122,7 +179,7 @@ class TestCleanupFunction(unittest.TestCase):
 
 
 class TestWorkerLifecycle(unittest.TestCase):
-    """Worker threads run the strategy's own ``run`` on its venue."""
+    """A worker is one task running the strategy's own ``run`` on its venue."""
 
     def setUp(self) -> None:
         self.trader = _make_trader()
@@ -131,34 +188,175 @@ class TestWorkerLifecycle(unittest.TestCase):
         self.venue = self.trader.venue_for[self.strategy.name]
 
     def test_start_worker_runs_strategy_on_its_venue(self) -> None:
-        """The worker calls ``strategy.run(venue, stop=...)`` with the declared
-        venue and a stop event, and the run's frames come back as records."""
+        """The worker awaits ``strategy.run(venue, stop=...)`` once, with the
+        declared venue and a stop event, as a task on the shared loop."""
         self.trader._start_worker(self.strategy.name)
         try:
-            deadline = time.time() + 2.0
-            while self.strategy.ran_with is None and time.time() < deadline:
-                time.sleep(0.01)
+            assert self.strategy.started.wait(timeout=5.0), (
+                "worker must invoke strategy.run"
+            )
             stop_event = self.trader._stops[self.strategy.name]
+            task = self.trader._workers[self.strategy.name]
         finally:
             self.trader._stop_worker(self.strategy.name)
 
-        assert self.strategy.ran_with is not None, "worker must invoke strategy.run"
         venue_passed, stop = self.strategy.ran_with
         assert venue_passed is self.venue, "run receives the strategy's declared venue"
         assert isinstance(stop, threading.Event), "the run gets a stop event"
         assert stop is stop_event, "the run saw its worker's own stop event"
+        assert isinstance(task, asyncio.Task), "a worker is a task, not a thread"
+        assert task.get_loop() is self.strategy.ran_on, "it runs on the shared loop"
+        assert self.strategy.runs == 1, "the run is awaited exactly once, not polled"
         # The trader wires the monitor hook into the strategy so its per-frame
         # spans reach the monitor plane (divergence stays visible).
         assert self.strategy._monitor_emit is self.trader._monitor_emit
 
     def test_stop_worker_clears_worker_bookkeeping(self) -> None:
-        """Stopping a worker removes its stop event + thread entry."""
+        """Stopping a worker sets its stop event and drops both entries."""
         self.trader._start_worker(self.strategy.name)
-        assert self.strategy.name in self.trader._stops
+        assert self.strategy.started.wait(timeout=5.0)
+        stop_event = self.trader._stops[self.strategy.name]
         assert self.strategy.name in self.trader._workers
         self.trader._stop_worker(self.strategy.name)
+        assert stop_event.is_set(), "the run's own stop event was set"
         assert self.strategy.name not in self.trader._stops
         assert self.strategy.name not in self.trader._workers
+
+
+# ===========================================================================
+# One loop — every strategy run is a task on the same thread
+# ===========================================================================
+
+
+class TestSharedLoop(unittest.TestCase):
+    """Two strategies are two tasks on one loop, not two threads."""
+
+    def test_two_strategies_share_one_loop_thread(self) -> None:
+        """Both runs start on the same loop object, on the same thread."""
+        first = CoreTestStrategy("FirstStrategy_paper")
+        second = CoreTestStrategy("SecondStrategy_paper")
+        trader = _build_trader(first, second)
+        _install_venue(trader, [])
+        trader._start_all_workers()
+        try:
+            assert first.started.wait(timeout=5.0)
+            assert second.started.wait(timeout=5.0)
+
+            assert first.ran_on is second.ran_on, "both runs share one loop"
+            assert first.ran_in is second.ran_in, "and so one thread"
+            assert first.ran_in is not threading.current_thread(), (
+                "the runs do not take the supervisor's thread"
+            )
+            assert trader._workers[first.name].get_loop() is first.ran_on
+            assert trader._workers[second.name].get_loop() is first.ran_on
+        finally:
+            trader._stop_all_workers()
+
+
+# ===========================================================================
+# Stopping a run blocked on its source
+# ===========================================================================
+
+
+class TestWorkerStop(unittest.TestCase):
+    """A stopped run ends within the bound, cleans up, and is never restarted."""
+
+    def setUp(self) -> None:
+        self.strategy = AwaitingTestStrategy()
+        self.trader = _build_trader(self.strategy)
+        _install_venue(self.trader, [])
+
+    def test_blocked_run_stops_within_bound_and_runs_its_cleanup(self) -> None:
+        """A run waiting on a bar that never closes ends when stopped — its
+        ``fetch`` finally runs — and no second run is started in its place."""
+        self.trader._start_worker(self.strategy.name)
+        assert self.strategy.awaiting.wait(timeout=5.0), (
+            "the run should be awaiting its source"
+        )
+
+        started = time.monotonic()
+        self.trader._stop_worker(self.strategy.name)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 10.0, "a blocked run must not hold the stop to its bound"
+        assert self.strategy.cleaned_up.wait(timeout=1.0), (
+            "the fetch finally must run when the run ends"
+        )
+        assert self.strategy.runs == 1, "a stopped run is never restarted"
+        assert self.strategy.ran_with[1].is_set()
+        assert self.strategy.name not in self.trader._stops
+        assert self.strategy.name not in self.trader._workers
+
+
+# ===========================================================================
+# A config update applied while runs are live
+# ===========================================================================
+
+
+class TestConfigUpdateWhileRunning(unittest.TestCase):
+    """A reconcile marshals onto the loop the runs are live on."""
+
+    def test_update_while_running_rebuilds_workers_without_raising(self) -> None:
+        keep = CoreTestStrategy("KeepStrategy_paper")
+        drop = AwaitingTestStrategy("DropStrategy_paper")
+        added = CoreTestStrategy("AddedStrategy_paper")
+        trader = _build_trader(keep, drop)
+        _install_venue(trader, [])
+        trader._start_all_workers()
+        try:
+            assert keep.started.wait(timeout=5.0)
+            assert drop.awaiting.wait(timeout=5.0)
+            kept_worker = trader._workers[keep.name]
+
+            seen: dict[str, object] = {}
+            reconcile = trader._reconcile_book
+
+            def _record(config):
+                seen["thread"] = threading.current_thread()
+                seen["loop"] = asyncio.get_running_loop()
+                return reconcile(config)
+
+            with (
+                patch.object(trader, "_reconcile_book", side_effect=_record),
+                patch(
+                    "quant.live.trader.load_strategies",
+                    return_value=[keep, added],
+                ),
+            ):
+                trader._apply_config_update(
+                    {
+                        "strategies": [
+                            {"name": "KeepStrategy", "config": {}},
+                            {"name": "AddedStrategy", "config": {}},
+                        ]
+                    }
+                )
+
+            assert seen["loop"] is keep.ran_on, (
+                "the update ran on the loop the runs live on"
+            )
+            assert seen["thread"] is not threading.current_thread(), (
+                "a supervisor-side update is marshaled, not run inline"
+            )
+            names = {s.name for s in trader.strategies}
+            assert keep.name in names
+            assert drop.name not in names
+            assert drop.name not in trader._stops
+            assert drop.name not in trader._workers
+            # The stop was applied on the loop, so the run ends on its next
+            # pass there rather than before this call returns.
+            assert drop.cleaned_up.wait(timeout=5.0), (
+                "the removed run ended and its fetch cleaned up"
+            )
+            assert trader._workers[keep.name] is kept_worker, (
+                "a kept run is not restarted"
+            )
+            assert added.started.wait(timeout=5.0), (
+                "the added strategy's run was started"
+            )
+            assert trader._workers[added.name].get_loop() is keep.ran_on
+        finally:
+            trader._stop_all_workers()
 
 
 # ===========================================================================
@@ -223,7 +421,7 @@ class TestTraderRun(unittest.TestCase):
             self._stop_via_keyboard()
             self.trader.run()
 
-        start_all.assert_called_once()  # no strategies -> no worker threads
+        start_all.assert_called_once()  # no strategies -> no worker tasks
 
     def test_run_poll_exception_is_caught_and_loop_continues(self) -> None:
         """A failing config poll is logged; the supervisor survives to the

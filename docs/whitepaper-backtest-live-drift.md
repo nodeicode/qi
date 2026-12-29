@@ -45,7 +45,8 @@ The strategy base centralizes the decision in one function
 (`StrategyBase.run`), and both environments call it:
 
 ```
-production:  trader → asyncio.run(strategy.run(alpaca_venue))
+production:  trader → one task per strategy on the trader's loop
+             → strategy.run(alpaca_venue)
 backtest:    driver → asyncio.run(strategy.run(backtest_venue))
 ```
 

@@ -1,10 +1,11 @@
 # Live trading — `quant.live.trader` (spec `live-trading`)
 
 The live trader (`UnifiedTrader`) is a **thin venue orchestrator**: it
-resolves each declared strategy to a `Venue` and runs one
-`asyncio.run(strategy.run(venue, stop=...))` per strategy in its own worker
-thread — the strategy's own `fetch` loop drives the decisions; there is no
-engine tick. The venue is the self-contained live execution context (broker
+resolves each declared strategy to a `Venue` and starts one
+`strategy.run(venue, stop=...)` per strategy as a task on a single shared
+event loop — the strategy's own `fetch` loop drives the decisions, and a run
+that is waiting for a bar holds no thread; there is no engine tick and nothing
+polls a strategy. The venue is the self-contained live execution context (broker
 auth + data sourcing + account access + ordering + session), so the trader
 holds no broker objects, data handlers, wallets, or session trackers.
 

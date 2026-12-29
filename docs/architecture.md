@@ -98,8 +98,10 @@ deliberately **not** a primitive.
 
 - The trader's supervisor polls a **passive, version-checked config** every
   loop cycle (`ConfigSync`); applied changes rebalance the strategy book,
-  no restarts (spec `runtime-config`). Each strategy runs in its own worker
-  thread (`asyncio.run(strategy.run(venue, stop=...))`).
+  no restarts (spec `runtime-config`). Each strategy runs as a task on one
+  shared event loop (`strategy.run(venue, stop=...)`), and a run waiting for a
+  bar holds no thread — nothing polls or restarts a strategy. A config change
+  is applied on that loop, so the book cannot mutate mid-decision.
 - Config backends are **local-first** (file / env) — zero AWS by default — with
   SSM as an opt-in prod backend (`quant[ssm]`), resolved lazily so
   `import quant.config` never imports boto3.

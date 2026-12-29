@@ -2,19 +2,27 @@
 """
 Unified Trader — thin venue orchestrator over per-strategy runs.
 
-Deploys self-contained modular strategies in a multi-threaded runner. Each
-strategy declares a venue (``config.venue``); the trader resolves **one venue
-per declared id** (the venue itself owns broker auth, account/portfolio access,
-ordering, and its session — never market data) and runs each strategy through
-it: one worker thread per strategy calls
-``asyncio.run(strategy.run(venue, stop=stop_event))`` — the strategy's own
-``fetch`` loop drives its decisions, no shared heartbeat or engine tick. The
-trader builds one broker-backed data source per venue id and injects it onto
-every strategy that venue serves, so each strategy owns the source it reads.
-The trader holds no broker objects, data handlers, wallets, or session
-trackers beyond that per-venue source registry: the broker account via the
-venue's account access is the source of truth for live state, and no local
-``trader_state.json`` snapshot is read or written.
+Deploys self-contained modular strategies on one event loop. Each strategy
+declares a venue (``config.venue``); the trader resolves **one venue per
+declared id** (the venue itself owns broker auth, account/portfolio access,
+ordering, and its session — never market data) and starts that strategy's run
+as a task on the one process-wide loop: a single daemon thread serves
+``strategy.run(venue, stop=stop_event)`` for every strategy in the book,
+awaited exactly once. Delivery is push — the strategy's own ``fetch`` awaits
+the bars its data source settles, and a run that is waiting holds no thread —
+so nothing polls a strategy, ticks it, or restarts it: there is no shared
+heartbeat and no engine clock on the strategy path. The trader builds one
+broker-backed data source per venue id and injects it onto every strategy that
+venue serves, so each strategy owns the source it reads. The trader holds no
+broker objects, data handlers, wallets, or session trackers beyond that
+per-venue source registry: the broker account via the venue's account access is
+the source of truth for live state, and no local ``trader_state.json`` snapshot
+is read or written.
+
+The supervisor's own loop is a *config plane*, not a strategy plane: its only
+periodic act is polling the runtime-config backend. A config change is applied
+on the strategy loop, so the strategy book can never mutate in the middle of a
+strategy's decision.
 
 Supported live strategy shape (parity with backtest):
     declares typed instruments and a venue, with a config carrying DATA_DELAY
@@ -34,11 +42,14 @@ Usage:
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
+import functools
 import logging
 import os
 import threading
-from typing import Any, cast
+from collections.abc import Callable
+from typing import Any, ClassVar, cast
 
 from quant.config import ConfigSource, ConfigSync, EnvConfigSource, FileConfigSource
 from quant.core import StrategyBase
@@ -61,6 +72,147 @@ logger = logging.getLogger(__name__)
 def cleanup():
     logger.info("Shutting down trader...")
     logging.shutdown()
+
+
+# -----------------------------------------------------------------------------
+# One strategy loop — every run is a task on one thread
+# -----------------------------------------------------------------------------
+# A live strategy awaits its data source, so a waiting run holds no thread.
+# Giving every run a task on one shared loop therefore costs one thread for the
+# whole strategy book instead of one per strategy, and gives the trader one
+# place to mutate that book safely: work scheduled on this loop runs between a
+# strategy's awaits, never inside one of its decisions.
+#
+# Two waits are bounded, and they are the only ones: stopping a run waits for
+# it to end, and marshaling work onto the loop waits for that work. Neither is
+# a poll — nothing re-checks a strategy and nothing sleeps on the data path.
+
+#: Bound on waiting for a stopped run to end before the stop is reported stuck.
+_STOP_WAIT_SECONDS = 10.0
+#: Bound on waiting for work marshaled onto the strategy loop to run.
+_LOOP_CALL_SECONDS = 30.0
+
+
+class _StrategyLoop:
+    """The one strategy loop and the daemon thread that serves it.
+
+    Held in one object so starting and stopping the loop is a guarded
+    attribute update rather than module-global rebinding: the pair must change
+    together, and a caller that finds it already running gets it back
+    untouched.
+    """
+
+    loop: ClassVar[asyncio.AbstractEventLoop | None] = None
+    thread: ClassVar[threading.Thread | None] = None
+    lock: ClassVar[threading.Lock] = threading.Lock()
+
+
+def _drain_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Cancel whatever a stopped loop still holds, then close it.
+
+    Runs on the loop's own thread after ``run_forever`` returns, where the loop
+    is not running but can still be driven to completion — a task left pending
+    would otherwise be destroyed with a warning instead of ending.
+    """
+    pending = asyncio.all_tasks(loop)
+    for task in pending:
+        task.cancel()
+    if pending:
+        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    loop.close()
+
+
+def _ensure_loop() -> asyncio.AbstractEventLoop:
+    """Return the loop every strategy run is a task on, starting it once.
+
+    The loop lives on its own daemon thread and outlives any single run, so a
+    run that is awaiting a bar costs no thread. Idempotent: once the loop is
+    running every caller gets the same loop back.
+    """
+    with _StrategyLoop.lock:
+        existing = _StrategyLoop.loop
+        serving_thread = _StrategyLoop.thread
+        if existing is not None and (
+            serving_thread is not None and serving_thread.is_alive()
+        ):
+            return existing
+        loop = asyncio.new_event_loop()
+        serving = threading.Event()
+
+        def _serve() -> None:
+            asyncio.set_event_loop(loop)
+            # Announces the loop from inside its own thread, so a caller that
+            # marshals work immediately afterwards knows the loop will run it.
+            loop.call_soon(serving.set)
+            try:
+                loop.run_forever()
+            finally:
+                _drain_loop(loop)
+
+        thread = threading.Thread(target=_serve, name="strategy-loop", daemon=True)
+        _StrategyLoop.loop, _StrategyLoop.thread = loop, thread
+        thread.start()
+        serving.wait(timeout=_STOP_WAIT_SECONDS)
+        if not serving.is_set():
+            raise RuntimeError("strategy loop did not start")
+        return loop
+
+
+def _stop_loop() -> None:
+    """Stop the strategy loop, join its thread, and forget it. Idempotent.
+
+    Every run must already be stopped: this ends the loop the tasks live on, so
+    anything still scheduled there is cancelled as the loop drains.
+    """
+    with _StrategyLoop.lock:
+        loop, thread = _StrategyLoop.loop, _StrategyLoop.thread
+        _StrategyLoop.loop, _StrategyLoop.thread = None, None
+    if loop is None:
+        return
+    with contextlib.suppress(RuntimeError):
+        # ``RuntimeError`` means the loop already stopped and refused the
+        # request — the state this function exists to reach.
+        loop.call_soon_threadsafe(loop.stop)
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=_STOP_WAIT_SECONDS)
+
+
+def _on_loop_thread() -> bool:
+    """True when the caller is already running on the strategy loop's thread."""
+    thread = _StrategyLoop.thread
+    return thread is not None and threading.current_thread() is thread
+
+
+def _call_on_loop[T](fn: Callable[[], T]) -> T:
+    """Run ``fn`` on the strategy loop and return its result.
+
+    Everything that creates or drops a worker and every config reconcile runs
+    here, so a strategy-book mutation can never land in the middle of a
+    strategy's decision: the loop runs one piece of synchronous work at a time,
+    and a decision only yields at an await. A caller already on the loop runs
+    ``fn`` inline — marshaling onto itself would deadlock — while any other
+    caller (the supervisor) waits for the work, bounded, so it never observes a
+    half-applied book.
+    """
+    loop = _ensure_loop()
+    if _on_loop_thread():
+        return fn()
+
+    async def _marshalled() -> T:
+        return fn()
+
+    future = asyncio.run_coroutine_threadsafe(_marshalled(), loop)
+    try:
+        return future.result(timeout=_LOOP_CALL_SECONDS)
+    except concurrent.futures.TimeoutError:
+        # The loop accepted the work but is not running it (a strategy blocking
+        # the loop synchronously): report the stall instead of waiting forever.
+        logger.error(
+            "strategy loop did not run scheduled work within %gs",
+            _LOOP_CALL_SECONDS,
+        )
+        raise
 
 
 def _strategy_venue_id(strategy) -> str:
@@ -162,6 +314,17 @@ def _config_backend_present(source: ConfigSource) -> bool:
 # Unified Trader Class
 # -----------------------------------------------------------------------------
 class UnifiedTrader:
+    """Thin venue orchestrator: one loop, one task per strategy, no polling.
+
+    Boot resolves one venue per declared venue id, builds that venue's data
+    source, and starts each strategy's run as a task on the shared loop. A run
+    lasts until it is stopped; nothing here ticks, polls, or restarts one — a
+    run that ends on its own is reported and left finished. The supervisor's
+    only periodic act is the runtime-config poll (the config plane, which never
+    gates a strategy's bars), and a config change is applied on the loop so it
+    cannot mutate the strategy book mid-decision.
+    """
+
     def __init__(self, *, logger: logging.Logger | None = None) -> None:
         self.logger = logger or logging.getLogger(__name__)
 
@@ -256,12 +419,12 @@ class UnifiedTrader:
         else:
             self.logger.info("[MONITOR] disabled (set MONITOR=1 to enable)")
 
-        # One worker thread per strategy (started in ``run``): each calls
-        # ``asyncio.run(strategy.run(venue, stop=stop_event))`` — the strategy
-        # drives itself; there is no shared engine or tick loop. ``_stops``
-        # holds the per-worker stop events; ``_workers`` the live threads.
+        # Worker bookkeeping, filled in ``run``: one task per strategy on the
+        # shared strategy loop, plus the stop event that ends its run. A live
+        # run awaits its source, so a worker is a task, not a thread — the
+        # loop's single thread serves the whole book.
         self._stops: dict[str, threading.Event] = {}
-        self._workers: dict[str, threading.Thread] = {}
+        self._workers: dict[str, asyncio.Task[Any]] = {}
 
         self.logger.info("Trading Clients loaded: %s", list(self.clients.keys()))
 
@@ -331,15 +494,27 @@ class UnifiedTrader:
                     self.logger.warning("failed to stop streams for %s", vid)
 
     def _apply_config_update(self, new_config: dict[str, Any]) -> None:
-        """Reconcile running strategies against a config update.
+        """Apply one config payload to the running book, on the strategy loop.
 
-        Called from the supervisor loop only, between strategy worker changes —
-        no worker is started/stopped while another worker is being mutated.
+        The reconcile mutates the strategy book, the venue bindings and the
+        worker set, so it runs on the strategy loop: that is the one place a
+        mutation cannot land in the middle of a strategy's decision, because
+        the loop runs one piece of synchronous work at a time. Called from the
+        supervisor thread (the config poll) the work is marshaled onto the loop
+        and waited for, so the supervisor never reads a half-applied book; a
+        caller already on the loop runs it inline.
+        """
+        _call_on_loop(lambda: self._reconcile_book(new_config))
+
+    def _reconcile_book(self, new_config: dict[str, Any]) -> None:
+        """The reconcile itself: compute the change, then apply it in order.
+
         **Added** — new base name: fresh instance + worker + venue binding.
         **Removed** — base name gone from config: worker stopped, instance
         dropped (positions stay on the broker, the source of truth).
         **Changed** — overrides applied in-place (the live instance reads its
-        config on each frame).
+        config on each frame). Removals are torn down before additions are
+        started, so the worker set always reflects one consistent book.
 
         Removal is decided from raw config names, not ``load_strategies``
         success, so a transient import failure cannot silently disable a
@@ -424,18 +599,21 @@ class UnifiedTrader:
             self._start_worker(name)
 
     # -------------------------------------------------------------------------
-    # Worker threads — one asyncio.run(strategy.run(venue, stop)) per strategy
+    # Workers — one task per strategy on the shared loop
     # -------------------------------------------------------------------------
     def _start_worker(self, name: str) -> None:
-        """Spawn one daemon worker running the strategy's own run loop.
+        """Start the strategy's run as one task on the shared loop.
 
-        ``asyncio.run(strategy.run(venue, stop=stop_event))`` — the strategy
-        drives its fetch and dispatches frames itself; the stop event ends the
-        run promptly (a well-behaved ``fetch`` checks it). A worker that dies
-        (strategy bug) logs loudly and is NOT restarted here — the monitor
-        plane sees the divergence.
+        The task awaits ``strategy.run(venue, stop=stop_event)`` exactly once.
+        A live ``fetch`` awaits the source's next settled bar, so the run lasts
+        until its stop event is set: there is no restart between runs and
+        nothing to poll. A task that ends on its own — its source ran out, the
+        strategy raised — is reported loudly by ``_on_run_finished`` and left
+        finished, because that is an operator-visible event the monitor plane
+        must be able to see; restarting it silently would hide it.
         """
-        if name in self._workers and self._workers[name].is_alive():
+        worker = self._workers.get(name)
+        if worker is not None and not worker.done():
             return
         venue = self.venue_for.get(name)
         strategy = next((s for s in self.strategies if s.name == name), None)
@@ -450,45 +628,113 @@ class UnifiedTrader:
             cast("Any", strategy)._monitor_emit = self._monitor_emit
 
         stop_event = threading.Event()
+        loop = _ensure_loop()
+
+        def _create_run_task() -> asyncio.Task[Any]:
+            return loop.create_task(
+                strategy.run(venue, stop=stop_event), name=f"strategy-{name}"
+            )
+
         self._stops[name] = stop_event
-        logs = self.logger
-
-        def _worker() -> None:
-            """Run the strategy until the stop event is set.
-
-            A live ``fetch`` delivers the bars it can serve and returns when
-            caught up (it never blocks waiting for the next bar), so the worker
-            re-invokes ``run`` until stopped: the strategy's own watermark makes
-            each pass pick up only new bars, and a bounded wait between passes
-            keeps a caught-up tail from spinning. The stop event ends the loop
-            promptly.
-            """
-            try:
-                while not stop_event.is_set():
-                    asyncio.run(strategy.run(venue, stop=stop_event))
-                    stop_event.wait(timeout=0.5)
-            except Exception:
-                logs.exception(f"[{name}] strategy worker exited with an error")
-            finally:
-                stop_event.set()
-
-        thread = threading.Thread(target=_worker, name=f"strategy-{name}", daemon=True)
-        self._workers[name] = thread
-        thread.start()
+        try:
+            task = _call_on_loop(_create_run_task)
+        except Exception:
+            self._stops.pop(name, None)
+            raise
+        self._workers[name] = task
+        task.add_done_callback(
+            functools.partial(self._on_run_finished, name, stop_event)
+        )
         self.logger.info(
             f"[{name}] worker started on venue {getattr(venue, 'id', venue)}"
         )
 
-    def _stop_worker(self, name: str) -> None:
-        """Signal a worker to stop and join it (bounded wait, never blocks run)."""
+    def _on_run_finished(
+        self, name: str, stop_event: threading.Event, task: asyncio.Task[Any]
+    ) -> None:
+        """Report a run that ended, and never start another one.
+
+        A run ends either because its stop event was set — the routine case — or
+        on its own: its source stopped delivering for good, or the strategy
+        raised. The last two are divergence the operator must see, so they are
+        logged loudly and the task is left finished: the monitor plane reads a
+        stopped strategy rather than a silently revived one.
+        """
+        if task.cancelled():
+            self.logger.info(f"[{name}] worker cancelled")
+        elif (error := task.exception()) is not None:
+            self.logger.error(f"[{name}] strategy run failed", exc_info=error)
+        elif stop_event.is_set():
+            self.logger.info(f"[{name}] worker stopped")
+        else:
+            self.logger.warning(
+                f"[{name}] strategy run ended on its own (source exhausted or "
+                "run returned) — not restarted; the monitor plane sees this "
+                "strategy as stopped"
+            )
+
+    def _detach_worker(
+        self, name: str
+    ) -> tuple[threading.Event | None, asyncio.Task[Any] | None]:
+        """Set the worker's stop event and drop its bookkeeping.
+
+        Setting the event is the entire stop signal: ``run`` races it against
+        every wait for the next frame, so the run ends at a frame boundary
+        without a poll. Returning the task lets the caller wait for that end.
+        """
         stop_event = self._stops.pop(name, None)
-        thread = self._workers.pop(name, None)
+        task = self._workers.pop(name, None)
         if stop_event is not None:
             stop_event.set()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=10.0)
-            if thread.is_alive():
-                self.logger.warning(f"[{name}] worker did not stop within 10s")
+        return stop_event, task
+
+    async def _await_stopped(self, name: str, task: asyncio.Task[Any]) -> None:
+        """Wait (bounded) for an already-stopped run to end; warn if it will not.
+
+        Bounded on purpose: a run that ignores its stop must leave a warning,
+        not a hung shutdown. A run that failed is already reported by its own
+        completion callback, so its exception is not raised again here.
+        """
+        if task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=_STOP_WAIT_SECONDS)
+        except TimeoutError:
+            self.logger.warning(
+                f"[{name}] worker did not stop within {_STOP_WAIT_SECONDS:g}s"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass  # the run's own completion callback reported the failure
+
+    def _stop_worker(self, name: str) -> None:
+        """Signal a worker to stop and wait (bounded) for its task to end.
+
+        The wait bridges the loop to a ``concurrent.futures.Future``: a caller
+        on another thread can block on it while the loop runs the task to its
+        end. A caller already on the loop cannot — the loop is what finishes
+        the run, so blocking it would stall the very stop being waited for —
+        and hands the same bounded wait to the loop as its own task instead, so
+        a run that misses the bound is still reported.
+        """
+        _stop_event, task = self._detach_worker(name)
+        if task is None or task.done():
+            return
+        loop = _ensure_loop()
+        if _on_loop_thread():
+            loop.create_task(self._await_stopped(name, task))
+            return
+        waiter = asyncio.run_coroutine_threadsafe(self._await_stopped(name, task), loop)
+        try:
+            # Twice the run's own bound: the inner wait reports a stuck run, so
+            # reaching this outer bound means the loop itself is not running.
+            waiter.result(timeout=_STOP_WAIT_SECONDS * 2)
+        except concurrent.futures.TimeoutError:
+            self.logger.warning(
+                f"[{name}] worker stop did not complete within "
+                f"{_STOP_WAIT_SECONDS * 2:g}s (strategy loop not responding)"
+            )
 
     def _start_all_workers(self) -> None:
         for s in self.strategies:
@@ -508,20 +754,23 @@ class UnifiedTrader:
             self.logger.error(f"config poll failed: {e}")
 
     # -------------------------------------------------------------------------
-    # Supervisor Loop (no shared heartbeat / tick)
+    # Supervisor Loop (the config plane — no strategy heartbeat / tick)
     # -------------------------------------------------------------------------
     def run(self) -> None:
+        """Boot every strategy run on the shared loop, then supervise config.
+
+        Boot ensures the loop and starts each strategy's run as a task; a live
+        stream is still provisioned by the data source on the run's first read,
+        so nothing is declared up front. After that the supervisor only polls
+        the runtime-config backend — the config plane, which never gates or
+        ticks a strategy: bars reach each run by push from its own source, and
+        each run owns its cadence and its monitor rows.
+        """
         self.logger.info("Starting Unified Trader...")
 
-        # Start one worker per strategy. A live stream is provisioned by the
-        # data source on the worker's first read — nothing is declared up front
-        # for the supervisor to start or reconcile.
+        _ensure_loop()
         self._start_all_workers()
 
-        # Supervisor loop: poll the config backend and sleep. No per-minute
-        # heartbeat tick and no supervisor telemetry — each strategy drives its
-        # own cadence (and its own monitor rows) inside its worker; the
-        # supervisor only rebalances the strategy book.
         try:
             while True:
                 self._poll_config_once()
@@ -531,8 +780,11 @@ class UnifiedTrader:
         except Exception as e:
             self.logger.error(f"Supervisor loop error: {e}")
         finally:
+            # Stop every run before the loop goes away: each stop event is set
+            # and its task awaited (bounded) here, on the supervisor's thread.
             self._stop_all_workers()
             self._stop_streams()
+            _stop_loop()
 
     @property
     def _stop(self) -> threading.Event:
