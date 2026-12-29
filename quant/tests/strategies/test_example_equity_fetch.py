@@ -1,10 +1,10 @@
-"""Golden decision sequence for example_equity's get_data-driven fetch.
+"""Golden decision sequence for example_equity's data-source-driven fetch.
 
 Rebuilds the offline backtest path directly over the stable synthetic 1h bars:
-the venue's data source is the seeded subscription-keyed replay buffer and its
+the strategy holds the seeded replay buffer as its injected data source and its
 execution client simulates fills in tradable space, exactly the seams a restart
 of the strategy drives. The strategy's own ``fetch`` iterates the served bar
-index through ``venue.get_data`` (one ``Delivered`` per closed bar) and the
+index through ``self.data.get_data`` (one ``Delivered`` per closed bar) and the
 unchanged author body decides; the frozen golden trade log (entry/exit
 timestamps, quantities, prices, reasons) must come out byte-identical — no
 engine, no per-bar host loop, no shared schedule.
@@ -36,7 +36,6 @@ def _run_backtest_once() -> list[dict]:
     """One offline run over the stable fixture, mirrored from the shipped
     backtester's wiring (prefetch → seed replay buffer → venue run)."""
     cfg = make_example_config()
-    strategy = ExampleEquityStrategy(cfg)
 
     start = pd.Timestamp(START_DATE)
     preload_start = (start - pd.Timedelta(days=cfg.PRE_LOAD_DAYS)).isoformat()
@@ -46,8 +45,10 @@ def _run_backtest_once() -> list[dict]:
     handler = BacktestDataHandler()
     handler.seed(cfg.instruments[0], "bars", "1h", frame)
 
+    # The strategy owns its data source (the host injects it); the venue owns
+    # only session + execution.
+    strategy = ExampleEquityStrategy(cfg, data=handler)
     venue = BacktestVenue()
-    venue.data_source = handler
     client = BacktestExecutionClient(
         config=cfg,
         ticker=TICKER,
@@ -75,21 +76,20 @@ def _run_backtest_once() -> list[dict]:
 
 
 def test_fetch_reproduces_golden_decision_sequence() -> None:
-    """The get_data-driven fetch + unchanged decide reproduce every frozen trade."""
+    """The source-driven fetch + unchanged decide reproduce every frozen trade."""
     produced = _run_backtest_once()
     golden = json.loads(GOLDEN_JSON.read_text())["trades"]
     assert produced == golden
 
 
 def test_fetch_dispatches_one_frame_per_closed_bar() -> None:
-    """Fetch yields one Delivered per bar-open stamp the venue serves, in order.
+    """Fetch yields one Delivered per bar-open stamp the source serves, in order.
 
-    The grid is the venue's served 1h index over the fixture — the same
+    The grid is the injected source's 1h index over the fixture — the same
     deterministic bar stamps the frozen run walks — and each frame's ``now`` is
     its bar-open instant (the tick the session gate and fill clock key on).
     """
     cfg = make_example_config()
-    strategy = ExampleEquityStrategy(cfg)
 
     start = pd.Timestamp(START_DATE)
     preload_start = (start - pd.Timedelta(days=cfg.PRE_LOAD_DAYS)).isoformat()
@@ -98,8 +98,8 @@ def test_fetch_dispatches_one_frame_per_closed_bar() -> None:
     )
     handler = BacktestDataHandler()
     handler.seed(cfg.instruments[0], "bars", "1h", frame)
+    strategy = ExampleEquityStrategy(cfg, data=handler)
     venue = BacktestVenue()
-    venue.data_source = handler
 
     delivered = asyncio.run(
         _gather(strategy.fetch(venue, run_start=pd.Timestamp(START_DATE)))

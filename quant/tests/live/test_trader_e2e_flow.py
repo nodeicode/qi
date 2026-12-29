@@ -140,16 +140,18 @@ class DummyStrategy(StrategyBase):
         super().__init__()
 
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
-        """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
-        get_data-driven walk the backtest fetch uses, so live and backtest
+        """Replay the injected source's ``(SPY, bars, 1m)`` grid — the same
+        source-driven walk the backtest fetch uses, so live and backtest
         read identically."""
-        sub = (self.config.instruments[0], "bars", "1m")
-        grid = venue.get_data(*sub, _PROBE_START, _PROBE_END)
+        instrument = self.config.instruments[0]
+        grid = self.data.get_data(instrument, "bars", "1m", _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         for ts in grid.sort_index().index:
             closed = closed_bar_asof(ts, "1m")
-            window = venue.get_data(*sub, closed - pd.Timedelta(days=1), closed)
+            window = self.data.get_data(
+                instrument, "bars", "1m", closed - pd.Timedelta(days=1), closed
+            )
             yield Delivered(window, ts, "1m")
 
     def decide(self, data, portfolio) -> list:
@@ -207,8 +209,9 @@ def _stub_bars(now):
 def _build_trader(
     strategy: DummyStrategy,
 ) -> tuple[UnifiedTrader, _Broker, MagicMock]:
-    """Build a broker-backed trader + rewire the alpaca venue (broker account
-    + deterministic bars). Returns (trader, broker, mock_data_handler)."""
+    """Build a broker-backed trader + rewire the alpaca venue to the broker
+    account. Returns (trader, broker, mock_data_handler) — the strategy keeps
+    the deterministic handler the trader injected as its data source."""
     broker = _Broker()
     mock_dh = MagicMock()
 
@@ -220,10 +223,10 @@ def _build_trader(
 
     venue = AlpacaVenue(
         clients={"paper": broker},
-        data_source=mock_dh,
         strategies=[strategy],
         account=AlpacaAccount({"paper": broker}),
     )
+    assert strategy.data is mock_dh  # injected by the trader, per venue id
     venue.execution_client = _SeamExecutionClient(broker)
     # The decision pipeline drives a fixed 09:30 clock, outside the venue's
     # default US-session window; force it open so orders are not gated.

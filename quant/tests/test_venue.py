@@ -1,8 +1,9 @@
 """Venue primitive tests (spec `venue`).
 
-Covers: cohesive unit (identity/data/execution), holiday-not-open, rollover
-recompute, calendar-unavailable fallback to defaults, the canonical naive-UTC
-boundary, deterministic backtest timing, and registration/discovery.
+Covers: cohesive unit (identity/account/execution with no data surface),
+holiday-not-open, rollover recompute, calendar-unavailable fallback to
+defaults, the canonical naive-UTC boundary, deterministic backtest timing, and
+registration/discovery.
 """
 
 from __future__ import annotations
@@ -53,13 +54,30 @@ CAL = FakeCalendar(
 
 # ── cohesive unit ─────────────────────────────────────────────────────
 def test_venue_is_cohesive_unit() -> None:
-    ds = object()
     ec = object()
-    venue = AlpacaVenue(data_source=ds, execution_client=ec, calendar=CAL)
+    venue = AlpacaVenue(execution_client=ec, calendar=CAL)
     assert venue.id == "alpaca"
-    assert venue.data_source is ds
     assert venue.execution_client is ec
     assert isinstance(venue.session_for(_d(DAY, 15, 0)), SessionDay)
+
+
+def test_a_venue_serves_no_market_data() -> None:
+    """A venue is identity + session + account + execution — never data.
+
+    Market data belongs to the strategy: it holds the source its host injected
+    and reads it from ``fetch``. A venue that grew a ``get_data`` passthrough
+    or a ``data_source`` slot would put a second, diverging read path back on
+    the parity-critical object, so the surface is asserted absent.
+    """
+    for venue in (BaseVenue(), BacktestVenue(), AlpacaVenue(calendar=CAL)):
+        assert not hasattr(venue, "get_data"), f"{type(venue).__name__} serves data"
+        assert not hasattr(venue, "data_source"), (
+            f"{type(venue).__name__} holds a data source"
+        )
+        assert not hasattr(venue, "add_data_source")
+    # Construction rejects a data source too, so it cannot be wired back in.
+    with pytest.raises(TypeError):
+        BaseVenue(data_source=object())  # type: ignore[call-arg]
 
 
 # ── session / calendar ────────────────────────────────────────────────
@@ -244,50 +262,3 @@ def test_backtester_resolves_backtest_venue_with_wiring() -> None:
     )
     assert isinstance(bt._venue, BacktestVenue)
     assert bt.venue == "backtest"
-
-
-def test_data_source_registry_dispatches_by_kind() -> None:
-    """Bars reads dispatch to the registered bars source; other datatype
-    sources attach side by side via ``add_data_source`` and never steal bars."""
-    from quant.instruments import EquityInstrument
-
-    class _Bars:
-        def get_data(self, instrument, kind, cadence, start, end, **kw):
-            return pd.DataFrame(
-                {
-                    "Open": [1.0],
-                    "High": [2.0],
-                    "Low": [0.5],
-                    "Close": [1.5],
-                    "Volume": [1],
-                }
-            )
-
-    class _Quotes:
-        def get_data(self, instrument, kind, cadence, start, end, **kw):
-            return "quoted"
-
-    venue = BaseVenue()
-    venue.data_source = _Bars()  # attach-after construction pattern
-    venue.add_data_source("quotes", _Quotes())  # a second kind, side by side
-
-    sub = (EquityInstrument("SPY", venue="backtest"), "bars", "1d")
-    out = venue.get_data(*sub, "2024-01-01", "2024-01-02")
-    assert list(out.columns) == ["Open", "High", "Low", "Close", "Volume"]
-    assert venue._data_sources["quotes"] is not None  # quote root still registered
-
-    venue.data_source = None
-    with pytest.raises(ValueError, match="no data source for kind 'bars'"):
-        venue.get_data(*sub, "2024-01-01", "2024-01-02")
-
-
-def test_get_data_raises_without_a_source() -> None:
-    """A read with no source for the datatype fails loudly — a missing data
-    root is a wiring bug, never a silently empty frame."""
-    from quant.instruments import EquityInstrument
-
-    venue = BaseVenue()
-    sub = (EquityInstrument("SPY", venue="backtest"), "bars", "1d")
-    with pytest.raises(ValueError, match="no data source for kind 'bars'"):
-        venue.get_data(*sub, "2024-01-01", "2024-01-02")
-    assert venue.data_source is None

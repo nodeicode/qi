@@ -36,7 +36,6 @@ from quant.venue.base import (
     DEFAULT_OPEN,
     BaseVenue,
     CalendarProtocol,
-    DataSourceProtocol,
     ExecutionClientProtocol,
 )
 
@@ -63,8 +62,8 @@ class BacktestExecutionClient:
     fills only when the limit is crossed (BUY: market <= limit; SELL: market
     >= limit); an order with no resolvable positive price (or an unfilled
     limit) reports ``None``. Entry-window/direction gating lives on the
-    engine's shared entry gate; session gating arrives with subscription
-    cadence scheduling.
+    engine's shared entry gate; the pipeline's session gate decides whether a
+    delivered frame is allowed to reach ``submit`` at all.
     """
 
     def __init__(
@@ -98,6 +97,9 @@ class BacktestExecutionClient:
         )
         self._source = source
         self._window = window
+        # One warning per client when a source cannot price fills: the run would
+        # otherwise never fill and say nothing about why.
+        self._unpriced_source_warned = False
 
         # Shared mutable run ledger (injected by reference from the Backtester).
         self._active_positions: list = (
@@ -461,6 +463,16 @@ class BacktestExecutionClient:
         if not self.df_manage.empty or self._source is None or self._window is None:
             return
         load = getattr(self._source, "get_data", None)
+        if load is None and not self._unpriced_source_warned:
+            # A source that cannot answer a read would leave every order
+            # unfilled with no explanation; say so once, then stay quiet so a
+            # long run does not flood the log.
+            self._unpriced_source_warned = True
+            self._log.warning(
+                "fill source %s exposes no get_data; orders will not fill",
+                type(self._source).__name__,
+            )
+            return
         instrument_obj = getattr(instrument, "instrument", None) or instrument
         if load is None or instrument_obj is None:
             return
@@ -504,7 +516,6 @@ class BacktestVenue(BaseVenue):
 
     def __init__(
         self,
-        data_source: DataSourceProtocol | None = None,
         *,
         calendar: CalendarProtocol | None = None,
         execution_client: ExecutionClientProtocol | None = None,
@@ -514,7 +525,6 @@ class BacktestVenue(BaseVenue):
         force_close_before_minutes: int = 15,
     ) -> None:
         super().__init__(
-            data_source,
             calendar=calendar,
             execution_client=execution_client,
             logger=logger,

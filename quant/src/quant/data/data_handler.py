@@ -163,8 +163,8 @@ class AlpacaDataHandler:
         # so the disk probe runs once per seed; the hot path is a lookup.
         self._mem_head_cache: dict = {}
         self._mem_head_lock = threading.RLock()
-        # The currently-active stream basket (symbols, interval): the diff
-        # target for `reconcile_streams`, so an unchanged basket is a no-op.
+        # The currently-active stream basket (symbols, interval). Re-deriving
+        # the basket compares against it, so an unchanged basket is a no-op.
         self._active_bar_stream: tuple[tuple[str, ...], str | None] | None = None
 
     def seed_mem_bars(self, ticker, interval, adjustment, frame, seed_end=None) -> None:

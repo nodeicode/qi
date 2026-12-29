@@ -4,11 +4,11 @@ Unified Backtester — environment adapter over the backtest venue.
 
 Architecture (strategy-driven):
 
-  1. **Lazy replay** — the run's data source is a ``BacktestDataHandler`` that
-     loads a series on its first read and keeps it. Nothing is declared up
+  1. **Lazy replay** — the strategy's data source is a ``BacktestDataHandler``
+     that loads a series on its first read and keeps it. Nothing is declared up
      front: a strategy's ``fetch`` names what it wants at the call site.
-  2. **One run** — the venue's data source serves the replay buffer; the
-     strategy drives itself: ``asyncio.run(strategy.run(venue))`` consumes
+  2. **One run** — the strategy is handed that replay buffer and drives
+     itself: ``asyncio.run(strategy.run(venue))`` consumes
      the strategy's ``fetch`` serially, dispatches each frame through the
      author body ``decide``, and submits typed orders to the backtest venue's
      execution client (the fill seam) — the exact same code path the live
@@ -89,7 +89,8 @@ class Backtester(BaseBacktester):
                 f"{registered_venues()}"
             )
         # The run always fills through the deterministic simulation-timeline
-        # venue; its data source / execution client are wired in ``_simulate``.
+        # venue; its execution client is wired in ``_simulate``, which also
+        # injects the strategy's replay data source.
         self._venue = venue_by_name("backtest")
         self.venue = self._venue.id
 
@@ -139,8 +140,8 @@ class Backtester(BaseBacktester):
     def run_backtest(self) -> pd.DataFrame:
         """Drive the strategy's own run over the seeded venue.
 
-        1. Prefetch each declared subscription's windows (replay buffers).
-        2. Seed the per-run data handler + wire the venue.
+        1. Build the per-run replay data source and inject it on the strategy.
+        2. Wire the venue's execution client.
         3. ``strategy.run(venue)`` → the venue simulates fills for each frame.
         """
         self._simulate()
@@ -195,7 +196,11 @@ class Backtester(BaseBacktester):
             loader=self.data_handler.get_data,
             window=(self.preload_start, self.end_date),
         )
-        self._venue.data_source = self._source
+        # The strategy owns its source: the replay handler is injected here, so
+        # ``fetch`` reads the run window exactly as a live strategy reads its
+        # broker-backed handler. The venue stays identity + session + account +
+        # execution and holds no data.
+        self.strategy.data = self._source
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 

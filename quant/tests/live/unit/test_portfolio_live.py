@@ -163,7 +163,7 @@ class TestAlpacaVenueAccountAccess:
             [_broker_position("SPY", 10, 100.0, 110.0)],
             5_000.0,
         )
-        venue = AlpacaVenue(clients={}, data_source=MagicMock(), account=account)
+        venue = AlpacaVenue(clients={}, account=account)
         pf = venue.reconstruct_portfolio()
         assert pf is not None
         assert pf.position("alpaca", "SPY") is not None

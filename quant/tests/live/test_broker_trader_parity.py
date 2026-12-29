@@ -108,15 +108,17 @@ class _Strat(StrategyBase):
         super().__init__()
 
     async def fetch(self, venue: Any, *, stop=None, run_start=None):
-        """Replay the venue's served ``(SPY, bars, 1m)`` grid — the same
-        get_data-driven walk the backtest fetch uses."""
-        sub = (self.config.instruments[0], "bars", "1m")
-        grid = venue.get_data(*sub, _PROBE_START, _PROBE_END)
+        """Replay the injected source's ``(SPY, bars, 1m)`` grid — the same
+        source-driven walk the backtest fetch uses."""
+        instrument = self.config.instruments[0]
+        grid = self.data.get_data(instrument, "bars", "1m", _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         for ts in grid.sort_index().index:
             closed = closed_bar_asof(ts, "1m")
-            window = venue.get_data(*sub, closed - pd.Timedelta(days=1), closed)
+            window = self.data.get_data(
+                instrument, "bars", "1m", closed - pd.Timedelta(days=1), closed
+            )
             yield Delivered(window, ts, "1m")
 
     def decide(self, data, portfolio) -> list:
@@ -215,8 +217,9 @@ def _build_broker_trader():
 
     Strategy loading + the data handler are stubbed so the trader constructs
     as in production (no network/credentials); the ``alpaca`` venue is then
-    re-wired to the mocked broker account (venue-owned auth + account access)
-    + the deterministic bar handler.
+    re-wired to the mocked broker account (venue-owned auth + account access),
+    while the strategy keeps the deterministic bar handler the trader injected
+    as its data source.
     """
     broker = _Broker()
     mock_dh = MagicMock()
@@ -229,13 +232,14 @@ def _build_broker_trader():
         trader = UnifiedTrader()
 
     # Rewire the alpaca venue: broker-backed clients + account access (broker
-    # positions/cash) + the deterministic data source serving the strategy.
+    # positions/cash). The strategy already holds its data source, injected by
+    # the trader above; the venue serves no data.
     venue = AlpacaVenue(
         clients={"paper": broker},
-        data_source=mock_dh,
         strategies=[strategy],
         account=AlpacaAccount({"paper": broker}),
     )
+    assert strategy.data is mock_dh  # the trader's per-venue source injection
     venue.execution_client = _SeamExecutionClient(broker)
     # The mocked-broker test drives the decision pipeline at a fixed 09:30
     # clock, outside the venue's default US-session window; force it open so

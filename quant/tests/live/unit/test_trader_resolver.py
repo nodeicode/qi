@@ -2,8 +2,8 @@
 
 Covers the ``live-trading`` spec's venue-resolution requirement: same-venue
 strategies share one venue instance, distinct ids become distinct concurrent
-venues, an unknown id fails loudly, and each venue's data source serves its own
-strategies (per-venue data sourcing + stream reconcile).
+venues, an unknown id fails loudly, and each venue id's data source is the one
+injected onto its own strategies (per-venue data sourcing).
 """
 
 from __future__ import annotations
@@ -24,8 +24,7 @@ class _StubVenue:
 
     id = "stub"
 
-    def __init__(self, *, data_source=None, strategies=(), clients=None, **kw) -> None:
-        self.data_source = data_source or MagicMock()
+    def __init__(self, *, strategies=(), clients=None, **kw) -> None:
         self.execution_client = MagicMock()
         self.clients = clients or {}
         self.strategies = list(strategies)
@@ -74,8 +73,12 @@ class _Strat(StrategyBase):
 
 
 def _make_trader(strategies) -> UnifiedTrader:
+    # A distinct handler per construction: the trader builds one data source per
+    # venue id, so a single shared return value would hide that.
     with (
-        patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
+        patch(
+            "quant.live.trader.AlpacaDataHandler", side_effect=lambda **kw: MagicMock()
+        ),
         patch("quant.live.trader.load_strategies", return_value=strategies),
     ):
         return UnifiedTrader()
@@ -101,16 +104,22 @@ def test_unknown_venue_fails_loudly() -> None:
         _make_trader([_Strat("a_paper", "no_such_venue")])
 
 
-def test_each_venue_keeps_its_own_data_source() -> None:
-    """One venue per registered id, each holding its own data source.
+def test_each_venue_serves_its_strategies_its_own_data_source() -> None:
+    """One venue per registered id, each with its own injected data source.
 
-    Stream provisioning is lazy and per read, so there is no basket to reconcile
-    across venues — the supervisor only keeps the venue bindings distinct.
+    The trader owns one source per venue id and injects it onto that venue's
+    strategies; the venue holds none. Stream provisioning is lazy and per read,
+    so there is no basket to reconcile across venues.
     """
     a = _Strat("a_paper", "alpaca")
     b = _Strat("b_paper", "stub")
     trader = _make_trader([a, b])
 
-    assert trader.venues["alpaca"].data_source is not trader.venues["stub"].data_source
+    assert trader._data_sources["alpaca"] is not trader._data_sources["stub"]
+    assert a.data is trader._data_sources["alpaca"]
+    assert b.data is trader._data_sources["stub"]
+    # The venue is not a data carrier in any form.
+    for venue in trader.venues.values():
+        assert not hasattr(venue, "data_source")
     assert trader.venue_for["a_paper"] is trader.venues["alpaca"]
     assert trader.venue_for["b_paper"] is trader.venues["stub"]

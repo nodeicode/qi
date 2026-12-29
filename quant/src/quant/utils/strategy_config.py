@@ -11,9 +11,9 @@
 The engine-driven knobs the author no longer controls are gone: ``INTERVAL`` /
 ``MANAGE_INTERVAL`` / ``CAPITAL_PER_TRADE`` / ``TICKERS`` and the option-strike
 set are removed. Cadence is named per-call inside the strategy's ``fetch``
-(the data entry reads what it needs through the venue), sizing is the author
-body's own job from the instrument contract facts + the injected portfolio,
-and instrument selection is declared directly. Validation below rejects an
+(the data entry reads what it needs from its own injected data source), sizing
+is the author body's own job from the instrument contract facts + the injected
+portfolio, and instrument selection is declared directly. Validation below rejects an
 obviously-invalid config at construction, naming the offending field, rather
 than surfacing a confusing error deep inside the SDK.
 """

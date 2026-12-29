@@ -7,9 +7,9 @@ and reproducible. No network, no real strategy — the fixture is built from
 scratch so the same bars drive the equity path today and the futures path
 later.
 
-The strategy here reads its daily bars through ``venue.get_data`` (a ``1d``
-subscription): it BUYs on every N-th served bar and exits via the max-hold
-risk rule after ``manage_after_days`` calendar days.
+The strategy here reads its daily ``1d`` bars from ``self.data`` — the replay
+source the backtester injects: it BUYs on every N-th served bar and exits via
+the max-hold risk rule after ``manage_after_days`` calendar days.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ class GoldenEquityStrategy(StrategyBase):
         super().__init__()
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """Yield one ``Delivered`` per closed daily bar, read via the venue.
+        """Yield one ``Delivered`` per closed daily bar, read from ``self.data``.
 
         The served ``(TEST, bars, 1d)`` bar-open grid is walked in order and
         each tick pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
@@ -98,8 +98,14 @@ class GoldenEquityStrategy(StrategyBase):
         per bar. A backtest bounds the grid at ``run_start``; live reacts to
         bars as they close.
         """
-        sub = (self.config.instruments[0], "bars", _CADENCE)
-        grid = venue.get_data(*sub, _PROBE_START, _PROBE_END)
+        source = self.data
+        if source is None:
+            raise RuntimeError(
+                f"strategy {self.name!r} reads daily bars but no data source "
+                "was injected before the run"
+            )
+        instrument = self.config.instruments[0]
+        grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
@@ -110,7 +116,9 @@ class GoldenEquityStrategy(StrategyBase):
             if ts < at_least:
                 continue
             closed = closed_bar_asof(ts, _CADENCE)
-            window = venue.get_data(*sub, closed - lookback, closed)
+            window = source.get_data(
+                instrument, "bars", _CADENCE, closed - lookback, closed
+            )
             yield Delivered(window, ts, _CADENCE)
 
     def decide(self, data, portfolio) -> list[Order]:

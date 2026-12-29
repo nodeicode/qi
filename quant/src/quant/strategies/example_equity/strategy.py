@@ -7,7 +7,7 @@ add-a-strategy recipe). It is **not** tuned for profitability — it is a
 harness, not an edge.
 
 It is written against the strategy-driven surface: ``fetch`` is the strategy's
-own data entry (a ``1h`` bar subscription read through ``venue.get_data``,
+own data entry (it reads ``1h`` bars from its injected ``self.data`` source,
 yielding one ``Delivered`` frame per closed bar) and ``decide(data, portfolio)``
 is the single author body, which BOTH evaluates the portfolio's open positions
 for exits and generates entries. The MA windows stay the legacy 10/30 and the
@@ -19,7 +19,7 @@ sequence is stable over the shipped synthetic fixture — sized on the instrumen
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import pandas as pd
 
@@ -31,6 +31,9 @@ from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
+
+if TYPE_CHECKING:
+    from quant.data.base import DataSourceProtocol
 
 _SYMBOL = "SPY"
 _CADENCE = "1h"
@@ -97,12 +100,19 @@ class ExampleEquityStrategy(StrategyBase):
     name: ClassVar[str] = "example_equity"
     venue: ClassVar[str] = "backtest"
 
-    def __init__(self, config: ExampleEquityConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ExampleEquityConfig | None = None,
+        *,
+        data: DataSourceProtocol | None = None,
+    ) -> None:
         # Config goes through the base constructor (which owns the
         # ``self.config`` instance attribute) so the subclass never shadows the
         # inherited class-attr declaration with a duplicate assignment — the
         # base also validates the venue id + config type at construction.
-        super().__init__(config or ExampleEquityConfig())
+        # ``data`` is the source the host injected (live handler or replay
+        # handler); the strategy owns it and reads it from ``fetch``.
+        super().__init__(config or ExampleEquityConfig(), data=data)
         # Live watermark: the newest bar already delivered. A live worker
         # re-invokes ``run`` in a loop, so this keeps each pass from replaying
         # the served history or deciding the same bar twice.
@@ -110,14 +120,15 @@ class ExampleEquityStrategy(StrategyBase):
 
     # ── data entry ─────────────────────────────────────────────────────────
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """One decision per closed 1h bar, read through the venue.
+        """One decision per closed 1h bar, read from the injected source.
 
-        Reads the venue's served ``(SPY, bars, 1h)`` bar-open stamps (the probe
-        window — the venue trims it to the bars it holds), then for each stamp
-        pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that tick and
-        yields one ``Delivered`` frame. ``now`` is the bar-open stamp: the
-        session gate, the fill clock, and every decision record key on that
-        same deterministic instant.
+        Reads the served ``(SPY, bars, 1h)`` bar-open stamps from ``self.data``
+        (the probe window — the source trims it to the bars it holds), then for
+        each stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
+        tick and yields one ``Delivered`` frame. ``now`` is the bar-open stamp:
+        the session gate, the fill clock, and every decision record key on that
+        same deterministic instant. ``venue`` is taken for the session gate and
+        fill routing only — it never serves data.
 
         Two modes, one generator:
 
@@ -129,8 +140,16 @@ class ExampleEquityStrategy(StrategyBase):
           worker that re-invokes ``run`` never replays it or decides the same
           bar twice. The ``stop`` event ends the pass promptly.
         """
+        source = self.data
+        if source is None:
+            raise RuntimeError(
+                f"strategy {self.name!r} reads 1h bars but was given no data "
+                "source; the host that runs it must inject one "
+                "(the trader attaches a broker-backed handler, the backtester "
+                "a replay handler) before the run"
+            )
         instrument = self.config.instruments[0]
-        grid = venue.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)
+        grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         stamps = grid.sort_index().index
@@ -158,7 +177,7 @@ class ExampleEquityStrategy(StrategyBase):
             # handler's closed-bar trim lands on the identical shape the
             # deterministic backtest served per bar.
             closed = closed_bar_asof(ts, _CADENCE)
-            window = venue.get_data(
+            window = source.get_data(
                 instrument, "bars", _CADENCE, closed - lookback, closed
             )
             if run_start is None:

@@ -9,6 +9,11 @@ registering under the ``quant.datasources`` entry-point group. Importing this
 package never imports alpaca or the terminal ``quant.backtest`` package; both
 built-ins are resolved lazily on request (spec: data-source registration and
 discovery).
+
+The package also owns the read port itself: ``DataSourceProtocol`` (from
+``quant.data.base``) is the one contract any source a strategy reads must
+satisfy, and it lives here rather than on the venue because a venue is
+identity, session, account and execution only.
 """
 
 from quant.data._registry import (
@@ -18,10 +23,12 @@ from quant.data._registry import (
     register_datasource,
 )
 from quant.data.bars import BARS_COLUMNS, validate_bars
+from quant.data.base import DataSourceProtocol
 from quant.data.synthetic_data_handler import SyntheticDataHandler
 
 __all__ = [
     "BARS_COLUMNS",
+    "DataSourceProtocol",
     "SyntheticDataHandler",
     "datasource_offers",
     "find_sources",

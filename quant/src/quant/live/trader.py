@@ -4,25 +4,27 @@ Unified Trader — thin venue orchestrator over per-strategy runs.
 
 Deploys self-contained modular strategies in a multi-threaded runner. Each
 strategy declares a venue (``config.venue``); the trader resolves **one venue
-per declared id** (the venue itself owns broker auth, data sourcing,
-account/portfolio access, ordering, and its session) and runs each strategy
-through it: one worker thread per strategy calls
+per declared id** (the venue itself owns broker auth, account/portfolio access,
+ordering, and its session — never market data) and runs each strategy through
+it: one worker thread per strategy calls
 ``asyncio.run(strategy.run(venue, stop=stop_event))`` — the strategy's own
-``fetch`` loop drives its decisions, no shared heartbeat or engine tick.
+``fetch`` loop drives its decisions, no shared heartbeat or engine tick. The
+trader builds one broker-backed data source per venue id and injects it onto
+every strategy that venue serves, so each strategy owns the source it reads.
 The trader holds no broker objects, data handlers, wallets, or session
-trackers: the broker account via the venue's account access is the source of
-truth for live state, and no local ``trader_state.json`` snapshot is read or
-written.
+trackers beyond that per-venue source registry: the broker account via the
+venue's account access is the source of truth for live state, and no local
+``trader_state.json`` snapshot is read or written.
 
 Supported live strategy shape (parity with backtest):
     declares typed instruments and a venue, with a config carrying DATA_DELAY
     (backtest fill-clock delay in minutes, for parity with a delayed live
-    feed) — then implements ``fetch`` (an async generator pulling data
-    through the venue and yielding one ``Delivered`` frame per decision) and
-    the single author body ``decide(data, portfolio)`` that generates entries
-    and evaluates the portfolio's open positions for exits. No internal data
-    fetches inside the author body; data arrives on the strategy's own
-    fetch schedule.
+    feed) — then implements ``fetch`` (an async generator reading the
+    strategy's own injected data source and yielding one ``Delivered`` frame
+    per decision) and the single author body ``decide(data, portfolio)`` that
+    generates entries and evaluates the portfolio's open positions for exits.
+    No internal data fetches inside the author body; data arrives on the
+    strategy's own fetch schedule.
 
 Reference strategy: example_equity (1h bar subscription).
 
@@ -77,28 +79,19 @@ def _strategy_venue_id(strategy) -> str:
 def _build_one_venue(vid, group, *, clients=None, logger=None) -> Any:
     """Construct one live ``Venue`` for a single venue id and its strategies.
 
-    ``alpaca`` builds the self-contained ``AlpacaVenue`` (owns auth, data,
-    account, ordering, session); any other registered live venue is constructed
-    with the same kwargs so an unknown/unsupported id fails loudly. Only called
-    for a venue id with no existing instance (boot, or a config update that
-    introduces a brand-new venue).
+    ``alpaca`` builds the self-contained ``AlpacaVenue`` (owns auth, account,
+    ordering, session); any other registered live venue is constructed with the
+    same kwargs so an unknown/unsupported id fails loudly. Only called for a
+    venue id with no existing instance (boot, or a config update that
+    introduces a brand-new venue). No data source is built or handed here: a
+    venue serves no market data, and the trader injects each strategy's own
+    source separately.
     """
     log = logger or logging.getLogger(__name__)
     try:
         if vid == "alpaca":
-            # The live data source is built here (per venue) and handed to the
-            # venue so it owns data sourcing; construction needs live
-            # credentials, which this boot path expects.
-            return AlpacaVenue(
-                strategies=group,
-                clients=clients,
-                # The handler duck-conforms to the subscription-keyed
-                # ``get_data`` surface the venue wraps; the full protocol
-                # (with the optional settle ``subscribe`` seam) is matched
-                # structurally, so the assignment is narrowed explicitly.
-                data_source=AlpacaDataHandler(clients=clients),
-                logger=log,
-            )
+            # Construction needs live credentials, which this boot path expects.
+            return AlpacaVenue(strategies=group, clients=clients, logger=log)
         return venue_by_name(vid, strategies=group, clients=clients, logger=log)
     except TypeError as e:
         # A registered id that cannot be constructed with the live kwargs (the
@@ -221,6 +214,13 @@ class UnifiedTrader:
 
         self.clients = build_alpaca_clients(self.logger)
 
+        # One broker-backed data source per venue id, owned by the trader and
+        # injected onto every strategy that venue serves — the strategy holds
+        # its own source, the venue holds none. A source is built once per
+        # venue id and reused across config updates, so re-binding strategies
+        # never reopens credentials or discards a warm stream.
+        self._data_sources: dict[str, AlpacaDataHandler] = {}
+
         # Load strategies (validating client keys against the ledger) and
         # resolve one venue per declared venue id. ``raise_on_empty`` makes a
         # config that declared strategies but loaded none fail loudly at boot.
@@ -272,16 +272,21 @@ class UnifiedTrader:
         """(re)resolve venues/venue_for/groupings from the current strategy set.
 
         Called at boot (all venues new) and again after a config update. An
-        already-built venue id is **reused** (same data source + execution
-        client, so a config update never reopens credentials or rebuilds handler
-        state); only genuinely new venue ids are constructed. Each reused
-        venue's execution-client strategy basket is resynced to the now-current
-        group. Only venue bindings are reassigned; venue-owned portfolios are
-        re-derived on the next account refresh.
+        already-built venue id is **reused** (same execution client, so a config
+        update never reopens credentials); only genuinely new venue ids are
+        constructed. Each reused venue's execution-client strategy basket is
+        resynced to the now-current group. Only venue bindings are reassigned;
+        venue-owned portfolios are re-derived on the next account refresh.
+
+        This is also where every strategy is handed its data source: the
+        strategy owns the source and reads it from ``fetch``, so a config update
+        that adds a strategy re-binds the new instance to its venue's source
+        rather than leaving it without one.
         """
         # Existing venues are retained (even when a group is briefly empty) so
         # a later config update that re-introduces the id reuses the venue's
-        # data source + execution client instead of re-opening credentials.
+        # execution client and its data source instead of re-opening
+        # credentials.
         existing: dict[str, Any] = getattr(self, "venues", None) or {}
         grouped: dict[str, list] = {}
         for s in self.strategies:
@@ -294,6 +299,12 @@ class UnifiedTrader:
                     vid, group, clients=self.clients, logger=self.logger
                 )
             venues[vid] = venue
+            source = self._data_sources.get(vid)
+            if source is None:
+                source = AlpacaDataHandler(clients=self.clients)
+                self._data_sources[vid] = source
+            for strategy in group:
+                strategy.data = source
             basket = getattr(
                 getattr(venue, "execution_client", None), "_strategies", None
             )
@@ -305,20 +316,19 @@ class UnifiedTrader:
         return venues, venue_for, grouped
 
     def _stop_streams(self) -> None:
-        """Stop every venue's live stream. Shutdown only.
+        """Stop every strategy data source's live stream. Shutdown only.
 
         Each data source owns its own stream lifecycle; the supervisor just asks
         it to stop. Provisioning is lazy and per read, so there is no basket to
         keep aligned while running — only something to tear down at the end.
         """
-        for venue in self.venues.values():
-            source = getattr(venue, "data_source", None)
+        for vid, source in self._data_sources.items():
             stop = getattr(source, "stop_streams", None)
             if callable(stop):
                 try:
                     stop()
                 except Exception:  # pragma: no cover - defensive shutdown path
-                    self.logger.warning("failed to stop streams for %s", venue.id)
+                    self.logger.warning("failed to stop streams for %s", vid)
 
     def _apply_config_update(self, new_config: dict[str, Any]) -> None:
         """Reconcile running strategies against a config update.
