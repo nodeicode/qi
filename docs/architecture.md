@@ -10,13 +10,16 @@ For the deeper invariants and verification detail, see
 ## 1. The one pipeline
 
 ```
-strategy ──▶ StrategyBase.run(venue)     (one frame per fetched Delivered)
+strategy's own handlers (self.bars, …)  ◀── read from fetch: get_data(...)
+                │
+                ▼  one Delivered frame per decision
+strategy ──▶ StrategyBase.run(venue)
                 │  per frame: session gate → portfolio snapshot from the
                 │  venue → decide(data, portfolio) → submit typed orders →
                 │  deterministic record (streamed to the monitor)
                 ▼
-                 Venue  ◀── the ONLY environment difference
-          (id + session calendar + data source + execution client)
+                 Venue  ◀── the environment seam
+          (id + session calendar + account access + execution client)
                 │
         ┌───────┴─────────┐
    BacktestVenue       AlpacaVenue
@@ -25,16 +28,24 @@ strategy ──▶ StrategyBase.run(venue)     (one frame per fetched Delivered)
 
 - **Strategy base** (`quant.core.strategy.StrategyBase`) owns the deterministic
   decision path: its `run(venue)` consumes the strategy-authored `fetch` (an
-  async generator over the venue) and per frame gates by session, snapshots the
-  portfolio from the venue, drives the author body `decide(data, portfolio)`,
-  submits typed orders to the venue, and appends the deterministic record —
-  identical in both environments.
-- **Venue** is the single environment seam: a broker-and-session unit that
-  answers `session_for`, holds a `data_source`, and exposes an
-  `execution_client`. In backtest (BacktestVenue) the client simulates fills;
-  live (AlpacaVenue) it reconciles broker fills into the same Portfolio. Because
-  the seam is *only* there, drift is attributable to the venue client, not the
-  pipeline.
+  async generator that reads the handlers the strategy holds) and per frame
+  gates by session, snapshots the portfolio from the venue, drives the author
+  body `decide(data, portfolio)`, submits typed orders to the venue, and appends
+  the deterministic record — identical in both environments.
+- **Data** is the strategy's own: a strategy holds the handlers it reads
+  (`self.bars`, …) and calls `get_data(instrument, kind, cadence, start, end)`
+  in `fetch`. A host supplies them at construction — the backtester builds the
+  run's per-role replay handlers and constructs the strategy through
+  `strategy_build`; the live trader builds one handler per data role and its
+  loader constructs each strategy through the builder the registry declares.
+  Backtest and live therefore run the
+  same read signature over the same canonical bar frame.
+- **Venue** is the environment seam: a broker-and-session unit that answers
+  `session_for`, exposes account access and an `execution_client`, and holds no
+  data. In backtest (BacktestVenue) the client simulates fills; live
+  (AlpacaVenue) it reconciles broker fills into the same Portfolio. Because the
+  environment differs only in that client (and in the handler the host bound),
+  drift is attributable to the venue client or the data, not the pipeline.
 - **Determinism** is enforced architecturally and by test: two-process golden
   replay (`test_determinism_two_process.py`) plus golden regression
   (`test_golden_example_equity.py` / `test_golden_regression.py`) prove the
@@ -44,12 +55,13 @@ strategy ──▶ StrategyBase.run(venue)     (one frame per fetched Delivered)
 ## 2. The invariants that hold it together
 
 1. **One pipeline** — backtest and live both run `StrategyBase.run(venue)`;
-   only the venue (its data source + execution client) differs.
+   they differ only in the environment: the venue's execution client and the
+   concrete handlers the host binds onto the strategy. A venue serves no data.
 2. **Adjusted bars** — signals run on adjusted bars only; `Raw_Close` is
    backtest-only execution.
-3. **Bar-driven scheduling** — the strategy's `fetch` walks closed bars served
-   through the venue and yields one frame per decision; no intra-fetch data
-   fetches beyond lookback windows, no ad-hoc clocks.
+3. **`fetch` is the strategy's schedule** — it walks the closed bars its
+   handlers serve and yields one frame per decision; no polling, no ad-hoc
+   clocks, and `decide` never reads data.
 4. **Determinism** — pipeline decisions are a pure function of inputs, guarded
    the golden two-process test.
 5. **Import layering is enforced by a test** — `quant.utils` is a leaf;
@@ -69,10 +81,10 @@ test, not taste:
 | 4 | instrument | `quant.instruments` | yes (ontology root) |
 | 5 | observability | `quant.observability` | no (universal) |
 | 6 | config | `quant.config` | no (universal) |
-| 7 | data | `quant.data` / `DataSourceProtocol` | no (universal) |
+| 7 | data | `quant.data` (concrete handlers) | no (universal) |
 | 8 | engine | `quant.core.strategy` | yes |
 
-**Replaceable** (guarded by conformance): venue, data source, execution client,
+**Replaceable** (guarded by conformance): venue, data handler, execution client,
 instrument. **Pinned**: the decision sequence (`StrategyBase.run`) and
 portfolio/position accounting — this is where parity lives, so it is the least
 replaceable. Anything narrow,
@@ -83,8 +95,8 @@ deliberately **not** a primitive.
 
 | Area | Path |
 |---|---|
-| Decision engine, protocols, sizing | `quant/src/quant/core/` |
-| Data source + MemBars fast path + cache | `quant/src/quant/data/` |
+| Decision engine (one pipeline), sizing | `quant/src/quant/core/` |
+| Data handlers + live stream/in-memory store + cache | `quant/src/quant/data/` |
 | Backtest driver, fill simulation, metrics | `quant/src/quant/backtest/` |
 | Strategy registry / entry points + reference strategy | `quant/src/quant/strategies/` |
 | Trader loop, executors, monitor, config, session | `quant/src/quant/live/` |
@@ -109,7 +121,7 @@ deliberately **not** a primitive.
 ## 6. Extending without forking
 
 Extensibility is protocol seams + registry lines — see `docs/extensibility.md`
-for runnable recipes (add strategy / data source / venue / execution client /
+for runnable recipes (add strategy / data handler / venue / execution client /
 build on observability) and the `agents/*.md` index in `AGENTS.md` for each
 subsystem's invariants and extension points.
 

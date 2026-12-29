@@ -19,13 +19,15 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 ## 1. Invariants (do not break without discussion)
 
 1. **One pipeline.** Backtest and live both run `StrategyBase.run(venue)`;
-   live and backtest differ **only** in the venue (its data source +
-   execution client).
+   live and backtest differ **only** in the environment: the venue's execution
+   client and the concrete data handlers the host binds on the strategy. A
+   venue never holds or serves data.
 2. **Adjusted-bar invariant.** Signals run on adjusted bars only; `Raw_Close`
    is backtest-only execution.
-3. **Bar-driven scheduling.** `INTERVAL` (signal) and `MANAGE_INTERVAL`
-   (manage) gates drive the tick; no intra-`generate_signals` data fetches or
-   ad-hoc clocks.
+3. **The strategy owns its schedule.** `fetch` decides what to read and when,
+   through the handlers the strategy holds; `decide` is a pure function of the
+   delivered frame and the portfolio — it never reads data, polls a timer or
+   reads a clock.
 4. **Determinism.** Pipeline decisions are a pure function of (strategy,
    config, bars, venue effects), guarded by two-process golden replay tests
    (`quant/tests/backtest/test_determinism_two_process.py`,
@@ -108,13 +110,13 @@ for the area you are changing. Links reference files in this tree (resolve-check
 
 | Doc | Subsystem | Covers |
 |---|---|---|
-| [`agents/decision-engine.md`](agents/decision-engine.md) | engine | one pipeline, determinism, bar-driven scheduling |
+| [`agents/decision-engine.md`](agents/decision-engine.md) | engine | one pipeline, determinism, the strategy-owned schedule |
 | [`agents/portfolio.md`](agents/portfolio.md) | portfolio | fills-only Position, aggregation, snapshot/recovery |
-| [`agents/venue.md`](agents/venue.md) | venue | broker+session unit, naive-UTC, backtest determinism |
-| [`agents/data-access.md`](agents/data-access.md) | data | `DataSourceProtocol`, settled-bar rule, offline example |
+| [`agents/venue.md`](agents/venue.md) | venue | broker+session+account unit (no data), naive-UTC, backtest determinism |
+| [`agents/data-access.md`](agents/data-access.md) | data | concrete handlers and their `get_data` read, settled-bar rule, offline example |
 | [`agents/config.md`](agents/config.md) | config | version-checked poll, local-first, plugin backends |
 | [`agents/observability.md`](agents/observability.md) | observability | spans (age ∥ duration), emitter, extension |
-| [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyBase` fetch/decide/run, one registry line, add-a-strategy example |
+| [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyBase` fetch/decide/run, strategy-owned handlers injected at construction, the registry `build=` instruction, one registry line, add-a-strategy example |
 | [`agents/live-trading.md`](agents/live-trading.md) | live trader | thin venue orchestrator, broker-as-source-of-truth, no snapshot file |
 
 **Scheduled under their owning task groups** (referenced, but not yet shipped):

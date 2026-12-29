@@ -32,12 +32,15 @@ def _run_once() -> dict:
     cfg = make_example_config()
     bt = Backtester(
         cfg,
-        ExampleEquityStrategy(cfg),
+        None,
         START_DATE,
         END_DATE,
         TICKER,
         verbose=False,
         data_handler=ExampleEquityDataHandler(),
+        strategy_build=lambda env: ExampleEquityStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()

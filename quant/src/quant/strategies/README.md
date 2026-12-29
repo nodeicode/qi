@@ -3,9 +3,9 @@
 This document outlines the requirements for writing strategy modules in
 `quant/strategies/`. Every strategy is one class + one registry line, built on
 the strategy-driven surface: it declares typed instruments and a venue, writes
-a data entry (`fetch`) that reads windows from its own injected data source
-(`self.data`) and yields one frame per decision, and implements a single author
-body `decide(data, portfolio)` that BOTH evaluates the portfolio's existing
+a data entry (`fetch`) that reads windows from the handlers the strategy holds
+and yields one frame per decision, and implements a single author body
+`decide(data, portfolio)` that BOTH evaluates the portfolio's existing
 positions for exits and generates entries. The base (`StrategyBase`) drives that one body in
 backtest and live identically — there is no engine or node pipeline anywhere
 in the SDK.
@@ -21,8 +21,8 @@ in the SDK.
 > submission, deterministic record — so your strategy never needs to know
 > whether it is running live or in backtest. The environment differences are
 > the venue object (its session calendar and execution client) and the data
-> source the host injects onto `self.data`; a venue never serves market data.
-> See [`quant/core/README.md`](../core/README.md) for the run diagram.
+> handlers your strategy is constructed with; a venue never serves market
+> data. See [`quant/core/README.md`](../core/README.md) for the run diagram.
 
 ## 1. Directory Structure
 
@@ -52,21 +52,26 @@ The author writes two pieces:
 
 ```python
 async def fetch(self, venue, *, stop=None, run_start=None):
-    """Async generator: read deterministic windows from self.data and yield
-    one Delivered(data, now, cadence) per decision."""
+    """Async generator: read deterministic windows from your own handler and
+    yield one Delivered(data, now, cadence) per decision."""
     ...
 
 def decide(self, data, portfolio) -> list[Order]:
 ```
 
 - `fetch` — the strategy-authored data entry; names its series at the call
-  site and reads it from the injected source,
-  `self.data.get_data(instrument, kind, cadence, start, end)`. The source is
-  injected by the host: the trader attaches a broker-backed live handler, the
-  backtester a replay handler over the run window. A strategy that reads
-  nothing may leave `self.data` unset; one that reads must raise its own clear
-  error when no source was injected. `venue` is taken for the session gate and
-  order submission only — it never serves data, so never read bars through it.
+  site and reads it from a handler the strategy holds,
+  `self.bars.get_data(instrument, kind, cadence, start, end)`. Your strategy
+  owns that handler and receives it through its own constructor
+  (`def __init__(self, config=None, *, bars: Any = None)`), storing it on
+  whatever attribute reads best — and taking **several** parameters when you
+  need several series (bars from one, quotes from another, a reference series
+  from a third); nothing requires them to share an interface. `StrategyBase`
+  itself has no data slot, so a strategy that reads nothing takes neither the
+  parameter nor a handler. A strategy that does read must raise its own clear
+  error when it was constructed without one. `venue` is taken for the session
+  gate and order submission only — it never serves data, so never read bars
+  through it.
 - `decide` — the entire decision logic, run on one delivered frame at a time:
   `data` is the delivered window (closed adjusted bars; `events.bars(symbol)`
   style empty frames no longer exist — the frame itself is what was fetched);
@@ -95,12 +100,55 @@ SDK.
 
 Your strategy participates in steps 1's data production (via `fetch`) and
 step 2's decision only. Scheduling is bar-driven: `fetch` yields one frame per
-closed bar at the cadence it chooses, read through `self.data`. Nothing is
-declared up front — the series is named at each read call, and the trader
-builds one data source per venue id and injects it onto every strategy that
-venue serves.
+closed bar at the cadence it chooses, read through a handler it holds. Nothing
+is declared up front — the series is named at each read call, and the trader
+builds one handler per data role and constructs every strategy with the named
+map.
 
-## 4. Example
+## 4. Registry entry: how a host builds your strategy
+
+One registry line registers the class under its name:
+
+```python
+register_strategy("my_strategy", MyStrategy)
+```
+
+A generic host (the live trader) must build the class itself, so a strategy
+that takes a data handler adds the construction instruction as well:
+
+```python
+register_strategy(
+    "my_strategy",
+    MyStrategy,
+    build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
+)
+```
+
+`env` is the small environment object the host defines — the live trader passes
+a `LiveEnv(handlers, client_name, config)`, where `handlers` maps the role a
+strategy reads ("bars", "quotes", …) to the handler the host built for it. A
+strategy with several handlers names each role:
+
+```python
+register_strategy(
+    "my_strategy",
+    MyStrategy,
+    build=lambda env: MyStrategy(
+        env.config,
+        bars=env.handlers["bars"],
+        quotes=env.handlers["quotes"],
+    ),
+)
+```
+
+The builder returns a fully constructed instance; no host inspects or patches
+it afterwards. The registry is a construction instruction, not a data
+interface: the strategy never sees it, and a role the host did not provide
+fails the build loudly instead of reading nothing. A strategy that needs
+nothing injected registers without `build=` and is constructed with no
+arguments.
+
+## 5. Example
 
 `quant/strategies/example_equity/` is the canonical reference: a 1h SPY
 moving-average crossover implementing exactly the surface above. Model new

@@ -14,57 +14,50 @@ The entry-point *name* is the strategy name used with ``get_strategy``; the
 entry-point *value* is a ``module:attr`` reference to the strategy class.
 Registry lookup order is built-in registry first, then the entry-point group.
 Unknown names raise a ``ValueError`` listing the names that are available.
+
+A registration may also declare **how a host builds that strategy**:
+:func:`register_strategy` takes an optional ``build`` callable that the host
+invokes with its own environment object (the handler a strategy must read, the
+client it trades through) and that returns a constructed instance.
+:func:`get_builder` reads it back. A strategy that needs nothing injected
+registers no builder and hosts construct it with no arguments.
 """
 
 from __future__ import annotations
 
-from importlib.metadata import entry_points
+from quant.strategies._registry import (
+    STRATEGY_ENTRY_POINT_GROUP,
+    STRATEGY_REGISTRY,
+    StrategyBuilder,
+    get_builder,
+    get_strategy,
+    register_strategy,
+)
+from quant.strategies.example_equity.strategy import (
+    ExampleEquityConfig,
+    ExampleEquityStrategy,
+)
 
-from quant.strategies.example_equity.strategy import ExampleEquityStrategy
+# The reference strategy reads a bar series, so its registration carries the
+# construction instruction a host follows: hand it the host's bar handler and
+# the config to run on. The builder receives whatever environment object the
+# host defines — the live trader passes a ``LiveEnv`` whose ``handler`` is the
+# broker-backed handler for the strategy's venue.
+register_strategy(
+    "example_equity",
+    ExampleEquityStrategy,
+    build=lambda env: ExampleEquityStrategy(
+        env.config or ExampleEquityConfig(), bars=env.handlers["bars"]
+    ),
+)
 
-# The entry-point group under which plugin distributions register strategies.
-STRATEGY_ENTRY_POINT_GROUP = "quant.strategies"
-
-# Built-in strategies are resolvable without any installed entry points. The
-# reference strategy `example_equity` is also registered under the entry-point
-# group in this SDK's own pyproject so the group is exercised end-to-end.
-STRATEGY_REGISTRY = {
-    "example_equity": ExampleEquityStrategy,
-}
-
-
-def _entry_point_strategy(name: str):
-    """Return the strategy class registered under ``name`` via an entry point.
-
-    Returns ``None`` when no entry point matches. The matching entry point's
-    value is a ``module:attr`` reference that is loaded lazily.
-    """
-    for ep in entry_points(group=STRATEGY_ENTRY_POINT_GROUP):
-        if ep.name == name:
-            return ep.load()
-    return None
-
-
-def _available_strategies() -> list[str]:
-    """Sorted strategy names resolvable from built-ins and the entry-point group."""
-    names = set(STRATEGY_REGISTRY)
-    names.update(ep.name for ep in entry_points(group=STRATEGY_ENTRY_POINT_GROUP))
-    return sorted(names)
-
-
-def get_strategy(name: str):
-    """Resolve the strategy class registered under ``name``.
-
-    Resolution order: the built-in registry first, then the
-    ``quant.strategies`` entry-point group (any installed plugin distribution).
-    An unknown name raises a ``ValueError`` listing the available names.
-    """
-    strategy = STRATEGY_REGISTRY.get(name)
-    if strategy is None:
-        strategy = _entry_point_strategy(name)
-    if strategy is None:
-        available = ", ".join(_available_strategies())
-        raise ValueError(
-            f"Strategy '{name}' not found. Available strategies: {available}"
-        )
-    return strategy
+__all__ = [
+    "STRATEGY_ENTRY_POINT_GROUP",
+    "STRATEGY_REGISTRY",
+    "ExampleEquityConfig",
+    "ExampleEquityStrategy",
+    "StrategyBuilder",
+    "get_builder",
+    "get_strategy",
+    "register_strategy",
+]

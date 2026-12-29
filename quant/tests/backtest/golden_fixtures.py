@@ -7,14 +7,15 @@ and reproducible. No network, no real strategy — the fixture is built from
 scratch so the same bars drive the equity path today and the futures path
 later.
 
-The strategy here reads its daily ``1d`` bars from ``self.data`` — the replay
-source the backtester injects: it BUYs on every N-th served bar and exits via
-the max-hold risk rule after ``manage_after_days`` calendar days.
+The strategy here reads its daily ``1d`` bars from ``self.bars`` — the handler
+the backtester injects at construction through ``strategy_build``: it BUYs on
+every N-th served bar and exits via the max-hold risk rule after
+``manage_after_days`` calendar days.
 """
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -80,6 +81,7 @@ class GoldenEquityStrategy(StrategyBase):
         self,
         config: BaseStrategyConfig | None = None,
         *,
+        bars: Any = None,
         n: int = 7,
         manage_after_days: int = 5,
     ):
@@ -87,10 +89,13 @@ class GoldenEquityStrategy(StrategyBase):
         # Max-hold exit = ``manage_after_days`` calendar days (deterministic).
         self.config.MAX_HOLDING_MINUTES = max(1, int(manage_after_days) * 24 * 60)
         self._n = max(1, int(n))
+        # The bar handler the run injects at construction — this strategy's own
+        # attribute; the base class carries no data slot.
+        self.bars: Any = bars
         super().__init__()
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """Yield one ``Delivered`` per closed daily bar, read from ``self.data``.
+        """Yield one ``Delivered`` per closed daily bar, read from ``self.bars``.
 
         The served ``(TEST, bars, 1d)`` bar-open grid is walked in order and
         each tick pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
@@ -98,11 +103,11 @@ class GoldenEquityStrategy(StrategyBase):
         per bar. A backtest bounds the grid at ``run_start``; live reacts to
         bars as they close.
         """
-        source = self.data
+        source = self.bars
         if source is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads daily bars but no data source "
-                "was injected before the run"
+                f"strategy {self.name!r} reads daily bars but was constructed "
+                "without a bar handler; build it with bars=<handler>"
             )
         instrument = self.config.instruments[0]
         grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)

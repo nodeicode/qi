@@ -38,12 +38,15 @@ def _run_once() -> dict:
     cfg = make_config()
     bt = Backtester(
         cfg,
-        GoldenEquityStrategy(cfg),
+        None,
         START_DATE,
         END_DATE,
         TICKER,
         verbose=False,
         data_handler=FakeDataHandler(days=60),
+        strategy_build=lambda env: GoldenEquityStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()

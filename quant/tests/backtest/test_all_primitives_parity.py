@@ -134,11 +134,9 @@ def build_venue() -> BacktestVenue:
 def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient:
     """Wire one venue with the run's exec client + the strategy's replay source."""
     # The replay source loads lazily from the injected handler on the strategy's
-    # first read — no prefetched frames to seed. The strategy owns it; the venue
-    # owns session + execution only.
-    handler = BacktestDataHandler(loader=bt.data_handler.get_data)
-    bt._source = handler
-    bt.strategy.data = handler
+    # first read — no prefetched frames to seed. The strategy already owns its
+    # bar handler (its constructor was given it); the venue owns session +
+    # execution only and serves no data.
     client = bt._build_execution_client()
     venue.execution_client = client
     return client
@@ -147,24 +145,27 @@ def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient
 def drive_strategy_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     """The direct strategy-run path: one ``strategy.run(venue)``.
 
-    Seeds the replay handler and injects it on the strategy exactly as
+    Builds the replay handler, constructs the strategy with it exactly as
     ``Backtester`` does, wires the venue's execution client, and runs the
     strategy's own ``fetch`` → author body → venue fill loop as a single
     coroutine — the same one-loop driver the collapsed ``Backtester`` uses.
     Never invokes ``run_backtest``.
     """
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
+    data_handler = ExampleEquityDataHandler()
+    handler = BacktestDataHandler(loader=data_handler.get_data)
     bt = Backtester(
         cfg,
-        ExampleEquityStrategy(cfg),
+        ExampleEquityStrategy(cfg, bars=handler),
         START_DATE,
         END_DATE,
         TICKER,
         verbose=False,
-        data_handler=ExampleEquityDataHandler(),
+        data_handler=data_handler,
         portfolio=pf,
         venue=venue.id,
     )
+    bt._source = handler
     client = _seed_venue(bt, venue)
 
     # Backtest replay mode: ``run_start`` bounds delivery to the run window
@@ -210,22 +211,22 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     to the backtest path (only venue fills differ).
     """
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
+    data_handler = ExampleEquityDataHandler()
+    handler = BacktestDataHandler(loader=data_handler.get_data)
+    strategy = ExampleEquityStrategy(cfg, bars=handler)
     bt = Backtester(
         cfg,
-        ExampleEquityStrategy(cfg),
+        strategy,
         START_DATE,
         END_DATE,
         TICKER,
         verbose=False,
-        data_handler=ExampleEquityDataHandler(),
+        data_handler=data_handler,
         portfolio=pf,
         venue=venue.id,
     )
-    handler = BacktestDataHandler(loader=bt.data_handler.get_data)
     bt._source = handler
-    bt.strategy.data = handler
 
-    strategy = bt.strategy
     strategy.client_name = "paper"  # bind the author body to the stub broker client
     venue.execution_client = LiveExecutionClient(
         venue=venue,
@@ -246,7 +247,7 @@ def drive_backtest_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
     bt = Backtester(
         cfg,
-        ExampleEquityStrategy(cfg),
+        None,
         START_DATE,
         END_DATE,
         TICKER,
@@ -254,6 +255,9 @@ def drive_backtest_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         data_handler=ExampleEquityDataHandler(),
         portfolio=pf,
         venue=venue.id,
+        strategy_build=lambda env: ExampleEquityStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     assert not trades.empty

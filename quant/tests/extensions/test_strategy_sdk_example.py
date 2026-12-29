@@ -5,14 +5,15 @@ that agent doc are reproduced here so the doc's example is backed by a real
 green test, and the strategy-contract scenarios (missing method rejected,
 wrong config-type rejected, valid strategy accepted) hold for it. The example
 strategy is written against the strategy-driven surface: typed instrument +
-a venue, an async ``fetch`` reading windows from the strategy's own injected
-data source (``self.data``), and a single author body ``decide``.
+a venue, an async ``fetch`` reading windows from the bar handler the strategy
+holds (``self.bars``, injected through its own constructor), and a single
+author body ``decide``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import pandas as pd
@@ -66,27 +67,27 @@ class DemoMAConfig(BaseStrategyConfig):
 
 class DemoMAStrategy(StrategyBase):
     """Fast>slow → BUY, fast<slow → exit. One registry line; runs identically
-    in backtest and live (fetch + venue are the only seams; the data source is
-    injected onto ``self.data``)."""
+    in backtest and live (fetch + venue are the only seams; the bar handler is
+    injected into ``self.bars`` by the constructor)."""
 
     name: ClassVar[str] = "demo_ma"
 
-    def __init__(self, config: DemoMAConfig | None = None) -> None:
+    def __init__(self, config: DemoMAConfig | None = None, *, bars: Any = None) -> None:
+        self.bars: Any = bars
         super().__init__(config or DemoMAConfig())
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """Read the daily window from the injected source and yield one frame
+        """Read the daily window from the injected handler and yield one frame
         per bar: the lookback window ending at that bar's close."""
-        get_data = getattr(self.data, "get_data", None)
-        if get_data is None:
+        if self.bars is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads daily bars but no data source "
-                "was injected"
+                f"strategy {self.name!r} reads daily bars but was constructed "
+                "without a bar handler; build it with bars=<handler>"
             )
         start = pd.Timestamp("2024-01-02") - pd.Timedelta(
             days=self.config.PRE_LOAD_DAYS
         )
-        window = get_data(
+        window = self.bars.get_data(
             self.config.instruments[0], "bars", "1d", start, pd.Timestamp("2024-06-28")
         )
         if window is None or window.empty:
@@ -170,11 +171,14 @@ def test_run_drives_decide_and_buys() -> None:
     cfg = DemoMAConfig()
     bt = Backtester(
         cfg,
-        DemoMAStrategy(cfg),
+        None,
         "2024-01-02",
         "2024-06-28",
         "SPY",
         data_handler=SynthDataHandler(),
+        strategy_build=lambda env: DemoMAStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     assert len(trades) >= 1
@@ -233,11 +237,14 @@ def test_offline_backtest_round_trip() -> None:
     cfg = DemoMAConfig()
     bt = Backtester(
         cfg,
-        DemoMAStrategy(cfg),
+        None,
         "2024-01-02",
         "2024-06-28",
         "SPY",
         data_handler=SynthDataHandler(),
+        strategy_build=lambda env: DemoMAStrategy(
+            env.config, bars=env.handlers["bars"]
+        ),
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()

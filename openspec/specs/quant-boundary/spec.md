@@ -12,9 +12,9 @@ so it cannot silently rot as the codebase grows.
 ### Requirement: Live layer imports only public quant surfaces
 
 The live layer (`python/`) MUST import `quant` only through public homes
-(`quant.utils.*`, `quant.core.protocols` for protocol re-exports, and
-`quant.core.strategy` / `quant.core` for `StrategyBase` — the one strategy
-base) and MUST NOT import `quant.backtest`, `quant.strategies`,
+(`quant.utils.*` for shared helpers, `quant.venue.base` / `quant.config.base`
+for protocol types, and `quant.core.strategy` / `quant.core` for `StrategyBase`
+— the one strategy base) and MUST NOT import `quant.backtest`, `quant.strategies`,
 `quant.core._utils`, `quant.data._times`, or any other `quant/*/_*.py` private
 module. The `python/` lint configuration MUST ban these modules at the AST
 level (ruff `TID251` `banned-api`). There is no `quant.core.engine` anymore —
@@ -62,26 +62,26 @@ imports from `quant/core/`); the dependency edge runs strictly
 
 ### Requirement: Protocol definitions have a single home
 
-The shared protocol types MUST be defined once: `DataHandlerProtocol` is the
-venue's `DataSourceProtocol` (defined in `quant/venue/base.py`) re-exported as
-`DataHandlerProtocol` from `quant/core/protocols.py`; `PositionDict` is
-defined in `quant/utils/positions.py` and re-exported there. The deleted
-engine-era types (`TradingEngine`, `StrategyProtocol`, `ExecutorProtocol`) have
-no home. The live layer MUST import these types from `quant.core.protocols`
-(or their defining modules), never from a `quant.core.engine` module that no
-longer exists.
+Every shared protocol type MUST be defined once, in the module that owns the
+seam it describes: `Venue`, `CalendarProtocol` and `ExecutionClientProtocol` in
+`quant/venue/base.py`; `ConfigSource` in `quant/config/base.py`; `PositionDict`
+in `quant/utils/positions.py` and re-exported from `quant.core`. There is no
+`quant.core.protocols` re-export module — a type is imported from the module
+that defines it, so a second copy of a contract cannot exist. Data access has
+no protocol at all: a handler is a concrete object whose `get_data(instrument,
+kind, cadence, start, end)` a strategy calls directly. The deleted engine-era
+types (`TradingEngine`, `StrategyProtocol`, `ExecutorProtocol`) have no home.
 
 #### Scenario: Live layer imports a protocol type
-- **WHEN** `python/trader.py` or `python/protocols.py` imports
-  `DataHandlerProtocol` or `PositionDict`
-- **THEN** the import statement reads `from quant.core.protocols import ...`,
-  and any `from quant.core.engine import ...` fails lint because the module is
-  gone
+- **WHEN** `python/trader.py` imports `PositionDict` or a venue protocol
+- **THEN** the import names the defining module (`quant.utils.positions`,
+  `quant.venue.base`), and any `from quant.core.protocols import ...` fails
+  because that module does not exist
 
-#### Scenario: Runtime re-export from the engine is impossible
-- **WHEN** code tries to import a protocol type from `quant.core.engine`
-- **THEN** the import fails — the engine module was deleted with the
-  strategy-driven rewrite; types live in their single homes above
+#### Scenario: No data protocol to conform to
+- **WHEN** a handler is offered to a strategy
+- **THEN** it needs no base class and no protocol conformance — the only
+  requirement is the `get_data` read the strategy calls
 
 #### Scenario: Definition moves before the boundary is repointed
 - **WHEN** a type's defining module changes
@@ -97,8 +97,7 @@ via ruff `TID251` `banned-api`. Per-file `TID251` exemptions MUST be limited
 to `src/quant/backtest/**`, `src/quant/strategies/**`, and `tests/**`, keeping
 the bans active by default in `core`, `utils`, `data`, and any new package.
 `quant.core.engine` no longer exists, so nothing is (or may be) re-exported
-from it; protocol types are imported from `quant.core.protocols` or their
-defining modules.
+from it; protocol types are imported from the module that defines them.
 
 #### Scenario: Core imports the simulator
 - **WHEN** a module under `src/quant/core/` adds `import quant.backtest`
@@ -114,8 +113,8 @@ defining modules.
 - **WHEN** `quant` code tries to import a protocol type from
   `quant.core.engine`
 - **THEN** the import fails — the engine module was deleted — and the type is
-  imported from `quant.core.protocols` or its defining module
-  (`quant.utils.positions` / `quant.venue.base`)
+  imported from its defining module (`quant.utils.positions` /
+  `quant.venue.base` / `quant.config.base`)
 
 ### Requirement: quant.core._utils stays private to core
 

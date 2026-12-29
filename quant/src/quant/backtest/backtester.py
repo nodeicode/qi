@@ -7,8 +7,11 @@ Architecture (strategy-driven):
   1. **Lazy replay** — the strategy's data source is a ``BacktestDataHandler``
      that loads a series on its first read and keeps it. Nothing is declared up
      front: a strategy's ``fetch`` names what it wants at the call site.
-  2. **One run** — the strategy is handed that replay buffer and drives
-     itself: ``asyncio.run(strategy.run(venue))`` consumes
+  2. **One run** — the backtester is this run's composition root: it builds the
+     replay handler and, when the caller supplies ``strategy_build``, constructs
+     the strategy with that handler (a strategy passed ready-made keeps the
+     handler its own constructor was given). Then
+     ``asyncio.run(strategy.run(venue))`` consumes
      the strategy's ``fetch`` serially, dispatches each frame through the
      author body ``decide``, and submits typed orders to the backtest venue's
      execution client (the fill seam) — the exact same code path the live
@@ -27,17 +30,34 @@ Usage
 >>> trades = bt.run_backtest()
 >>> bt.compute_equity_curve()
 >>> metrics = bt.calculate_performance_metrics()
+
+A strategy that reads bars needs this run's replay handler, which does not
+exist until the run starts. Pass ``strategy_build`` instead of an instance and
+the backtester constructs the strategy with it::
+
+>>> bt = Backtester(
+...     config,
+...     None,
+...     "2024-01-01",
+...     "2024-06-01",
+...     "SPY",
+...     strategy_build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
+... )
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
 
 import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
+from quant.core import StrategyBase
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
     BacktestExecutionClient,
@@ -45,6 +65,25 @@ from quant.venue import (
     venue_by_name,
     venue_registered,
 )
+
+
+@dataclass(frozen=True)
+class BacktestEnv:
+    """What the backtester hands a ``strategy_build`` callable.
+
+    ``handlers`` maps the data role a strategy reads ("bars", "quotes", …) to
+    this run's replay handler for it, so a builder hands over as many as its
+    strategy declares and the strategy itself only ever sees constructor
+    arguments. ``window`` is the ``(preload_start, end_date)`` span those
+    handlers serve (pre-run bars feed lookback only), ``start`` / ``end`` the
+    run window as the driver holds it, and ``config`` the run config.
+    """
+
+    handlers: dict[str, BacktestDataHandler]
+    window: tuple[str, str]
+    start: str
+    end: str
+    config: BaseStrategyConfig
 
 
 class Backtester(BaseBacktester):
@@ -61,10 +100,30 @@ class Backtester(BaseBacktester):
         data_handler=None,
         portfolio=None,
         venue: str = "backtest",
+        *,
+        strategy_build: Callable[[BacktestEnv], StrategyBase] | None = None,
+        data_handlers: Mapping[str, Any] | None = None,
     ):
+        if strategy is None and strategy_build is None:
+            raise ValueError(
+                "Backtester needs a strategy: pass the instance to run, or a "
+                "strategy_build callable that constructs one with this run's "
+                "replay handler (strategy_build=lambda env: "
+                'Strategy(env.config, bars=env.handlers["bars"]))'
+            )
         super().__init__(
             config, strategy, start_date, end_date, ticker, verbose, data_handler
         )
+        # How this run constructs its strategy, when the caller did not hand one
+        # ready-made: the replay handlers exist only once the run starts, so a
+        # bar-reading strategy has to be built inside ``_simulate``.
+        self._strategy_build = strategy_build
+        # One replay handler per data role this run can serve. The run injects
+        # them by name, exactly as the live trader injects its broker-backed
+        # handlers, so the same strategy reads the same roles in both
+        # environments. Defaults to the single bars role the driver has always
+        # served.
+        self._data_handlers = dict(data_handlers or {"bars": self.data_handler})
 
         # The account the author body sizes/exits against:
         # simulated fills stream into this Portfolio through the venue client,
@@ -90,7 +149,7 @@ class Backtester(BaseBacktester):
             )
         # The run always fills through the deterministic simulation-timeline
         # venue; its execution client is wired in ``_simulate``, which also
-        # injects the strategy's replay data source.
+        # builds the strategy when the caller supplied ``strategy_build``.
         self._venue = venue_by_name("backtest")
         self.venue = self._venue.id
 
@@ -140,7 +199,8 @@ class Backtester(BaseBacktester):
     def run_backtest(self) -> pd.DataFrame:
         """Drive the strategy's own run over the seeded venue.
 
-        1. Build the per-run replay data source and inject it on the strategy.
+        1. Build the per-run replay data handler and, when ``strategy_build``
+           was supplied, construct the strategy with it.
         2. Wire the venue's execution client.
         3. ``strategy.run(venue)`` → the venue simulates fills for each frame.
         """
@@ -188,19 +248,41 @@ class Backtester(BaseBacktester):
         ``trader.py``; the backtest venue's execution client is the fill seam
         it submits to, and owns the end-of-run forced-close.
         """
-        # The replay source loads lazily from the injected handler: the
-        # strategy's first read of a series pulls it once, and every later read
-        # is served from the resident frame. Nothing is declared ahead of the run,
-        # so there is no basket to prefetch and none to keep in sync.
-        self._source = BacktestDataHandler(
-            loader=self.data_handler.get_data,
-            window=(self.preload_start, self.end_date),
-        )
-        # The strategy owns its source: the replay handler is injected here, so
-        # ``fetch`` reads the run window exactly as a live strategy reads its
-        # broker-backed handler. The venue stays identity + session + account +
-        # execution and holds no data.
-        self.strategy.data = self._source
+        # One replay handler per named role, each loading lazily from its own
+        # source: first read pulls a series once, later reads serve the resident
+        # frame. Nothing is declared ahead of the run, so there is no basket to
+        # prefetch and none to keep in sync.
+        window = (self.preload_start, self.end_date)
+        handlers: dict[str, BacktestDataHandler] = {}
+        for role, handler in self._data_handlers.items():
+            loader = getattr(handler, "get_data", None)
+            if not callable(loader):
+                raise TypeError(
+                    f"data handler for role {role!r} exposes no get_data; a "
+                    "backtest role needs an object that answers a series read"
+                )
+            handlers[role] = BacktestDataHandler(loader=loader, window=window)
+        if "bars" not in handlers:
+            # The fill engine prices every simulated order from the bars role.
+            raise ValueError(
+                f"backtest data roles must include 'bars' (got {sorted(handlers)})"
+            )
+        self._source = handlers["bars"]
+        # The strategy owns whatever handlers it reads: the replay handler is
+        # injected at construction, so ``fetch`` reads the run window exactly as
+        # a live strategy reads its broker-backed handler, and a strategy that
+        # reads nothing simply ignores it. The venue stays identity + session +
+        # account + execution and holds no data.
+        if self._strategy_build is not None:
+            self.strategy = self._strategy_build(
+                BacktestEnv(
+                    handlers=handlers,
+                    window=(self.preload_start, self.end_date),
+                    start=self.start_date,
+                    end=self.end_date,
+                    config=self.config,
+                )
+            )
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 

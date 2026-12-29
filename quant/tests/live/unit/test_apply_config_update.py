@@ -126,15 +126,15 @@ class TestAdded:
         }
         with patch(
             "quant.live.trader.load_strategies", return_value=[existing, new_instance]
-        ):
+        ) as mock_load:
             trader._apply_config_update(new_config)
 
         assert "bar_paper" in {s.name for s in trader.strategies}
         assert "bar_paper" in trader.venue_for  # bound to a venue for its run
-        # A strategy added by a config update must also be handed the data
-        # source of the venue that serves it; otherwise it starts reading
-        # nothing and cannot make a decision.
-        assert new_instance.data is trader._data_sources["alpaca"]
+        # A strategy added by a config update is composed complete: the loader
+        # constructs it through its registered builder with the handler of the
+        # venue that serves it, so it can read its series from the first tick.
+        assert mock_load.call_args.kwargs["data_handlers"] == trader.data_handlers
         trader._start_worker.assert_called_once_with("bar_paper")
 
     def test_re_added_strategy_gets_fresh_worker(self) -> None:

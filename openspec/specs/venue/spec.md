@@ -2,23 +2,33 @@
 
 ## Purpose
 
-The venue primitive: one swappable unit that is simultaneously the "broker" and the "market session" a strategy trades through — identity, session/calendar state, market-data source, and execution client. Lean and DX-friendly, inspired by the venue concept in Nautilus Trader, without its framework weight.
+The venue primitive: one swappable unit that is simultaneously the "broker" and the "market session" a strategy trades through — identity, session/calendar state, account access, and execution client. Lean and DX-friendly, inspired by the venue concept in Nautilus Trader, without its framework weight. A venue serves **no market data**: each strategy owns the handlers it reads and reads them directly.
 
 ## Requirements
 
 ### Requirement: Venue as a cohesive unit
 
-A venue MUST expose: an identity (`id`), current session/calendar state (open/close/forced-close for the trading date), a market-data source (implementing `DataSourceProtocol`), and an execution client (implementing the execution interface). A strategy/engine MUST address all broker-and-session concerns through its venue object, never scraping them from scattered modules.
+A venue MUST expose: an identity (`id`), current session/calendar state (open/close/forced-close for the trading date), account/portfolio access, broker auth for a live venue, and an execution client (implementing the execution interface). A strategy/engine MUST address all broker-and-session concerns through its venue object, never scraping them from scattered modules.
 
 #### Scenario: One object serves session and broker roles
 GIVEN a strategy bound to a venue
-WHEN it needs open/close times, historical bars, or order submission
-THEN it obtains them from the same venue object via its session, data, and execution surfaces
+WHEN it needs open/close times, the account it trades against, or order submission
+THEN it obtains them from the same venue object via its session, account, and execution surfaces
+
+### Requirement: A venue serves no market data
+
+A venue MUST NOT hold, expose, or dispatch to a market-data source: there is no `data_source` attribute, no `get_data` method and no data-source registry on the venue. A strategy that reads a series MUST own the handler and read it from its own `fetch` (spec `data-access`); a backtest and a live run read the same strategy code and differ in the handler the host binds.
+
+#### Scenario: No data surface on the venue
+- **GIVEN** a constructed venue of any kind
+- **WHEN** its surface is inspected for market-data access
+- **THEN** no data-source attribute or read method exists, and bars are read from
+the handler the strategy itself holds
 
 #### Scenario: Venue type swappable
-GIVEN a strategy configured with `AlpacaVenue` (live) and with `BacktestVenue` (simulation)
+GIVEN a strategy configured with `AlpacaVenue` (live) and with `BacktestVenue` (simulation), each host binding its own handler to the strategy
 WHEN it runs in each environment
-THEN only the venue differs; strategy and decision code are unchanged
+THEN only the venue's execution client and the bound handler differ; strategy and decision code are unchanged
 
 ### Requirement: Session/calendar state
 
@@ -41,7 +51,7 @@ THEN it uses documented default hours and logs the fallback rather than raising
 
 ### Requirement: Canonical timestamp convention
 
-The decision boundary MUST use one canonical timestamp form — UTC-naive instants. Timezone-aware values MUST be confined to venue/data adapters, and anything violating the convention MUST be refused at the boundary.
+The decision boundary MUST use one canonical timestamp form — UTC-naive instants. Timezone-aware values MUST be confined to the venue adapter and the data handlers, and anything violating the convention MUST be refused at the boundary.
 
 #### Scenario: Naive UTC across the boundary
 GIVEN a live tick timestamp

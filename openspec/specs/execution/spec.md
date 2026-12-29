@@ -26,8 +26,11 @@ THEN the round-tripped order equals the original, and the venue/portfolio seams 
 
 The driver (backtester on the backtest root; trader on the live root) MUST
 resolve `config.venue` (a registered venue id) to a `Venue` instance wired
-with its `data_source` and `execution_client` (`quant/venue/base.py` +
-`quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`.
+with its `execution_client` (`quant/venue/base.py` +
+`quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`. The
+venue serves no market data: the driver constructs the strategy with the run's
+data handlers (`strategy_build` in the backtester, the registered builder in
+the live loader).
 Backtest resolves the backtest venue (deterministic fills); live resolves the
 registered live venue (broker-bound). An unknown venue id MUST fail
 construction loudly.
@@ -211,7 +214,8 @@ filled per venue+asset: one fill per instrument (per-leg style), or one fill
 on a synthetic key at a net price (collapse style), with the same style applied
 in backtest and live. Fills may carry venue-defined addon_data; the choice MUST
 NOT require portfolio or engine changes. A venue that introduces a synthetic
-key MUST resolve its price lookups through its own data source.
+key MUST resolve its price lookups through the pricing source wired into its
+execution client, never through the strategy's data handlers.
 
 #### Scenario: Both fill styles settle in the common ledger
 GIVEN a composite order filled per-leg and the same order collapsed to one
@@ -226,8 +230,8 @@ WHEN each reports fills for the same composite order
 THEN both report the same fill style (per-leg or collapsed), differing only in
 fill prices
 
-#### Scenario: Synthetic keys price through the venue's data source
+#### Scenario: Synthetic keys get a resolved mark
 GIVEN a venue that collapsed an order onto a synthetic key
 WHEN the portfolio prices that position from the pricing source
-THEN the venue's data source resolves a mark for the synthetic key, and the
+THEN a mark is resolved for the synthetic key through that source, and the
 position is priced rather than silently skipped

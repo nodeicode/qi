@@ -4,8 +4,8 @@ the "broker" and the "market session" a strategy trades through.
 Identity + session/calendar state + account access + an execution client in one
 object, and nothing else: a venue never holds, attaches, dispatches to or
 exposes a market-data source. Data is the data leaf's concern — each strategy
-owns the source its host injected (see ``quant.data.base.DataSourceProtocol``)
-and reads it from ``fetch``. Timezone lives inside the venue adapters (the
+holds the handlers it reads as its own attributes and reads them from
+``fetch``. Timezone lives inside the venue adapters (the
 Alpaca adapter owns NY→UTC conversion); the decision boundary is always
 **UTC-naive**, which ``to_utc_naive`` enforces.
 """

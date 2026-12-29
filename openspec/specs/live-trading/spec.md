@@ -2,7 +2,13 @@
 
 ## Purpose
 
-Defines the live trader as a thin venue orchestrator: it resolves each declared strategy to a venue (which itself owns broker auth, data sourcing, the portfolio, ordering, and its session) and runs the shared decision engine through that venue, so a strategy's live execution is a truthful preview of its backtest across any number of venues and handlers.
+Defines the live trader as a thin venue orchestrator: it resolves each declared
+strategy to a venue (which itself owns broker auth, the account, ordering, and
+its session), builds one broker-backed handler per data role, constructs each
+strategy with those handlers through the builder its registry entry declares,
+and runs the shared decision pipeline through that venue — so a strategy's live
+execution is a truthful preview of its backtest across any number of venues and
+handlers.
 
 ## Requirements
 
@@ -20,19 +26,57 @@ The live trader MUST resolve every declared strategy to a venue by the venue id 
 - **WHEN** the trader is constructed and runs a tick
 - **THEN** each strategy is dispatched through its own venue and neither is rejected for a conflicting declaration
 
-### Requirement: Live trader addresses broker/data/account concerns through the venue
+### Requirement: Live trader builds one handler per data role and composes with it
 
-The live trader MUST obtain broker clients, served data, order placement, the portfolio, and the session for a strategy exclusively through that strategy's venue. It MUST NOT hold a broker object, a global data handler, a separate portfolio, or a duplicate session tracker; per-venue data sourcing and account state happen inside the venue.
+The live trader MUST build one broker-backed data handler per data role
+("bars", "quotes", …), owned by the trader and reused across config updates (so
+composing a strategy never reopens credentials or discards a warm stream), and
+MUST hand that named map to its loader. The loader MUST construct each strategy
+through the builder its registry entry declares, passing an environment that
+carries the map, so the strategy holds its handlers from construction on; it
+MUST NOT attach anything to a constructed instance. A strategy registered
+without a builder MUST be constructed with no arguments; a strategy that reads
+but was built without a handler raises its own clear error from `fetch`. The
+trader MUST NOT hand a data handler to the venue — a venue serves no data — and
+MUST NOT hold a broker object, a separate portfolio, or a duplicate session
+tracker: broker auth and account state stay on the venue, and the handlers stay
+on the strategies.
 
-#### Scenario: Data sourcing and account live behind the venue
-- **GIVEN** a strategy bound to a venue
-- **WHEN** the trader warms up, serves bars, evaluates the session, or persists account state
-- **THEN** every one of those reads goes through the venue (its data source, portfolio, and session), never through trader-held singletons
+#### Scenario: Strategies hold the roles they read
+- **GIVEN** two strategies that read the "bars" role and one that reads "quotes"
+- **WHEN** the trader composes them
+- **THEN** each holds the handler the trader built for the role its builder
+  asked for, and every venue holds no data handler at all
 
-#### Scenario: Multiple data sources are per-venue
-- **GIVEN** a configuration selecting a distinct data source per venue
-- **WHEN** both venues have active strategies
-- **THEN** each strategy's bars are served by its own venue's data source
+#### Scenario: A config update composes the newly added strategy
+- **GIVEN** a running trader and a config update that adds a strategy
+- **WHEN** the trader reconciles the update
+- **THEN** the added instance is constructed with the named handlers before its
+  worker starts, and the existing handlers are reused rather than rebuilt
+
+#### Scenario: Strategies reading different series stay independent
+- **GIVEN** two strategies that read different series from their own handlers
+- **WHEN** both run
+- **THEN** each read resolves on the handler the trader constructed that
+  strategy with, with no shared protocol between the two
+
+### Requirement: Shutdown stops the handlers it started
+
+On shutdown the trader MUST stop the live ingestion of every handler it built,
+asking each one to stop rather than reaching into its stream internals, and MUST
+be safe when a handler started no stream. A failed stop MUST be logged and MUST
+NOT abort the rest of the shutdown.
+
+#### Scenario: Shutdown stops each handler once
+- **GIVEN** a running trader with handlers for two venue ids
+- **WHEN** it shuts down
+- **THEN** each handler's live ingestion is stopped and reads fall back to
+  cache/REST
+
+#### Scenario: A handler with no stream stops harmlessly
+- **GIVEN** a handler that never started a live stream
+- **WHEN** shutdown stops it
+- **THEN** the call is a no-op and shutdown continues
 
 ### Requirement: Live trader gates the tick on the venue session
 
@@ -120,7 +164,7 @@ actionable message naming the fix, never a bare constructor error.
   worker's stop event and joins it
 
 #### Scenario: A live pass delivers only newly closed bars
-- **GIVEN** a live data source holding a long bar history
+- **GIVEN** a strategy whose bound handler holds a long bar history
 - **WHEN** the strategy's `fetch` runs for the first time and again after a new
   bar closes
 - **THEN** the first pass starts at the newest closed bar (not the history) and

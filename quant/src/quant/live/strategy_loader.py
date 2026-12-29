@@ -1,9 +1,13 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from quant.core import StrategyBase
-from quant.strategies import get_strategy  # layering-ok  (single dynamic-load line)
+from quant.strategies import (  # layering-ok  (dynamic-load seam)
+    get_builder,
+    get_strategy,
+)
 
 # Builds one strategy instance for a (class, declared config, client) triple.
 # The default construction takes no arguments (the class carries its config);
@@ -13,6 +17,25 @@ from quant.strategies import get_strategy  # layering-ok  (single dynamic-load l
 # identity attributes that are not part of the ``StrategyBase`` contract, so it
 # is typed structurally.
 StrategyFactory = Callable[[type[StrategyBase], Any, str], Any]
+
+
+@dataclass(frozen=True)
+class LiveEnv:
+    """What the live trader hands a strategy's registered builder.
+
+    One environment per strategy instance the trader composes. ``handlers``
+    maps the role a strategy reads ("bars", "quotes", …) to the handler the
+    trader built for it, so a builder hands over as many as its strategy
+    declares and the strategy itself only ever sees constructor arguments.
+    ``client_name`` is the registered broker client the instance trades
+    through and ``config`` the config the strategy class declares (``None``
+    when it declares none — entry-level overrides are applied by the loader
+    after construction).
+    """
+
+    handlers: Mapping[str, Any]
+    client_name: str
+    config: Any
 
 
 def _default_factory(
@@ -47,6 +70,39 @@ def _is_legacy_three_method(strategy) -> bool:
     )
 
 
+def _construct(
+    base_name: str,
+    StrategyClass: type[StrategyBase],
+    client_name: str,
+    *,
+    factory: StrategyFactory | None,
+    data_handlers: Mapping[str, Any] | None,
+) -> Any:
+    """Construct one strategy instance for a (strategy entry, client) pair.
+
+    A strategy whose registry entry carries a builder is constructed by that
+    builder, which receives this host's :class:`LiveEnv` — the named handlers
+    are the only thing injected, so the strategy holds them from construction
+    on and never reaches for a provider itself. Every other strategy is
+    constructed by *factory* (the host's own construction, defaulting to
+    ``StrategyClass()``), which is how data-less strategies and
+    plugin-distributed classes keep loading.
+    """
+    declared_config = getattr(StrategyClass, "config", None)
+    builder = get_builder(base_name) if data_handlers is not None else None
+    if builder is None or data_handlers is None:
+        return (factory or _default_factory)(
+            StrategyClass, declared_config, client_name
+        )
+    return builder(
+        LiveEnv(
+            handlers=data_handlers,
+            client_name=client_name,
+            config=declared_config,
+        )
+    )
+
+
 def load_strategies(
     config: dict[str, Any],
     clients: dict,
@@ -54,6 +110,7 @@ def load_strategies(
     *,
     raise_on_empty: bool = False,
     factory: StrategyFactory | None = None,
+    data_handlers: Mapping[str, Any] | None = None,
 ) -> list[StrategyBase]:
     """
     Loads one strategy instance per (strategy, client) pair defined in config.
@@ -78,19 +135,25 @@ def load_strategies(
     calls keep the default so a transient load failure never wipes a running
     strategy.
 
-    *factory* constructs each instance: ``factory(StrategyClass,
+    *data_handlers* is this host's named handler map ("bars", "quotes", …):
+    the loader passes it to the builder a strategy registered, and only a
+    strategy that registered how to build itself is constructed that way —
+    nothing is guessed from the instance or from the venue. A builder reads
+    the roles its strategy declares; a role the host did not provide raises
+    when the builder asks for it.
+
+    *factory* constructs each remaining instance: ``factory(StrategyClass,
     declared_config, client_name) -> strategy``, where *declared_config* is the
     config the class declares (``StrategyClass.config``, ``None`` when it
     declares none) and *client_name* the registered client key the instance is
     for. The loader applies the entry's ``config`` overrides and stamps the
     live identity on the result, so a factory only has to construct. The
     default construction is ``StrategyClass()``; a plugin that needs to inject
-    a data source, an execution client or a telemetry port passes its own.
+    an execution client or a telemetry port passes its own factory.
 
     To add a new client, register it in AlpacaDataHandler (via env vars) and
     reference its key in the 'clients' list — no loader changes required.
     """
-    build = factory or _default_factory
     strategies = []
     declared = config.get("strategies", [])
 
@@ -122,8 +185,12 @@ def load_strategies(
                 continue
 
             try:
-                strategy = build(
-                    StrategyClass, getattr(StrategyClass, "config", None), client_name
+                strategy = _construct(
+                    base_name,
+                    StrategyClass,
+                    client_name,
+                    factory=factory,
+                    data_handlers=data_handlers,
                 )
 
                 # The declarative surface replaced the legacy 3-method contract;

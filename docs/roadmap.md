@@ -22,25 +22,28 @@ replay / parity harness. This is being shaped in the active change
 Support every data *type* Nautilus Trader does, on a schedule that keeps Qi
 boring and truthful while it broadens:
 
-- **[in progress] Bars first.** The dataflow surface ships bars-only
-  (`bars@interval`), matching today's OHLCV reality, so the new strategy shape
-  and venue-order seam land without a data-breadth dependency.
+- **[shipped] Bars first.** The SDK ships bars only — a handler answers the
+  `bars` series (adjusted) and optionally `raw_bars` (unadjusted) at a cadence —
+  matching today's OHLCV reality, so the strategy shape and the venue order seam
+  land without a data-breadth dependency.
 - **Ticks / trades** next — quote/trade streams for the same instruments.
-- **Order-book (L1 → L2)** — top-of-book and depth/delta subscriptions for
+- **Order-book (L1 → L2)** — top-of-book and depth/delta series for
   quote-driven and market-making strategies.
 - **Multi-asset / derived markets** — an underlier plus its option chain, a
   future's front/back monthly contracts, options-on-futures; one strategy
   acting across several instruments.
 
-Each step is a *data-port* widening, not a strategy-surface change: strategies
-declare subscriptions, the cross-strategy data port decides how to fulfill them
-in backtest (replay) and live (stream).
+Each step widens what a handler serves, not the strategy surface: a read
+already names its series at the call site
+(`get_data(instrument, kind, cadence, start, end)`), so a new `kind` is a new
+series on a handler — and the strategy that wants it holds that handler — not a
+new declaration the engine has to fulfil.
 
 ### 2. Re-derive and re-document the correctness story
 
 The parity/truthfulness thesis holds — same strategy body both environments,
-venue as the only seam — but it must be **re-stated** for the reframed
-architecture (author-owns-decision, event-replay determinism) rather than the
+the venue's execution client and the bound handlers as the only seams — but it
+must be **re-stated** for the reframed architecture (author-owns-decision, event-replay determinism) rather than the
 old "engine owns every decision" framing. A later task updates the user-facing
 correctness material (whitepaper, evaluation methodology, extensibility) to
 match. **Specs and internals stay the source of truth through the refactor**;
@@ -77,8 +80,8 @@ nothing dangles; open a small issue or change per item when picked up.
    broker TradingClients, REST + Databento fetch, the MemBars fast path, the
    Arrow cache facade, ws-stream lifecycle, and options reference data. Extract
    into `providers/` (Alpaca REST, Databento), a `mem/` fast path, and a thin
-   handler, keeping the `get_data(subscription)` seam and canonical
-   `BARS_COLUMNS` shape identical. Golden/determinism + live tests gate it.
+   handler, keeping the `get_data(instrument, kind, cadence, start, end)`
+   read and the canonical `BARS_COLUMNS` shape identical. Golden/determinism + live tests gate it.
 2. **Extract `get_historical_data`'s nested paths.** The MemBars / gap-repair /
    full-fetch branches deserve dedicated `_serve_from_mem` / `_repair_gaps` /
    `_assemble_parts` private methods.

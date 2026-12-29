@@ -2,7 +2,7 @@
 
 ### One decision pipeline for production options execution
 
-**Author:** nodeicode · **Status:** draft v1 · **Repo:** `quant-engine` (private)
+**Author:** nodeicode · **Status:** draft v1 · **Repo:** `nodeicode/qi`
 · **Companion docs:** `docs/evaluation-methodology.md`, `docs/architecture.md`
 
 ---
@@ -14,8 +14,9 @@ drift**: the live system is a separate, sloppier reimplementation of the idea
 that was backtested, so the thing that was validated on paper never really
 runs in production. This paper describes a concrete, working alternative: a
 production strategy surface in which the **exact same decision pipeline**
-executes in backtest and live, differing only in the **venue** (whose execution
-client turns a decision into a fill). The invariant is maintained by
+executes in backtest and live, differing only in the **environment** — the
+venue (whose execution client turns a decision into a fill) and the concrete
+data handlers the host binds onto the strategy. The invariant is maintained by
 construction, not by convention, and
 is enforced operationally by a sidecar that re-runs the backtest's decision
 logic live and diffs it against actual decisions.
@@ -52,7 +53,11 @@ backtest:    driver → asyncio.run(strategy.run(backtest_venue))
 The entire decision — session gate, entry/exit evaluation, sizing, submission —
 is identical. The **venue** is the thin environment seam: the backtest venue's
 execution client returns a simulated fill; the live venue's client routes an
-actual order. Everything the optimizer or reviewer wants to inspect lives in
+actual order. A venue never serves market data, so the other half of the
+environment is the handler the host binds onto the strategy — a per-run replay
+handler in backtest, a broker-backed one live — and both answer the same
+`get_data(instrument, kind, cadence, start, end)` read over the same canonical
+bar frame. Everything the optimizer or reviewer wants to inspect lives in
 `fetch` + `decide` + ``run``'s dispatch, so there is structurally no "live
 version" of the logic to drift.
 
@@ -63,9 +68,11 @@ Two invariants make this sound rather than cosmetic:
   decision bar (factor 1.0 after the last corporate action), the strategy sees
   the same price in backtest and live — no lookahead from unadjusted history, and
   no "different data" excuse for divergence.
-- **Bar-driven scheduling.** Both worlds are driven by bars, not by ad-hoc
-  clocks or intra-signal fetches. A bar is a bar whether it comes from history
-  or the feed, so the decision cadence is identical by construction.
+- **The strategy owns its schedule.** `fetch` is the generator that decides
+  when a decision happens — reading the series it holds, never polling a clock
+  and never reading data inside the author body. A bar is a bar whether it comes
+  from history or the feed, so the decision cadence is identical by
+  construction.
 
 ## 3. Enforcing trust at runtime: the sidecar
 

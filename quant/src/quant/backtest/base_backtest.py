@@ -29,8 +29,10 @@ class BaseBacktester:
         self.strategy = strategy
         # Underlying bar feed. Defaults to the equity Alpaca feed for existing
         # callers (behind the ``quant[alpaca]`` extra); callers may inject any
-        # ``DataSourceProtocol`` implementation. Imported lazily so the base
-        # package import graph never requires alpaca-py (brokerless base).
+        # object exposing ``get_data(instrument, kind, cadence, start, end)`` —
+        # the backtester wraps it in a replay handler and hands that to the
+        # strategy. Imported lazily so the base package import graph never
+        # requires alpaca-py (brokerless base).
         if data_handler is not None:
             self.data_handler = data_handler
         else:

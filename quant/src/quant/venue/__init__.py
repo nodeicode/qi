@@ -2,8 +2,8 @@
 
 One swap-able unit that is simultaneously the "broker" and the "market session"
 a strategy trades through: identity + session/calendar state + account access +
-execution client. A venue is not a data source — each strategy owns the source
-its host injected and reads it directly (``quant.data.DataSourceProtocol``).
+execution client. A venue is not a data source — each strategy holds the
+handlers it reads as its own attributes and reads them directly.
 ``AlpacaVenue`` is the live default; ``BacktestVenue`` answers from the
 simulation timeline (determinism). Timezone lives inside the adapters; the
 decision boundary is naive-UTC (``to_utc_naive``).
