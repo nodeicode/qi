@@ -24,7 +24,6 @@ from typing import ClassVar
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.data import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
@@ -104,14 +103,6 @@ class ExampleEquityStrategy(StrategyBase):
         # inherited class-attr declaration with a duplicate assignment — the
         # base also validates the venue id + config type at construction.
         super().__init__(config or ExampleEquityConfig())
-        # The bars the fetch reads. The host (backtester) preloads this
-        # subscription's window, and the live trader unions it to open the
-        # streams — so it is declared on the config (the one declaration home),
-        # built here because the leaf config module may not import ``quant.data``.
-        self.subscriptions: list[Subscription] = [
-            Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
-        ]
-        self.config.subscriptions = self.subscriptions
         # Live watermark: the newest bar already delivered. A live worker
         # re-invokes ``run`` in a loop, so this keeps each pass from replaying
         # the served history or deciding the same bar twice.
@@ -138,8 +129,8 @@ class ExampleEquityStrategy(StrategyBase):
           worker that re-invokes ``run`` never replays it or decides the same
           bar twice. The ``stop`` event ends the pass promptly.
         """
-        sub = Subscription(self.config.instruments[0], Datatype.BARS, _CADENCE)
-        grid = venue.get_data(sub, _PROBE_START, _PROBE_END)
+        instrument = self.config.instruments[0]
+        grid = venue.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)
         if grid is None or grid.empty:
             return
         stamps = grid.sort_index().index
@@ -167,7 +158,9 @@ class ExampleEquityStrategy(StrategyBase):
             # handler's closed-bar trim lands on the identical shape the
             # deterministic backtest served per bar.
             closed = closed_bar_asof(ts, _CADENCE)
-            window = venue.get_data(sub, closed - lookback, closed)
+            window = venue.get_data(
+                instrument, "bars", _CADENCE, closed - lookback, closed
+            )
             if run_start is None:
                 self._last_delivered = ts
             yield Delivered(window, ts, _CADENCE)

@@ -101,21 +101,16 @@ def test_unknown_venue_fails_loudly() -> None:
         _make_trader([_Strat("a_paper", "no_such_venue")])
 
 
-def test_each_venue_data_source_serves_its_own_strategies() -> None:
-    """reconcile_streams is driven once per distinct venue data source, over
-    the union of that venue's strategies' subscriptions."""
+def test_each_venue_keeps_its_own_data_source() -> None:
+    """One venue per registered id, each holding its own data source.
+
+    Stream provisioning is lazy and per read, so there is no basket to reconcile
+    across venues — the supervisor only keeps the venue bindings distinct.
+    """
     a = _Strat("a_paper", "alpaca")
     b = _Strat("b_paper", "stub")
     trader = _make_trader([a, b])
-    alpaca_source = trader.venues["alpaca"].data_source
-    stub_source = trader.venues["stub"].data_source
 
-    trader._reconcile_streams()
-
-    assert alpaca_source.reconcile_streams.call_count == 1
-    assert stub_source.reconcile_streams.call_count == 1
-    # each source only saw its own venue's strategies (a has no declared subs)
-    alpaca_subs = alpaca_source.reconcile_streams.call_args[1]["subscriptions"]
-    stub_subs = stub_source.reconcile_streams.call_args[1]["subscriptions"]
-    assert alpaca_subs == []
-    assert stub_subs == []
+    assert trader.venues["alpaca"].data_source is not trader.venues["stub"].data_source
+    assert trader.venue_for["a_paper"] is trader.venues["alpaca"]
+    assert trader.venue_for["b_paper"] is trader.venues["stub"]

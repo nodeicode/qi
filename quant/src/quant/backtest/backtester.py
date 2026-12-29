@@ -4,10 +4,10 @@ Unified Backtester — environment adapter over the backtest venue.
 
 Architecture (strategy-driven):
 
-  1. **Data prefetch** — each declared ``(instrument, datatype, cadence)``
-     subscription is fetched once upfront via ``_prefetch_data`` and seeded
-     into a per-run ``BacktestDataHandler`` (replay, no re-parse per bar).
-  2. **One run** — the venue's data source serves the seeded handler; the
+  1. **Lazy replay** — the run's data source is a ``BacktestDataHandler`` that
+     loads a series on its first read and keeps it. Nothing is declared up
+     front: a strategy's ``fetch`` names what it wants at the call site.
+  2. **One run** — the venue's data source serves the replay buffer; the
      strategy drives itself: ``asyncio.run(strategy.run(venue))`` consumes
      the strategy's ``fetch`` serially, dispatches each frame through the
      author body ``decide``, and submits typed orders to the backtest venue's
@@ -38,7 +38,6 @@ import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
-from quant.data.subscription import Subscription
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
     BacktestExecutionClient,
@@ -124,16 +123,14 @@ class Backtester(BaseBacktester):
 
         # Simulation state.
         self._running_equity: float = float(self.initial_capital)
+        # The run's data source, wired in ``_simulate``. Held on the driver so
+        # ``_build_execution_client`` keeps its parameterless signature — a
+        # subclass that overrides it must not have to mirror a new argument.
+        self._source: BacktestDataHandler | None = None
 
         # Deterministic decision records produced by the run (one per
         # dispatched frame) — the replay/determinism artifact.
         self.records: list[dict] = []
-
-        # Raw 1h manage frame the execution client prices fills from (tradable).
-        self._df_manage: pd.DataFrame = pd.DataFrame()
-        # ``(Subscription, frame)`` pairs fed by ``_prefetch_data`` and seeded
-        # into the per-run data handler in ``_simulate``.
-        self._sub_frames: list[tuple[Subscription, pd.DataFrame]] = []
 
     # ==================================================================
     # Public API
@@ -146,7 +143,6 @@ class Backtester(BaseBacktester):
         2. Seed the per-run data handler + wire the venue.
         3. ``strategy.run(venue)`` → the venue simulates fills for each frame.
         """
-        self._prefetch_data()
         self._simulate()
         self.log_reason_statistics()
         return pd.DataFrame(self.trade_log)
@@ -155,54 +151,25 @@ class Backtester(BaseBacktester):
     # Data preparation — mirrors the live data source, per subscription
     # ==================================================================
 
-    def _prefetch_data(self) -> None:
-        """Fetch each declared subscription's window once (no re-parse per bar).
-
-        The signal cadence's bars also seed the raw manage frame the execution
-        client prices tradable-space fills from.
-        """
-        config = getattr(self.strategy, "config", None)
-        subs = list(getattr(config, "subscriptions", None) or [])
-        if not subs:
-            subs = list(getattr(self.strategy, "subscriptions", None) or [])
-        subs = [s for s in subs if isinstance(s, Subscription)]
-        preload_start = (
+    @property
+    def preload_start(self) -> str:
+        """The earliest instant this run may serve (lookback opens before it)."""
+        return (
             pd.Timestamp(self.start_date) - pd.Timedelta(days=self.config.PRE_LOAD_DAYS)
         ).isoformat()
-        for sub in subs:
-            frame = self._fulfill(sub, preload_start, self.end_date)
-            self._sub_frames.append((sub, frame))
-        # Tradable-space manage frame is the signal subscription's own bars (the
-        # execution client prices raw fills from it). No subscription -> nothing
-        # to trade -> an empty manage frame.
-        self._df_manage = (
-            self.data_handler.get_data(subs[0], preload_start, self.end_date)
-            if subs
-            else pd.DataFrame()
-        )
-        if self._df_manage is not None and not self._df_manage.empty:
-            self._df_manage = self._df_manage.sort_index()
-        elif self._df_manage is None:
-            self._df_manage = pd.DataFrame()
-
-    def _fulfill(self, sub: Subscription, start: str, end: str) -> pd.DataFrame:
-        """Fulfill one subscription over ``[start, end]`` on the injected handler."""
-        frame = self.data_handler.get_data(sub, start, end)
-        if frame is None:
-            return pd.DataFrame()
-        return frame.sort_index()
 
     # ==================================================================
     # Core loop — one strategy.run over the seeded venue
     # ==================================================================
 
     def _build_execution_client(self) -> BacktestExecutionClient:
-        """Bundle the run ledger + raw bar frames into the backtest fill engine."""
+        """Bundle the run ledger + the price source into the backtest fill engine."""
         client = BacktestExecutionClient(
             config=getattr(self.strategy, "config", self.config),
             ticker=self.ticker,
             logger=self.logger,
-            df_manage=self._df_manage,
+            source=self._source,
+            window=(self.preload_start, self.end_date),
             active_positions=[],
             trade_log=self.trade_log,
             starting_equity=self._running_equity,
@@ -220,21 +187,15 @@ class Backtester(BaseBacktester):
         ``trader.py``; the backtest venue's execution client is the fill seam
         it submits to, and owns the end-of-run forced-close.
         """
-        data_handler = BacktestDataHandler(
-            df_signals=pd.DataFrame(),
-            df_manage=pd.DataFrame(),
-            signal_interval="",
-            manage_interval="",
+        # The replay source loads lazily from the injected handler: the
+        # strategy's first read of a series pulls it once, and every later read
+        # is served from the resident frame. Nothing is declared ahead of the run,
+        # so there is no basket to prefetch and none to keep in sync.
+        self._source = BacktestDataHandler(
+            loader=self.data_handler.get_data,
+            window=(self.preload_start, self.end_date),
         )
-        # Replay the pre-fetched subscription buffers (fed once in
-        # ``_prefetch_data``) so the strategy's window reads see them with no
-        # re-parse.
-        for sub, frame in self._sub_frames:
-            data_handler.seed(sub, frame)
-        # The handler serves the subscription-keyed ``get_data`` surface the
-        # strategy's fetch reads; it is not itself a full data-source
-        # (no subscribe), so the assignment is narrowed explicitly.
-        self._venue.data_source = data_handler
+        self._venue.data_source = self._source
         execution_client = self._build_execution_client()
         self._venue.execution_client = execution_client
 

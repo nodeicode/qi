@@ -1,131 +1,173 @@
 """
-BacktestDataHandler — adapter serving the subscription-keyed data surface
-==========================================================================
+BacktestDataHandler — the replay source
+=======================================
 
-The strategy-read seam is subscription-based: a fetch reads each
-``(instrument, datatype, cadence)`` subscription through
-``get_data(subscription, start, end)``. The live trader plugs in the broker's
-``AlpacaDataHandler``; the backtester plugs in this class, which wraps the
-pre-loaded ``df_signals`` / ``df_manage`` DataFrames and returns
-``searchsorted``-based prefix views — no copy per bar.
+A strategy's ``fetch`` names its series at the read call, so nothing is declared
+up front and nothing is pre-loaded on its behalf. This source therefore loads
+**lazily**: the first read of a ``(symbol, kind, cadence)`` asks the injected
+loader for the window and keeps it, and every later read is served from that
+resident frame with a ``searchsorted`` slice — so the per-bar loop never re-reads
+the provider or the disk cache and never re-parses a frame.
 
-Why a wrapper instead of using the broker data handler directly?
-    * The backtester prefetches each declared subscription's window once and
-      seeds it here; the per-bar loop consumes an already-resident buffer, so
-      it never re-reads the provider or disk cache and never re-parses a
-      frame.
-    * Returning a ``.iloc[:right]`` view per bar is O(log n) and
-      allocation-free.
+A read outside the loaded span widens it: the source asks the loader for the
+union of what it holds and what was requested, then serves from the result. That
+is what makes lazy loading safe for a strategy whose first fetch is a lookback
+window and whose later fetches move forward.
+
+A read with no loader and no resident frame raises — a mis-wired run is a wiring
+bug, not a valid read of nothing.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
 
 import pandas as pd
 
 from quant.core._utils import _trim_incomplete_daily_bar
 from quant.data._times import assert_canonical_index, parse_naive_utc
-from quant.data.subscription import Datatype, Subscription, normalize_bars_frame
+from quant.data.bars import validate_bars
 from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
+
+#: ``(instrument, kind, cadence, start, end) -> frame`` for the injected provider.
+Loader = Callable[[Any, str, str, Any, Any], pd.DataFrame]
+
+#: The series a replay buffer can answer.
+_KINDS: tuple[str, ...] = ("bars",)
 
 
 class BacktestDataHandler:
-    """Slice pre-loaded backtest DataFrames as if they were live fetches.
+    """Serve recorded bars from a lazily-loaded, per-read-keyed resident frame.
 
-    Parameters
-    ----------
-    df_signals
-        Indicator + signal DataFrame at the signal interval.
-    df_manage
-        Bar DataFrame at the manage interval (used for exit detection on
-        the portfolio's open positions).
-    signal_interval
-        Interval string matching ``strategy.config.INTERVAL``.
-    manage_interval
-        Interval string matching ``strategy.config.MANAGE_INTERVAL``.
-
-    Subscription buffers: ``seed`` feeds a pre-loaded frame keyed by
-    ``(instrument, datatype, cadence)``; ``get_data`` replays from that buffer
-    (a ``searchsorted`` window — no re-parse per bar), so the backtester loads
-    each declared subscription once and the per-bar loop just consumes it.
+    ``loader`` is the provider reads are fulfilled from — a cache-backed bars
+    source, a broker-backed handler, or a test double. ``frames`` seeds keys in
+    advance for a caller that already holds them (a research run over a frame it
+    loaded itself); a seeded key needs no loader.
     """
+
+    kinds: tuple[str, ...] = _KINDS
 
     def __init__(
         self,
-        df_signals: pd.DataFrame,
-        df_manage: pd.DataFrame,
-        signal_interval: str,
-        manage_interval: str,
-    ):
-        self._df_signals = df_signals
-        self._df_manage = df_manage
-        self._signal_interval = signal_interval
-        self._manage_interval = manage_interval
-        # Subscription-keyed replay buffers ``key -> pre-loaded frame``.
-        self._buffers: dict[tuple, pd.DataFrame] = {}
+        loader: Loader | None = None,
+        frames: dict[tuple[str, str, str], pd.DataFrame] | None = None,
+        window: tuple[Any, Any] | None = None,
+    ) -> None:
+        self._loader = loader
+        self._frames: dict[tuple[str, str, str], pd.DataFrame] = dict(frames or {})
+        # The simulation's time boundary: no read may be served outside it, so a
+        # lookback can never reach data the run did not hold. This is the run's
+        # window, not a declaration of what the strategy reads — the strategy
+        # still names its series per read.
+        self._window = window
 
-    def seed(self, subscription: Subscription, frame: pd.DataFrame) -> None:
-        """Feed a pre-loaded frame under a subscription's key (replayed on reads).
-
-        Callers (``Backtester._prefetch_data``) seed each declared bars
-        subscription once; ``get_data`` then serves index windows from the
-        buffer with no re-fetch or re-parse per bar.
-        """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"BacktestDataHandler seeds bars buffers only, got {subscription.datatype}"
-            )
-        self._buffers[subscription.key()] = frame if frame.empty else frame.sort_index()
-
+    # ── the source seam ───────────────────────────────────────────────────
     def get_data(
         self,
-        subscription: Subscription,
+        instrument: Any,
+        kind: str,
+        cadence: str,
         start,
         end,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription by windowing the pre-loaded frame.
+        """Fulfill one read, loading and widening the resident frame on a miss.
 
-        A ``bars`` subscription for a cadence the backtester pre-loaded maps to
-        that frame and is served by index lookup (no re-parse per bar). A
-        cadence that was not pre-loaded — or a window outside the loaded range —
-        yields an empty stream rather than raising.
-
-        Both *start* and *end* are honoured via ``searchsorted`` so the sliced
-        window matches the rolling lookback window the engine requests.
-        Intraday cadences are trimmed to the last completed bar (a bar still
-        open at *end* is excluded); the daily cadence trims the still-forming
-        current bar, so a mid-session cutoff never includes a bar that has not
-        yet closed — the same closed-bar rule the live fetch path applies.
+        Both bounds are honoured via ``searchsorted`` so the slice matches the
+        lookback window the caller asked for. An intraday read is trimmed to the
+        last completed bar (a bar still open at *end* is excluded) and a daily
+        read trims the still-forming current bar, so a mid-session cutoff never
+        includes a bar that has not closed — the same closed-bar rule the live
+        path applies.
         """
-        if subscription.datatype is not Datatype.BARS:
+        if kind not in self.kinds:
+            raise ValueError(f"BacktestDataHandler serves {self.kinds}, got {kind!r}")
+        frame = self._frame_for(instrument, kind, cadence, start, end)
+        window = self._slice_window(frame, start, end, cadence)
+        return validate_bars(window) if not window.empty else window
+
+    def seed(
+        self, instrument: Any, kind: str, cadence: str, frame: pd.DataFrame
+    ) -> None:
+        """Pin a frame for a read key so no loader is needed for it.
+
+        A caller that already holds the data (a research run over a frame it
+        loaded itself, or a test) pins it here instead of handing this source a
+        loader.
+        """
+        if kind not in self.kinds:
+            raise ValueError(f"BacktestDataHandler serves {self.kinds}, got {kind!r}")
+        self._frames[self._key(instrument, kind, cadence)] = (
+            frame if frame.empty else frame.sort_index()
+        )
+
+    # ── resident-frame management ─────────────────────────────────────────
+    def _key(self, instrument: Any, kind: str, cadence: str) -> tuple[str, str, str]:
+        """The resident-frame key a read names: ``(symbol, kind, cadence)``."""
+        return (str(instrument.symbol).upper(), kind, cadence)
+
+    def _frame_for(
+        self,
+        instrument: Any,
+        kind: str,
+        cadence: str,
+        start,
+        end,
+    ) -> pd.DataFrame:
+        """The resident frame for this read, widened when the window escapes it."""
+        key = self._key(instrument, kind, cadence)
+        frame = self._frames.get(key)
+        if frame is None:
+            return self._load(instrument, kind, cadence, start, end)
+        if frame.empty:
+            frame = self._load(instrument, kind, cadence, start, end)
+            return self._frames[key]
+        # A read outside the resident span widens it to the union of both — but
+        # only when there is a loader to widen from. A seeded source simply has
+        # nothing for a window beyond its span, and returns empty.
+        if self._loader is None:
+            return frame
+        start_t, end_t = parse_naive_utc(start, end)
+        if start_t < frame.index[0] or end_t > frame.index[-1]:
+            lo = min(start_t, frame.index[0])
+            hi = max(end_t, frame.index[-1])
+            return self._load(instrument, kind, cadence, lo, hi)
+        return frame
+
+    def _load(
+        self,
+        instrument: Any,
+        kind: str,
+        cadence: str,
+        start,
+        end,
+    ) -> pd.DataFrame:
+        """Load ``[start, end]`` through the loader and keep it as the resident frame."""
+        if self._loader is None:
             raise ValueError(
-                f"BacktestDataHandler ships bars only, got {subscription.datatype}"
+                f"no resident frame and no loader for {instrument.symbol!r} "
+                f"{kind}@{cadence}: nothing to serve"
             )
-        df = self._frame_for_subscription(subscription)
-        window = self._slice_window(df, start, end, subscription.cadence)
-        return normalize_bars_frame(window) if not window.empty else window
-
-    def _frame_for_subscription(self, subscription: Subscription) -> pd.DataFrame:
-        """Return the replay buffer for *subscription*, falling back to a frame.
-
-        A seeded buffer wins; otherwise a cadence that matches the pre-loaded
-        signal/manage frame is used. An unseeded, unmatched cadence yields an
-        empty stream (never raises).
-        """
-        buffer = self._buffers.get(subscription.key())
-        if buffer is not None:
-            return buffer
-        return self._frame_for_interval(subscription.cadence)
-
-    def _frame_for_interval(self, interval: str) -> pd.DataFrame:
-        """Return the pre-loaded frame whose cadence matches *interval* (or empty)."""
-        if interval == self._signal_interval:
-            return self._df_signals
-        if interval == self._manage_interval:
-            return self._df_manage
-        return pd.DataFrame()
+        floor, ceiling = self._window if self._window is not None else (None, None)
+        lo = (
+            max(pd.Timestamp(start), pd.Timestamp(floor))
+            if floor is not None
+            else start
+        )
+        hi = (
+            min(pd.Timestamp(end), pd.Timestamp(ceiling))
+            if ceiling is not None
+            else end
+        )
+        frame = self._loader(instrument, kind, cadence, lo, hi)
+        if frame is None:
+            frame = pd.DataFrame()
+        if not frame.empty:
+            frame = frame.sort_index()
+        self._frames[self._key(instrument, kind, cadence)] = frame
+        return frame
 
     def _slice_window(
         self, df: pd.DataFrame, start, end, interval: str
@@ -143,9 +185,9 @@ class BacktestDataHandler:
         idx_tz = getattr(df.index, "tz", None)
 
         # Boundary: canonical naive-UTC bounds via ``_times`` (never re-derive
-        # tz semantics per call).  When the (daily) preloaded index is tz-aware
-        # we only align the bound for the slice — a transient, not a conversion
-        # of the data.
+        # tz semantics per call).  When the (daily) loaded index is tz-aware we
+        # only align the bound for the slice — a transient, not a conversion of
+        # the data.
         start_t, end_t = parse_naive_utc(start, end)
         if idx_tz is not None:
             start_t = start_t.tz_localize(idx_tz)

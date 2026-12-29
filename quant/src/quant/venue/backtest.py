@@ -74,6 +74,8 @@ class BacktestExecutionClient:
         ticker: str | None = None,
         logger: logging.Logger | None = None,
         df_manage: pd.DataFrame | None = None,
+        source: object | None = None,
+        window: tuple[object, object] | None = None,
         active_positions: list | None = None,
         trade_log: list | None = None,
         starting_equity: float = 0.0,
@@ -88,9 +90,14 @@ class BacktestExecutionClient:
         self._log = logger or logging.getLogger(__name__)
 
         # Bar data (manage resolution) the shared loop consumes.
+        # Tradable-space price frame. A caller may hand it in, or let the client
+        # materialise it from *source* on first use — a strategy names its series
+        # at the read call, so nothing is declared ahead of the run for this.
         self.df_manage: pd.DataFrame = (
             df_manage if df_manage is not None else pd.DataFrame()
         )
+        self._source = source
+        self._window = window
 
         # Shared mutable run ledger (injected by reference from the Backtester).
         self._active_positions: list = (
@@ -181,6 +188,7 @@ class BacktestExecutionClient:
                 return None  # pricing a tick fill requires the strategy config
             cadence = cadence or self._cadence or "1h"
             fill_time = calculate_fill_time(now_ts, cadence, self._data_delay())
+            self._ensure_manage(order.instrument, cadence)
             df_entry = self._slice_manage(start=fill_time)
             if df_entry.empty:
                 return None
@@ -376,6 +384,9 @@ class BacktestExecutionClient:
         fill_config = self._fill_config
         if fill_config is None:
             return
+        self._ensure_manage(instrument, self._cadence)
+        if self.df_manage.empty:
+            return
         exit_row = self.df_manage.iloc[-1]
         exit_time = pd.Timestamp(exit_row.name)
         try:
@@ -434,6 +445,36 @@ class BacktestExecutionClient:
             self._force_close(pos)
 
     # ── Shared helpers ─────────────────────────────────────────────────────
+    def _ensure_manage(self, instrument: object, cadence: str) -> None:
+        """Materialise the tradable price frame from the source, once.
+
+        The frame is the series the strategy reads, so a run prices fills from
+        the same bars its decisions saw. It is loaded on first use because
+        nothing declares it up front; a client constructed with an explicit
+        ``df_manage`` keeps that frame instead.
+
+        A subclass that overrides ``submit`` owns its own fills and therefore
+        never reaches the base branch below — it must either pass ``df_manage``
+        at construction (the usual case: the host already holds the run frame)
+        or call this helper with the cadence of the frame it prices from.
+        """
+        if not self.df_manage.empty or self._source is None or self._window is None:
+            return
+        load = getattr(self._source, "get_data", None)
+        instrument_obj = getattr(instrument, "instrument", None) or instrument
+        if load is None or instrument_obj is None:
+            return
+        kind, interval = "bars", cadence
+        try:
+            frame = load(
+                instrument_obj, kind, interval, self._window[0], self._window[1]
+            )
+        except Exception:  # a mis-wired source must not crash the fill path
+            self._log.exception("could not load the tradable price frame")
+            return
+        if frame is not None and not frame.empty:
+            self.df_manage = frame.sort_index()
+
     def _slice_manage(
         self,
         start: str | pd.Timestamp | None = None,

@@ -133,10 +133,11 @@ def build_venue() -> BacktestVenue:
 
 def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient:
     """Wire one venue with the seeded replay handler + the run's exec client."""
-    handler = BacktestDataHandler(pd.DataFrame(), pd.DataFrame(), "", "")
-    for sub, frame in bt._sub_frames:
-        handler.seed(sub, frame)
+    # The replay source loads lazily from the injected handler on the strategy's
+    # first read — no prefetched frames to seed.
+    handler = BacktestDataHandler(loader=bt.data_handler.get_data)
     venue.data_source = handler
+    bt._source = handler
     client = bt._build_execution_client()
     venue.execution_client = client
     return client
@@ -162,7 +163,6 @@ def drive_strategy_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         portfolio=pf,
         venue=venue.id,
     )
-    bt._prefetch_data()
     client = _seed_venue(bt, venue)
 
     # Backtest replay mode: ``run_start`` bounds delivery to the run window
@@ -219,10 +219,7 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         portfolio=pf,
         venue=venue.id,
     )
-    bt._prefetch_data()
-    handler = BacktestDataHandler(pd.DataFrame(), pd.DataFrame(), "", "")
-    for sub, frame in bt._sub_frames:
-        handler.seed(sub, frame)
+    handler = BacktestDataHandler(loader=bt.data_handler.get_data)
     venue.data_source = handler
 
     strategy = bt.strategy
@@ -301,8 +298,9 @@ def test_all_four_primitives_compose(tmp_path) -> None:
     instrument = build_instrument()
     venue = build_venue()
 
-    assert strategy.subscriptions[0].instrument.symbol == TICKER
-    assert strategy.subscriptions[0].cadence == "1h"
+    # Nothing is declared up front: the strategy names its series inside fetch,
+    # so there is no subscription list to assert against.
+    assert strategy.config.instruments[0].symbol == TICKER
     assert instrument.symbol == TICKER
     assert instrument.venue == "backtest"
     assert venue.is_open_at(pd.Timestamp("2024-01-02 14:00"))

@@ -19,7 +19,6 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
-from quant.data.subscription import Datatype, Subscription
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
 from quant.utils.time import (
     _ET,
@@ -30,6 +29,7 @@ from quant.utils.time import (
 )
 
 from ._times import assert_canonical_index, parse_naive_utc
+from .bars import validate_bars
 from .cache.paths import resolve_cache_root
 from .cache.stock import StockDataCache
 
@@ -44,7 +44,7 @@ _SESSION = EquitySessionClock()
 
 # Canonical lower->Title column rename for raw/vendor OHLCV bars (the live,
 # backtest, and cache shapes all pivot low/high/low/close/volume into the
-# canonical Title-case BARS_COLUMNS at the handler boundary). Defined once here
+# canonical Title-case bar block at the handler boundary). Defined once here
 # so every fetch/cache/repair path shares a single map instead of re-declaring.
 _BARS_RENAME: dict[str, str] = {
     "open": "Open",
@@ -86,9 +86,12 @@ class AlpacaDataHandler:
     _MEM_HEAD_MERGE_WAIT_S = 0.5  # max wait for a worker-routed head merge to land
     _MEM_EDGE_POLL_S = 0.05  # poll cadence (50 ms); only runs on a due miss
 
+    #: The series this source can answer: adjusted and unadjusted bars.
+    kinds: tuple[str, ...] = ("bars", "raw_bars")
+
     #: Cadences the MemBars aggregator can bucket from the live minute stream.
-    #: A reconciliation with no declared cadence in this set keeps the
-    #: REST/cache path authoritative (no stream is started for it).
+    #: A read whose cadence is not in this set keeps the REST/cache path
+    #: authoritative — no stream is started for it.
     _STREAM_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h"})
 
     def __init__(
@@ -312,41 +315,30 @@ class AlpacaDataHandler:
             self._bar_worker.stop()
             self._bar_worker = None
 
-    def reconcile_streams(self, subscriptions: list[Subscription]) -> None:
-        """Keep the live delayed-SIP stream aligned with the declared subscription union.
+    def _ensure_stream(self, ticker: str, cadence: str) -> None:
+        """Start the live delayed-SIP stream a read needs, if it is streamable.
 
-        The data source owns its stream lifecycle: it derives the
-        ``(tickers, interval)`` basket from the subscription union, diffs it
-        against the active stream, and restarts only when the basket actually
-        changed — so N strategies on the same symbol+cadence share one stream
-        and an unchanged basket is a no-op. Best-effort: a failed start leaves
-        the REST/cache path authoritative; new-ticker seeds land at the next
-        warmup.
+        Provisioning is lazy and per read: a strategy names its series at the
+        call site, so nothing is declared up front and there is no basket to
+        reconcile. A read whose cadence this source can stream starts the stream
+        once; an unchanged ``(tickers, interval)`` pair is a no-op, so N
+        strategies reading the same series share one stream. Best-effort: a
+        failed start leaves the REST/cache path authoritative.
         """
-        tickers = sorted({str(sub.instrument.symbol).upper() for sub in subscriptions})
-        intervals = sorted({str(sub.cadence).lower() for sub in subscriptions})
-        supported = [i for i in intervals if i in self._STREAM_INTERVALS]
-        interval = supported[0] if supported else None
-        desired = (tuple(tickers), interval)
+        interval = str(cadence).lower()
+        if interval not in self._STREAM_INTERVALS:
+            return
+        desired = ((str(ticker).upper(),), interval)
         if desired == self._active_bar_stream:
-            return  # unchanged
+            return
         self.stop_bar_stream()  # no-op when nothing active
         self._active_bar_stream = None
-        if not tickers:
-            self.logger.info("no tickers configured - bar stream not started")
-            return
-        if interval is None:
-            self.logger.info(
-                "no aggregator-supported interval configured - bar stream not started"
-            )
-            return
         try:
-            self.start_bar_stream(tickers=tickers, interval=interval)
+            self.start_bar_stream(tickers=list(desired[0]), interval=interval)
         except Exception as e:  # best-effort: HTTP/cache remains authoritative
             self.logger.warning("bar stream failed to start: %s", e)
             return
         self._active_bar_stream = desired
-        self.logger.info("delayed-SIP bar stream: %s @ %s", tickers, interval)
 
     def stop_streams(self) -> None:
         """Stop live ingestion (shutdown); reads fall back to REST/cache."""
@@ -990,32 +982,34 @@ class AlpacaDataHandler:
 
     def get_data(
         self,
-        subscription: Subscription,
+        instrument,
+        kind: str,
+        cadence: str,
         start,
         end,
         *,
         use_cache: bool = True,
-        adjustment: str | None = None,
     ) -> pd.DataFrame:
-        """Fulfill a typed bars subscription for ``[start, end]``.
+        """Fulfill one ``bars``/``raw_bars`` read for ``[start, end]``.
 
-        Routes the subscription's instrument symbol and cadence into the
-        existing live fetch/cache path so a ``bars`` subscription and the
-        engine's ``get_historical_data`` path share one source of truth with
-        the same canonical column shape.
+        Routes the read's symbol, cadence and kind into the existing live
+        fetch/cache path so a read and the engine's ``get_historical_data`` path
+        share one source of truth with the same canonical column shape. ``kind``
+        names the adjustment space (``raw_bars`` reads unadjusted closes), which
+        is a series rather than a flag on one read.
         """
-        if subscription.datatype is not Datatype.BARS:
-            raise ValueError(
-                f"AlpacaDataHandler ships bars only, got {subscription.datatype}"
-            )
-        return self.get_historical_data(
-            ticker=subscription.instrument.symbol,
+        if kind not in self.kinds:
+            raise ValueError(f"AlpacaDataHandler serves {self.kinds}, got {kind!r}")
+        self._ensure_stream(instrument.symbol, cadence)
+        frame = self.get_historical_data(
+            ticker=instrument.symbol,
             start=start,
             end=end,
-            interval=subscription.cadence,
+            interval=cadence,
             use_cache=use_cache,
-            adjustment=adjustment or "all",
+            adjustment="raw" if kind == "raw_bars" else "all",
         )
+        return validate_bars(frame) if frame is not None and not frame.empty else frame
 
     def _interval_to_schema(self, interval: str) -> str:
         """Convert interval string to Databento schema."""

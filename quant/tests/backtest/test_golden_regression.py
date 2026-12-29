@@ -115,7 +115,7 @@ def test_realized_fallback_dedupes_same_timestamp_trades() -> None:
     class _NoDaily(FakeDataHandler):
         """Fails every daily fetch so compute_equity_curve takes the fallback."""
 
-        def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
+        def get_data(self, instrument, kind, cadence, start, end, use_cache=True):
             raise RuntimeError("daily unavailable")
 
     cfg = make_config()
@@ -168,7 +168,7 @@ def test_realized_fallback_dedupes_start_date_exit() -> None:
     class _NoDaily(FakeDataHandler):
         """Fails every daily fetch so compute_equity_curve takes the fallback."""
 
-        def get_data(self, subscription, start, end, use_cache=True, adjustment=None):
+        def get_data(self, instrument, kind, cadence, start, end, use_cache=True):
             raise RuntimeError("daily unavailable")
 
     cfg = make_config()

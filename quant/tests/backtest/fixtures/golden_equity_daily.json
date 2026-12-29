@@ -138,42 +138,42 @@
     ],
     [
       "2024-02-19T00:00:00",
-      10054.0
+      10086.0
     ],
     [
       "2024-02-20T00:00:00",
-      10066.0
+      10094.0
     ],
     [
       "2024-02-21T00:00:00",
-      10078.0
-    ],
-    [
-      "2024-02-22T00:00:00",
-      10090.0
-    ],
-    [
-      "2024-02-23T00:00:00",
       10102.0
     ],
     [
-      "2024-02-26T00:00:00",
-      10114.0
+      "2024-02-22T00:00:00",
+      10110.0
     ],
     [
-      "2024-02-27T00:00:00",
+      "2024-02-23T00:00:00",
+      10118.0
+    ],
+    [
+      "2024-02-26T00:00:00",
       10126.0
     ],
     [
+      "2024-02-27T00:00:00",
+      10134.0
+    ],
+    [
       "2024-02-28T00:00:00",
-      10138.0
+      10142.0
     ],
     [
       "2024-02-29T00:00:00",
-      10150.0
+      10142.0
     ]
   ],
-  "final_equity": 10150.0,
+  "final_equity": 10142.0,
   "trades": [
     {
       "Confidence": 0.0,
@@ -216,14 +216,14 @@
     },
     {
       "Confidence": 0.0,
-      "Contracts": 24.0,
+      "Contracts": 16.0,
       "Direction": 1,
-      "DurationMinutes": 13530.0,
-      "EntryPrice": 125.66666666666667,
+      "DurationMinutes": 12090.0,
+      "EntryPrice": 125.0,
       "EntryTime": "2024-02-19T14:30:00",
-      "ExitPrice": 127.0,
-      "ExitTime": "2024-02-29T00:00:00",
-      "PnL": 31.999999999999886,
+      "ExitPrice": 126.5,
+      "ExitTime": "2024-02-28T00:00:00",
+      "PnL": 24.0,
       "Reason": "Force_Close",
       "Signal": "golden_equity"
     }
@@ -631,14 +631,7 @@
         }
       ],
       "fills": [
-        {
-          "price": 127.0,
-          "qty": 8.0,
-          "side": "buy",
-          "strategy": "golden_equity",
-          "symbol": "TEST",
-          "venue": "backtest"
-        }
+        null
       ],
       "now": "2024-02-27T00:00:00"
     },
@@ -648,7 +641,7 @@
           "kind": "order",
           "price": null,
           "price_type": "MARKET",
-          "qty": 24.0,
+          "qty": 16.0,
           "side": "SELL",
           "strategy": "golden_equity",
           "symbol": "TEST",
@@ -667,7 +660,7 @@
           "kind": "order",
           "price": null,
           "price_type": "MARKET",
-          "qty": 24.0,
+          "qty": 16.0,
           "side": "SELL",
           "strategy": "golden_equity",
           "symbol": "TEST",

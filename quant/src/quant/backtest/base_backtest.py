@@ -6,7 +6,6 @@ import pandas as pd
 
 from quant.backtest.utils import calculate_metrics
 from quant.data._times import parse_naive_utc, to_naive_index, to_naive_utc
-from quant.data.subscription import Datatype, Subscription
 from quant.instruments import EquityInstrument
 from quant.utils.strategy_config import BaseStrategyConfig
 
@@ -30,7 +29,7 @@ class BaseBacktester:
         self.strategy = strategy
         # Underlying bar feed. Defaults to the equity Alpaca feed for existing
         # callers (behind the ``quant[alpaca]`` extra); callers may inject any
-        # ``DataHandlerProtocol`` implementation. Imported lazily so the base
+        # ``DataSourceProtocol`` implementation. Imported lazily so the base
         # package import graph never requires alpaca-py (brokerless base).
         if data_handler is not None:
             self.data_handler = data_handler
@@ -67,15 +66,9 @@ class BaseBacktester:
             self.logger.addHandler(handler)
         self.logger.propagate = False
 
-    def _daily_subscription(self, ticker: str) -> Subscription:
-        """A daily equity bars subscription for *ticker* (metric/benchmark reads)."""
-        return Subscription(
-            instrument=EquityInstrument(
-                symbol=ticker, venue=getattr(self, "venue", "backtest")
-            ),
-            datatype=Datatype.BARS,
-            cadence="1d",
-        )
+    def _daily_instrument(self, ticker: str) -> EquityInstrument:
+        """The typed instrument a daily metric/benchmark read is named with."""
+        return EquityInstrument(symbol=ticker, venue=getattr(self, "venue", "backtest"))
 
     def compute_equity_curve(self):
         """
@@ -90,7 +83,9 @@ class BaseBacktester:
         # 1. Fetch Daily Data for MTM Calculation (typed single data surface)
         try:
             df_daily = self.data_handler.get_data(
-                self._daily_subscription(self.ticker),
+                self._daily_instrument(self.ticker),
+                "bars",
+                "1d",
                 self.start_date,
                 self.end_date,
             )
@@ -238,7 +233,9 @@ class BaseBacktester:
 
         # Fetch Benchmark Data (1d) through the typed single data surface.
         bench_df = self.data_handler.get_data(
-            self._daily_subscription(target_benchmark),
+            self._daily_instrument(target_benchmark),
+            "bars",
+            "1d",
             self.start_date,
             self.end_date,
         )

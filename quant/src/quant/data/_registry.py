@@ -17,8 +17,6 @@ from collections.abc import Callable, Iterable
 from importlib.metadata import entry_points
 from typing import Any
 
-from quant.data.subscription import Subscription
-
 # Entry-point group under which plugin distributions register data sources.
 DATASOURCE_ENTRY_POINT_GROUP = "quant.datasources"
 
@@ -29,17 +27,17 @@ _OFFERS: dict[str, set[tuple]] = {}
 
 
 def _offer_keys(offers: Iterable[Any]) -> set[tuple]:
-    """Normalize declared offers into canonical subscription keys."""
+    """Normalize declared offers into canonical read keys.
+
+    A key is the ``(venue, symbol, kind, cadence)`` tuple a read names at its
+    call site; there is no declared subscription type to accept instead.
+    """
     keys: set[tuple] = set()
     for offer in offers:
-        if isinstance(offer, Subscription):
-            keys.add(offer.key())
-        elif isinstance(offer, tuple) and len(offer) == 4:
+        if isinstance(offer, tuple) and len(offer) == 4:
             keys.add(tuple(offer))
         else:
-            raise ValueError(
-                "offers must be Subscription objects or (venue, symbol, datatype, cadence) tuples"
-            )
+            raise ValueError("offers must be (venue, symbol, kind, cadence) tuples")
     return keys
 
 
@@ -48,7 +46,7 @@ def register_datasource(
 ) -> None:
     """Register (or override) a named data source factory.
 
-    ``offers`` declares the ``(instrument, datatype, cadence)`` subscriptions
+    ``offers`` declares the ``(venue, symbol, kind, cadence)`` read keys
     this source can fulfill, enabling discovery by capability via
     :func:`find_sources`. Empty offers leaves the source resolvable by name
     but not discoverable by subscription.
@@ -74,14 +72,19 @@ def datasource_offers(handler: Any) -> set[tuple]:
     return _offer_keys(declared)
 
 
-def find_sources(subscription: Subscription) -> list[str]:
-    """Return registered source names whose offers include *subscription*.
+def find_sources(instrument: Any, kind: str, cadence: str) -> list[str]:
+    """Registered source names whose offers include this read.
 
-    Built-ins (``backtest`` / ``alpaca``) ship every ``bars`` subscription and
-    are resolvable by name directly; capability discovery applies to custom
-    sources that declare typed offers.
+    Built-ins (``backtest`` / ``alpaca``) ship every ``bars`` read and are
+    resolvable by name directly; capability discovery applies to custom sources
+    that declare their offers.
     """
-    key = subscription.key()
+    key = (
+        getattr(instrument, "venue", ""),
+        getattr(instrument, "symbol", ""),
+        kind,
+        cadence,
+    )
     return sorted(name for name, offers in _OFFERS.items() if key in offers)
 
 

@@ -23,19 +23,6 @@ def _default_factory(
     return StrategyClass()
 
 
-# Subscription-union reader: config is the source of truth (the declarative
-# surface), falling back to the strategy instance/class attributes for stubs
-# and legacy test doubles. Lives beside the loading logic that consumes a
-# strategy's declarations.
-def declared_subscriptions(strategy) -> list[Any]:
-    """The strategy's declared ``(instrument, datatype, cadence)`` list."""
-    config = getattr(strategy, "config", None)
-    subs = list(getattr(config, "subscriptions", None) or [])
-    if not subs:
-        subs = list(getattr(strategy, "subscriptions", None) or [])
-    return subs
-
-
 # Client names that imply a live/production environment.
 # All other client names are treated as paper/sandbox.
 _PROD_CLIENTS = {"prod"}

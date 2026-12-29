@@ -1,8 +1,8 @@
-from .protocols import DataHandlerProtocol, PositionDict
+from quant.utils.positions import PositionDict
+
 from .strategy import Delivered, StrategyBase
 
 __all__ = [
-    "DataHandlerProtocol",
     "Delivered",
     "PositionDict",
     "StrategyBase",
