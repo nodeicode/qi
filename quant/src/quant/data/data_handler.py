@@ -1,10 +1,12 @@
 # Alpaca-py imports
+import asyncio
 import logging
 import os
 import threading
 import time
 import warnings
 from collections import deque
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import ClassVar
 
@@ -19,7 +21,13 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
-from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
+from quant.data.ws import (
+    BarSource,
+    BarWorker,
+    MemBarsAggregator,
+    SettledBar,
+    build_bar_source,
+)
 from quant.utils.time import (
     _ET,
     INTERVAL_ALIASES,
@@ -28,6 +36,7 @@ from quant.utils.time import (
     closed_bar_asof,
 )
 
+from ._frames import closed_window
 from ._times import assert_canonical_index, parse_naive_utc
 from .bars import validate_bars
 from .cache.paths import resolve_cache_root
@@ -53,6 +62,30 @@ _BARS_RENAME: dict[str, str] = {
     "close": "Close",
     "volume": "Volume",
 }
+
+
+def _extend_window(window: pd.DataFrame, bar: SettledBar) -> pd.DataFrame:
+    """Append one settled bar to a rolling decision window.
+
+    The row is built in the canonical bar shape (and carries the ``symbol``
+    column the store serves), so an extended window is indistinguishable from a
+    freshly read one.
+    """
+    values: dict[str, list] = {
+        "Open": [bar.open],
+        "High": [bar.high],
+        "Low": [bar.low],
+        "Close": [bar.close],
+        "Volume": [bar.volume],
+    }
+    if "symbol" in window.columns:
+        values["symbol"] = [bar.symbol.upper()]
+    row = pd.DataFrame(
+        values,
+        index=pd.DatetimeIndex([bar.timestamp]).as_unit("us"),
+    )
+    extended = pd.concat([window, row])
+    return extended[~extended.index.duplicated(keep="last")].sort_index()
 
 
 class HistoricalDataCoverageError(RuntimeError):
@@ -1010,6 +1043,89 @@ class AlpacaDataHandler:
             adjustment="raw" if kind == "raw_bars" else "all",
         )
         return validate_bars(frame) if frame is not None and not frame.empty else frame
+
+    async def feed(
+        self,
+        instrument,
+        kind: str,
+        cadence: str,
+        *,
+        lookback: pd.Timedelta | None = None,
+        since: pd.Timestamp | str | None = None,
+    ) -> AsyncIterator[pd.DataFrame]:
+        """Yield one decision frame per settled ``cadence`` bar, as it settles.
+
+        Frames arrive in ascending time order, one per bucket the live stream
+        banks; the first frame seeds the trailing window from this handler's own
+        history, so a consumer needs no separate warmup read. Each frame is the
+        closed slice of ``[closed - lookback, closed]``, where ``closed`` is
+        :func:`quant.utils.time.closed_bar_asof` of the bar's open stamp — the
+        same closed-bar rule the replay feeds apply, so a live frame and a
+        replayed frame of the same series are identical. ``since`` bounds the
+        events; a frame carries ``lookback`` of history, or everything from
+        ``since`` when no lookback is given.
+
+        Waiting is the handler's job: the aggregator's single writer thread
+        calls this feed's listener when a bucket is stored, and the listener
+        hands the bar to this consumer's event loop. Nothing here sleeps, polls
+        a clock, or re-reads the store to discover that a bar closed. The
+        listener is removed when the consumer stops (``break``/``aclose``) or
+        fails, so a closed feed leaves nothing behind.
+
+        A ``kind`` this source cannot answer, or a cadence the live bar stream
+        does not bucket, raises rather than waiting forever for a bar that can
+        never arrive.
+        """
+        if kind not in self.kinds:
+            raise ValueError(f"AlpacaDataHandler serves {self.kinds}, got {kind!r}")
+        interval = self._normalize_interval(cadence)
+        if interval not in self._STREAM_INTERVALS:
+            raise ValueError(
+                f"AlpacaDataHandler cannot feed {cadence!r} bars: the live bar "
+                f"stream settles {sorted(self._STREAM_INTERVALS)}"
+            )
+        symbol = str(instrument.symbol).upper()
+        self._ensure_stream(instrument.symbol, interval)
+        loop = asyncio.get_running_loop()
+        settled: asyncio.Queue[SettledBar] = asyncio.Queue()
+
+        def _bridge(bar: SettledBar) -> None:
+            # Runs on the aggregator's writer thread: hand the bar to the
+            # consumer's loop instead of touching asyncio state from here.
+            if bar.symbol.upper() == symbol and bar.interval == interval:
+                loop.call_soon_threadsafe(settled.put_nowait, bar)
+
+        self._bars.add_listener(_bridge)
+        try:
+            window: pd.DataFrame | None = None
+            origin = pd.Timestamp(since) if since is not None else None
+            while True:
+                bar = await settled.get()
+                if origin is not None and bar.timestamp < origin:
+                    continue
+                if origin is None:
+                    origin = bar.timestamp
+                closed = closed_bar_asof(bar.timestamp, interval)
+                start = closed - lookback if lookback is not None else origin
+                if window is None:
+                    # Seed the trailing window once. The read runs one cadence
+                    # past the event's closed bound so the bar that boundary
+                    # names is in the buffer before a frame selects it.
+                    seed_end = closed + pd.Timedelta(_interval_timedelta(interval))
+                    window = self.get_data(instrument, kind, interval, start, seed_end)
+                    if window is None:
+                        window = pd.DataFrame()
+                    elif not window.empty:
+                        window = window.loc[window.index <= closed]
+                yield closed_window(window, start, closed, interval)
+                window = _extend_window(window, bar)
+                if lookback is not None:
+                    # The next frame's bound is this bar's open stamp, so its
+                    # lower edge is at worst this bar minus the lookback; older
+                    # rows can never be selected again.
+                    window = window.loc[window.index >= bar.timestamp - lookback]
+        finally:
+            self._bars.remove_listener(_bridge)
 
     def _interval_to_schema(self, interval: str) -> str:
         """Convert interval string to Databento schema."""

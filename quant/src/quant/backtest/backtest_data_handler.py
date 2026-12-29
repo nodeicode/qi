@@ -16,16 +16,22 @@ window and whose later fetches move forward.
 
 A read with no loader and no resident frame raises — a mis-wired run is a wiring
 bug, not a valid read of nothing.
+
+Pulling (``get_data``) is the research read: it answers which bars exist in a
+window. Pushing (``feed``) is the decision read: it replays the same resident
+frame as one decision frame per settled bar, so a backtest walks the exact bars
+a live feed would hand it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pandas as pd
 
 from quant.core._utils import _trim_incomplete_daily_bar
+from quant.data._frames import replay_frames
 from quant.data._times import assert_canonical_index, parse_naive_utc
 from quant.data.bars import validate_bars
 from quant.utils.time import DAILY_BAR_INTERVAL, closed_bar_asof
@@ -87,6 +93,82 @@ class BacktestDataHandler:
         frame = self._frame_for(instrument, kind, cadence, start, end)
         window = self._slice_window(frame, start, end, cadence)
         return validate_bars(window) if not window.empty else window
+
+    async def feed(
+        self,
+        instrument: Any,
+        kind: str,
+        cadence: str,
+        *,
+        lookback: pd.Timedelta | None = None,
+        since: pd.Timestamp | str | None = None,
+    ) -> AsyncIterator[pd.DataFrame]:
+        """Replay the resident frame as one decision frame per settled bar.
+
+        Frames arrive in ascending time order; the first frame is the trailing
+        window a consumer would otherwise warm up with, so it needs no separate
+        history read. Each frame is this handler's closed slice of
+        ``[closed - lookback, closed]``, where ``closed`` is
+        :func:`quant.utils.time.closed_bar_asof` of the event's stamp — the same
+        rule ``get_data`` applies, so a fed frame and a pulled frame agree bar
+        for bar. ``since`` bounds the events (bars before it are lookback only);
+        a frame carries ``lookback`` of history, or everything from ``since``
+        when no lookback is given. Replay waits on nothing: the run window is
+        already loaded.
+
+        A ``kind`` this source cannot answer raises rather than yielding an
+        empty series, matching the loud read failure.
+        """
+        if kind not in self.kinds:
+            raise ValueError(f"BacktestDataHandler serves {self.kinds}, got {kind!r}")
+        frame = self._feed_frame(
+            instrument, kind, cadence, lookback=lookback, since=since
+        )
+        if not frame.empty:
+            frame = validate_bars(frame)
+        async for window in replay_frames(
+            frame, cadence, lookback=lookback, since=since
+        ):
+            yield window
+
+    def _feed_frame(
+        self,
+        instrument: Any,
+        kind: str,
+        cadence: str,
+        *,
+        lookback: pd.Timedelta | None,
+        since: pd.Timestamp | str | None,
+    ) -> pd.DataFrame:
+        """The resident frame a feed walks, loaded or widened to cover it.
+
+        The run window clamps the request, so a feed can never reach bars the
+        simulation did not hold; bars before ``since`` stay as lookback history.
+        """
+        key = self._key(instrument, kind, cadence)
+        resident = self._frames.get(key)
+        floor, ceiling = self._window if self._window is not None else (None, None)
+        start: Any = None
+        if since is not None:
+            start = (
+                pd.Timestamp(since) - lookback
+                if lookback is not None
+                else pd.Timestamp(since)
+            )
+        if start is None:
+            if floor is not None:
+                start = floor
+            elif resident is not None and not resident.empty:
+                start = resident.index[0]
+        end: Any = ceiling
+        if end is None and resident is not None and not resident.empty:
+            end = resident.index[-1]
+        if start is None or end is None:
+            raise ValueError(
+                f"no resident frame and no loader for {instrument.symbol!r} "
+                f"{kind}@{cadence}: nothing to serve"
+            )
+        return self._frame_for(instrument, kind, cadence, start, end)
 
     def seed(
         self, instrument: Any, kind: str, cadence: str, frame: pd.DataFrame

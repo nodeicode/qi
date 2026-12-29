@@ -69,9 +69,11 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
 - **`Delivered`** (`quant.core.strategy`) — one frame `fetch` yields: `data`,
   `now` (tz-naive UTC), `cadence` (plain per-subscribe string).
 - **`PositionDict`** (`quant.utils.positions`, re-exported here) — the legacy
-  position-mapping helper. The read port a strategy's data source satisfies is
-  `DataSourceProtocol`, owned by the data leaf (`quant.data.base`) — never by
-  the venue.
+  position-mapping helper. `self.data` is the concrete handler the host
+  injected (no shared data interface): a handler offers `feed(...)` for
+  settled decision frames and `get_data(...)` for a research window, and a
+  strategy calls whichever its expected handler provides. Data lives in the
+  data leaf (`quant.data`) — never on the venue.
 - **Leaf helpers** (`quant.core._utils` unless noted)
   - `tick_dispatch_ns` / `set_tick_dispatch_ns` — the trader's dispatch-jitter
     context read by the monitor plane

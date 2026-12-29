@@ -2,29 +2,32 @@
 
 ``StrategyBase`` replaces the engine-as-orchestrator model: the strategy IS the
 pipeline. It exposes a data entry ``fetch`` (an async generator the strategy
-writes — it subscribes to the data channels it wants, pulls point reads, and
-yields one ``Delivered`` frame per decision), a single author body ``decide``,
-and a thin inherited ``run`` that consumes ``fetch`` and dispatches: session
-gate → author body → submit typed ``Order`` s to the venue → append a
-deterministic decision record — and stream that record to the monitor the
-instant it is generated (a no-op without an emit hook).
+writes — it consumes the data its source pushes, pulls point reads, and yields
+one ``Delivered`` frame per decision), a single author body ``decide``, and a
+thin inherited ``run`` that consumes ``fetch`` and dispatches: session gate →
+author body → submit typed ``Order`` s to the venue → append a deterministic
+decision record — and stream that record to the monitor the instant it is
+generated (a no-op without an emit hook).
 
 The delivery model is producer-driven, owned by the data side:
 
-* **Producer side** — ``self.data`` (the source the host injected) serves
-  closed data on request; backtest replays the same served sequence
-  deterministically. Producers own timing; there is no clock on the consumer
-  path.
-* **Consumer side** — ``fetch`` is an async generator that reads windows
-  through ``self.data`` and yields frames. The strategy never polls and never
-  reads a clock; it reacts.
+* **Producer side** — ``self.data`` (the source the host injected) owns the
+  series and its timing: it feeds closed bars to a decision loop and serves
+  research windows on request. Backtest replays the same served sequence
+  deterministically. There is no clock on the consumer path.
+* **Consumer side** — ``fetch`` is an async generator that awaits the source's
+  feed and yields frames. The strategy never polls and never reads a clock; it
+  reacts.
 
 A strategy owns its data source; the venue never does. The host injects it —
 the trader a broker-backed live handler, the backtester a replay handler over
-the run window — and ``fetch`` reads it directly via
-``self.data.get_data(instrument, kind, cadence, start, end)``. A strategy that
-reads nothing is legal (``self.data`` may be ``None``); one that reads must
-fail loudly itself, because the pipeline cannot guess what it wanted.
+the run window — and ``fetch`` calls that handler directly (``feed`` for
+settled decision frames, ``get_data`` for a research window). There is
+**no shared data interface**: the handler is concrete, the strategy is free to
+call whatever it offers, and ``self.data`` is typed as ``Any`` on purpose —
+the strategy and its host agree on a handler, not on a protocol. A strategy
+that reads nothing is legal (``self.data`` may be ``None``); one that reads
+must fail loudly itself, because the pipeline cannot guess what it wanted.
 
 Construction validates the declarative surface: callable ``fetch`` and
 ``decide`` (naming what is missing), a ``BaseStrategyConfig`` instance, and a
@@ -38,7 +41,7 @@ import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pandas as pd
 
@@ -51,9 +54,6 @@ from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import is_daily_cadence
 from quant.venue import registered_venues, venue_registered
 from quant.venue.base import Venue, to_utc_naive
-
-if TYPE_CHECKING:
-    from quant.data.base import DataSourceProtocol
 
 
 @dataclass(frozen=True)
@@ -140,16 +140,18 @@ class StrategyBase:
     venue: str = ""
     #: The environment's data source, injected by the host that runs the
     #: strategy: the trader attaches a broker-backed live handler, the
-    #: backtester a replay handler over the run window. ``None`` is legal —
-    #: a strategy may read nothing at all — so a strategy that does read is
-    #: responsible for raising a clear error when it finds no source.
+    #: backtester a replay handler over the run window. Typed ``Any`` because
+    #: there is no shared data interface — each handler is concrete, and the
+    #: strategy calls the handler it expects. ``None`` is legal — a strategy
+    #: may read nothing at all — so a strategy that does read is responsible
+    #: for raising a clear error when it finds no source.
     data: Any = None
 
     def __init__(
         self,
         config: BaseStrategyConfig | None = None,
         *,
-        data: DataSourceProtocol | None = None,
+        data: object = None,
         monitor_emit: MonitorEmit | None = None,
     ) -> None:
         config = config if config is not None else getattr(self, "config", None)
@@ -208,14 +210,14 @@ class StrategyBase:
     ) -> AsyncIterator[Delivered]:
         """Data entry: subscribe to the data channels and yield frames.
 
-        The strategy's async generator. It reads whatever windows it wants via
-        its own injected source (`self.data.get_data(instrument, kind, cadence,
-        start, end)`) and yields one `Delivered` frame per decision at whatever
-        cadence/schedule the strategy chooses —
-        explicitly NOT bar-driven unless the strategy opts in. A raising body
-        aborts the run (there is no per-frame containment above the loop).
-        Must be overridden; the base yields nothing and construction rejects
-        a subclass that leaves it unimplemented.
+        The strategy's async generator. It awaits whatever its own injected
+        handler offers (`feed(...)` for settled decision frames, `get_data(...)`
+        for a research window) and yields one `Delivered` frame per decision at
+        whatever cadence/schedule the strategy chooses — explicitly NOT
+        bar-driven unless the strategy opts in. A raising body aborts the run
+        (there is no per-frame containment above the loop). Must be overridden;
+        the base yields nothing and construction rejects a subclass that leaves
+        it unimplemented.
         """
         for _ in ():
             yield  # pragma: no cover - marks the base as an async generator

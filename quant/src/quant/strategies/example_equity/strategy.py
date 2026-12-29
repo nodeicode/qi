@@ -19,7 +19,7 @@ sequence is stable over the shipped synthetic fixture — sized on the instrumen
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import pandas as pd
 
@@ -31,9 +31,6 @@ from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
-
-if TYPE_CHECKING:
-    from quant.data.base import DataSourceProtocol
 
 _SYMBOL = "SPY"
 _CADENCE = "1h"
@@ -104,7 +101,7 @@ class ExampleEquityStrategy(StrategyBase):
         self,
         config: ExampleEquityConfig | None = None,
         *,
-        data: DataSourceProtocol | None = None,
+        data: object = None,
     ) -> None:
         # Config goes through the base constructor (which owns the
         # ``self.config`` instance attribute) so the subclass never shadows the

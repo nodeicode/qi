@@ -3,6 +3,8 @@
 Public surface:
   - ``MemBarsAggregator`` — buckets minute bars into output-shaped frames for both
     adjustment keys ("all"/"raw"); REST-seeded at warmup, ws-appended live.
+  - ``SettledBar`` — one finalized bucket, handed to aggregator listeners
+    (the live handler's feed bridges it to an awaiting consumer).
   - ``BarWorker`` — queue + worker thread; the aggregator's sole writer.
   - ``MinuteBar`` / ``BarSink`` / ``BarSource`` — provider-agnostic contracts.
   - ``build_bar_source(provider, worker, **kwargs)`` — factory over a provider
@@ -14,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from quant.data.ws.aggregator import MemBarsAggregator
+from quant.data.ws.aggregator import MemBarsAggregator, SettledBar
 from quant.data.ws.protocols import BarSink, BarSource, MinuteBar
 from quant.data.ws.streams.alpaca import AlpacaDelayedSipStream
 from quant.data.ws.worker import BarWorker
@@ -40,5 +42,6 @@ __all__ = [
     "BarSource",
     "MemBarsAggregator",
     "MinuteBar",
+    "SettledBar",
     "build_bar_source",
 ]

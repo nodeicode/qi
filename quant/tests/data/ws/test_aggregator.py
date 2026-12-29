@@ -200,3 +200,58 @@ class TestUnknownCadence:
         assert not agg.has(("SPY", "1wk", "all"))
         messages = " | ".join(r.message for r in caplog.records)
         assert "unknown aggregation cadence" in messages
+
+
+# ===========================================================================
+# Settled-bucket listeners — the push surface a live feed waits on
+# ===========================================================================
+
+
+class TestSettledBarListeners:
+    def test_listener_runs_once_per_bucket_after_both_keys_are_stored(self) -> None:
+        agg = MemBarsAggregator()
+        seen = []
+
+        def listener(bar) -> None:
+            assert agg.has(("SPY", "15m", "all"))
+            assert agg.has(("SPY", "15m", "raw"))
+            seen.append(bar)
+
+        agg.add_listener(listener)
+        _feed_rtf(agg, "SPY", "2026-01-05 14:30", 15)
+
+        assert len(seen) == 1
+        bar = seen[0]
+        assert (bar.symbol, bar.interval) == ("SPY", "15m")
+        assert bar.timestamp == pd.Timestamp("2026-01-05 14:30")
+        assert (bar.open, bar.high, bar.low) == (100.0, 101.0, 99.0)
+        assert (bar.close, bar.volume) == (100.5, 15_000.0)
+
+    def test_removed_listener_stops_receiving(self) -> None:
+        agg = MemBarsAggregator()
+        seen = []
+        agg.add_listener(seen.append)
+        agg.remove_listener(seen.append)
+        _feed_rtf(agg, "SPY", "2026-01-05 14:30", 15)
+        assert seen == []
+
+    def test_listener_failure_is_logged_not_raised(self, caplog) -> None:
+        agg = MemBarsAggregator()
+
+        def broken(bar) -> None:
+            raise RuntimeError("listener bug")
+
+        agg.add_listener(broken)
+        with caplog.at_level(logging.ERROR, logger="quant.data.ws.aggregator"):
+            _feed_rtf(agg, "SPY", "2026-01-05 14:30", 15)
+
+        assert agg.has(("SPY", "15m", "all"))
+        assert "bar listener failed" in caplog.text
+
+    def test_seed_and_merge_do_not_notify(self) -> None:
+        agg = MemBarsAggregator()
+        seen = []
+        agg.add_listener(seen.append)
+        agg.seed("SPY", "15m", "all", _seed_frame(["2026-01-05 14:30"], 100.0))
+        agg.merge("SPY", "15m", "all", _seed_frame(["2026-01-05 14:45"], 200.0))
+        assert seen == []

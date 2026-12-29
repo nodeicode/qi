@@ -1,21 +1,24 @@
 """Deterministic, offline bar source for demos and notebooks.
 
-``SyntheticDataHandler`` is a self-contained ``get_data`` provider
-that needs no network and no API keys: it generates an oscillating equity
-series so a MA-cross style strategy actually crosses its windows and produces
-signals.  It is the keyless way to stand up a backtest or a quick research
-notebook against a live-looking bar stream without wiring in a broker.
+``SyntheticDataHandler`` is a self-contained bar source that needs no network
+and no API keys: it generates an oscillating equity series so a MA-cross style
+strategy actually crosses its windows and produces signals. It is the keyless
+way to stand up a backtest or a quick research notebook against a live-looking
+bar stream without wiring in a broker.
 
-Contract mirrors the canonical backtest fixtures: tz-naive UTC business-day
-bars, sliced to ``[start, end]``, ``adjustment`` accepted and ignored (no
-corporate actions on a synthetic series).
+The series mirrors the canonical backtest fixtures: tz-naive UTC business-day
+bars. ``get_data`` pulls a ``[start, end]`` slice for research; ``feed`` pushes
+one decision frame per settled bar for a decision loop.
 """
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 import numpy as np
 import pandas as pd
 
+from quant.data._frames import replay_frames
 from quant.data._times import parse_naive_utc
 from quant.data.bars import validate_bars
 
@@ -65,3 +68,37 @@ class SyntheticDataHandler:
         s, e = parse_naive_utc(start, end)
         window = self._df.loc[(self._df.index >= s) & (self._df.index <= e)]
         return validate_bars(window)
+
+    async def feed(
+        self,
+        instrument,
+        kind: str,
+        cadence: str,
+        *,
+        lookback: pd.Timedelta | None = None,
+        since: pd.Timestamp | str | None = None,
+    ) -> AsyncIterator[pd.DataFrame]:
+        """Replay the fixture as one decision frame per settled bar.
+
+        Frames arrive in ascending time order; the first frame is the trailing
+        window a consumer would otherwise warm up with, so it needs no separate
+        history read. Each frame is the closed slice of
+        ``[closed - lookback, closed]``, where ``closed`` is
+        :func:`quant.utils.time.closed_bar_asof` of the event's stamp — the same
+        rule the backtest replay applies, so both offline feeds hand over
+        identical frames for the same series. ``since`` bounds the events (bars
+        before it are lookback only); a frame carries ``lookback`` of history,
+        or everything from ``since`` when no lookback is given. The fixture is
+        in memory, so replay waits on nothing.
+
+        A ``kind`` this source cannot answer raises rather than yielding an
+        empty series, matching the loud read failure. ``instrument`` is accepted
+        for call-shape parity with the other handlers; the fixture is one series
+        whatever the symbol.
+        """
+        if kind not in self.kinds:
+            raise ValueError(f"SyntheticDataHandler serves {self.kinds}, got {kind!r}")
+        async for window in replay_frames(
+            self._df, cadence, lookback=lookback, since=since
+        ):
+            yield window

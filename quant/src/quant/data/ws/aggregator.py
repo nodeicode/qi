@@ -17,13 +17,17 @@ the read boundary (``window``/``get``).  The write side is called either by
 slice the arrays — single-writer and lock-free by contract.
 
 The aggregator is pure (no provider imports); the optional ``notify`` event lets a
-writer signal read-side waiters without polling.
+writer signal read-side waiters without polling, and registered listeners are
+handed each settled bucket after it is stored so a live feed can push it on
+without re-reading the store.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -41,6 +45,27 @@ _RTH_START_MIN = 570  # 09:30 ET
 _RTH_END_MIN = 960  # 16:00 ET
 
 _CAP = 1 << 16  # per-key preallocation; grown exponentially when exceeded.
+
+
+@dataclass(frozen=True, slots=True)
+class SettledBar:
+    """One finalized bucket, handed to every registered listener after storage.
+
+    ``timestamp`` is the bucket's open stamp, tz-naive UTC and microsecond
+    precision — the same stamp and unit ``get_data`` serves for that row — so a
+    listener and a pull read name one bar identically. The remaining fields are
+    the bucket's rolled OHLCV. Frozen: a listener cannot mutate a delivered bar
+    into disagreeing with the store it came from.
+    """
+
+    symbol: str
+    interval: str
+    timestamp: pd.Timestamp
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
 
 
 class MemBarsAggregator:
@@ -69,10 +94,59 @@ class MemBarsAggregator:
         self._buckets: dict[tuple[str, str], dict[str, Any]] = {}
         # raised on every write so read-side waiters need not poll.
         self.notify = notify
+        # Settled-bucket listeners, replaced (never mutated in place) under the
+        # lock so a writer can read the tuple and fan out without holding it.
+        # The empty tuple is the common case: a write with no listener pays one
+        # attribute read and nothing else.
+        self._listeners: tuple[Callable[[SettledBar], None], ...] = ()
+        self._listeners_lock = threading.Lock()
         # synced-frame cache: key -> (n_synced, DataFrame | None).  The read
         # boundary slices this instead of rebuilding the full frame from arrays
         # every time; appends (arrays only) invalidate it lazily by count.
         self._built: dict[tuple[str, str, str], tuple[int, pd.DataFrame | None]] = {}
+
+    # ── listeners ────────────────────────────────────────────────────────────
+    def add_listener(self, listener: Callable[[SettledBar], None]) -> None:
+        """Register a callback invoked once per settled bucket, after storage.
+
+        Callbacks run on whichever thread drives the write (``BarWorker``'s
+        thread live, the caller in tests), with no aggregator lock held, so a
+        listener must hand its work to its own consumer rather than block the
+        write path. An exception is logged and does not reach ingestion.
+        """
+        with self._listeners_lock:
+            if listener not in self._listeners:
+                self._listeners = (*self._listeners, listener)
+
+    def remove_listener(self, listener: Callable[[SettledBar], None]) -> None:
+        """Unregister a listener; a no-op when it is not registered."""
+        with self._listeners_lock:
+            self._listeners = tuple(
+                registered for registered in self._listeners if registered != listener
+            )
+
+    def _notify(self, symbol: str, interval: str, ts: pd.Timestamp, cur: dict) -> None:
+        """Hand one finalized bucket to every listener (outside any lock)."""
+        listeners = self._listeners
+        if not listeners:
+            return
+        bar = SettledBar(
+            symbol=symbol,
+            interval=interval,
+            timestamp=ts,
+            open=cur["open"],
+            high=cur["high"],
+            low=cur["low"],
+            close=cur["close"],
+            volume=cur["volume"],
+        )
+        for listener in listeners:
+            try:
+                listener(bar)
+            except Exception:
+                _LOG.exception(
+                    "bar listener failed for %s %s at %s", symbol, interval, ts
+                )
 
     # ── read side ─────────────────────────────────────────────────────────────
     def has(self, key: tuple[str, str, str]) -> bool:
@@ -294,6 +368,7 @@ class MemBarsAggregator:
             self._n[key] = i + 1
             self._bump_cov(key, ts_ns)
             self._extend_built(key, ts_ns, cur)
+        self._notify(symbol, interval, ts.as_unit("us"), cur)
 
     @staticmethod
     def _is_rth(ts: pd.Timestamp) -> bool:

@@ -60,13 +60,16 @@ def decide(self, data, portfolio) -> list[Order]:
 ```
 
 - `fetch` — the strategy-authored data entry; names its series at the call
-  site and reads it from the injected source,
-  `self.data.get_data(instrument, kind, cadence, start, end)`. The source is
-  injected by the host: the trader attaches a broker-backed live handler, the
-  backtester a replay handler over the run window. A strategy that reads
-  nothing may leave `self.data` unset; one that reads must raise its own clear
-  error when no source was injected. `venue` is taken for the session gate and
-  order submission only — it never serves data, so never read bars through it.
+  site and reads it from the injected handler. There is no shared data
+  interface: the handler is concrete, so a strategy calls what it expects —
+  `self.data.feed(instrument, kind, cadence, ...)` for settled decision
+  frames, `self.data.get_data(instrument, kind, cadence, start, end)` for a
+  research window. The handler is injected by the host: the trader attaches a
+  broker-backed live handler, the backtester a replay handler over the run
+  window. A strategy that reads nothing may leave `self.data` unset; one that
+  reads must raise its own clear error when no handler was injected. `venue`
+  is taken for the session gate and order submission only — it never serves
+  data, so never read bars through it.
 - `decide` — the entire decision logic, run on one delivered frame at a time:
   `data` is the delivered window (closed adjusted bars; `events.bars(symbol)`
   style empty frames no longer exist — the frame itself is what was fetched);

@@ -1,10 +1,10 @@
 """A strategy owns the data source its host injects.
 
 The venue serves no market data, so every read a strategy makes goes through
-``self.data`` — the port from ``quant.data.DataSourceProtocol``. These tests
-pin the two halves of that contract: the constructor accepts a source and
-``fetch`` reads it, and a strategy that reads without one fails loudly instead
-of silently deciding on nothing.
+``self.data`` — the concrete handler its host injects. These tests pin the two
+halves of that wiring: the constructor accepts a handler and ``fetch`` reads
+it, and a strategy that reads without one fails loudly instead of silently
+deciding on nothing.
 """
 
 from __future__ import annotations
