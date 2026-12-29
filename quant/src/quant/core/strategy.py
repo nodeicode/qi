@@ -2,22 +2,24 @@
 
 ``StrategyBase`` replaces the engine-as-orchestrator model: the strategy IS the
 pipeline. It exposes a data entry ``fetch`` (an async generator the strategy
-writes — it consumes the data its source pushes, pulls point reads, and yields
-one ``Delivered`` frame per decision), a single author body ``decide``, and a
-thin inherited ``run`` that consumes ``fetch`` and dispatches: session gate →
+writes — it awaits the feed of the handler that was injected, and yields one
+``Delivered`` frame per decision), a single author body ``decide``, and a thin
+inherited ``run`` that consumes ``fetch`` and dispatches: session gate →
 author body → submit typed ``Order`` s to the venue → append a deterministic
 decision record — and stream that record to the monitor the instant it is
 generated (a no-op without an emit hook).
 
 The delivery model is producer-driven, owned by the data side:
 
-* **Producer side** — ``self.data`` (the source the host injected) owns the
-  series and its timing: it feeds closed bars to a decision loop and serves
-  research windows on request. Backtest replays the same served sequence
-  deterministically. There is no clock on the consumer path.
+* **Producer side** — ``self.data`` (the handler the host injected) owns the
+  series and its timing: it feeds settled ``(frame, stamp)`` decision items to
+  a consumer and serves research windows on request. Backtest replays the same
+  served sequence deterministically. There is no clock on the consumer path.
 * **Consumer side** — ``fetch`` is an async generator that awaits the source's
   feed and yields frames. The strategy never polls and never reads a clock; it
-  reacts.
+  reacts. Ending a pass belongs to the run: it races the awaited next frame
+  against the caller's stop event, so a feed blocked on a bar that never comes
+  returns as soon as the caller stops.
 
 A strategy owns its data source; the venue never does. The host injects it —
 the trader a broker-backed live handler, the backtester a replay handler over
@@ -36,9 +38,11 @@ registered venue id.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -116,6 +120,75 @@ def _canonical_now(value: object) -> pd.Timestamp:
     if isinstance(value, (datetime, str, int)):
         return pd.Timestamp(to_utc_naive(pd.Timestamp(value)))
     return pd.Timestamp(to_utc_naive(pd.Timestamp(str(value))))
+
+
+class _StopWatch:
+    """Bridge a caller's ``threading.Event`` into one run's event loop.
+
+    A run awaits its strategy's feed, and a live feed can block indefinitely on
+    a bar that never settles; a stop raised on another thread must reach that
+    await. The bridge is one daemon thread per run: it blocks on the event and
+    schedules a single loop callback that sets an ``asyncio.Event``. Nothing
+    polls and nothing sleeps — not per frame and not per run — and the thread
+    exits as soon as the event is set. A run that finishes first closes the
+    loop-side wait, so its loop leaves no pending task behind; a later stop of
+    the caller's event then finds a closed loop and simply drops its callback.
+    """
+
+    def __init__(self, stop: threading.Event) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop = stop
+        self._reached = asyncio.Event()
+        self._waiter: asyncio.Future[Any] | None = None
+        if stop.is_set():
+            self._reached.set()
+        else:
+            threading.Thread(
+                target=self._watch, name="strategy-run-stop", daemon=True
+            ).start()
+
+    def _watch(self) -> None:
+        self._stop.wait()
+        try:
+            self._loop.call_soon_threadsafe(self._reached.set)
+        except RuntimeError:
+            # The run already ended and its loop closed; no one is listening.
+            return
+
+    @property
+    def reached(self) -> asyncio.Future[Any]:
+        """The loop-side wait a run races its next frame against (made once)."""
+        if self._waiter is None:
+            self._waiter = asyncio.ensure_future(self._reached.wait())
+        return self._waiter
+
+    async def halted(self, frame_wait: asyncio.Future[Any]) -> bool:
+        """True when the stop won the race; ends the losing frame await."""
+        awaiting: set[asyncio.Future[Any]] = {frame_wait, self.reached}
+        await asyncio.wait(awaiting, return_when=asyncio.FIRST_COMPLETED)
+        if self._reached.is_set():
+            if frame_wait.done():
+                # The frame wait already finished; consume its outcome so a
+                # raise it carried is never reported as an unretrieved task
+                # exception when it is collected.
+                frame_wait.exception()
+            else:
+                # Cancel and await the pending ``__anext__`` so the handler's
+                # own ``finally`` (dropping its subscription) runs before the
+                # run ends.
+                frame_wait.cancel()
+                with suppress(asyncio.CancelledError):
+                    await frame_wait
+            return True
+        return False
+
+    async def close(self) -> None:
+        """Drop the loop-side wait so the loop ends with nothing pending."""
+        if self._waiter is None:
+            return
+        self._waiter.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._waiter
 
 
 class StrategyBase:
@@ -208,16 +281,19 @@ class StrategyBase:
         stop: threading.Event | None = None,
         run_start: pd.Timestamp | None = None,
     ) -> AsyncIterator[Delivered]:
-        """Data entry: subscribe to the data channels and yield frames.
+        """Data entry: await the handler's feed and yield decision frames.
 
-        The strategy's async generator. It awaits whatever its own injected
-        handler offers (`feed(...)` for settled decision frames, `get_data(...)`
-        for a research window) and yields one `Delivered` frame per decision at
-        whatever cadence/schedule the strategy chooses — explicitly NOT
-        bar-driven unless the strategy opts in. A raising body aborts the run
-        (there is no per-frame containment above the loop). Must be overridden;
-        the base yields nothing and construction rejects a subclass that leaves
-        it unimplemented.
+        The strategy's async generator. It awaits the feed of its own injected
+        handler (``feed(...)``, which yields ``(frame, stamp)`` per settled bar)
+        and yields one ``Delivered`` frame per decision at whatever cadence and
+        schedule the strategy chooses — explicitly NOT bar-driven unless the
+        strategy opts in. It owns no state and reads no clock: it reacts to the
+        handler's delivery and never polls. A raising body aborts the run
+        (there is no per-frame containment above the loop); ending a pass while
+        it is blocked belongs to the run, which cancels this generator and lets
+        the handler's ``finally`` clean up. Must be overridden; the base yields
+        nothing and construction rejects a subclass that leaves it
+        unimplemented.
         """
         for _ in ():
             yield  # pragma: no cover - marks the base as an async generator
@@ -254,6 +330,14 @@ class StrategyBase:
         no-op, so determinism suites see nothing). ``run_start`` is
         the earliest delivery instant the run considers (a backtest bounds its
         timeline at the run start; live leaves it ``None`` for full lookback).
+
+        Cancellation belongs to the run, not to ``fetch``: with a ``stop``
+        event, each awaited next frame is raced against it, so a feed blocked
+        on a bar that never settles ends as soon as the caller stops. The stop
+        wins by cancelling the pending frame await, then closing the generator
+        — its ``finally`` runs, no task is left pending, and the run returns
+        the records collected so far. Without ``stop`` the frames are awaited
+        plainly; an exhausted source ends the run normally either way.
         Returns the records of this run.
         """
         records: list[dict[str, Any]] = []
@@ -261,12 +345,28 @@ class StrategyBase:
         # with`` cleanup must run when the run ends (including on the exception
         # path), not whenever the surrounding event loop happens to shut down.
         stream = self.fetch(venue, stop=stop, run_start=run_start)
+        stop_watch = _StopWatch(stop) if stop is not None else None
         try:
-            async for delivered in stream:
-                record = self._dispatch(delivered, venue)
-                if record is not None:
-                    records.append(record)
+            if stop_watch is None:
+                async for delivered in stream:
+                    record = self._dispatch(delivered, venue)
+                    if record is not None:
+                        records.append(record)
+            else:
+                while True:
+                    frame_wait = asyncio.ensure_future(stream.__anext__())
+                    if await stop_watch.halted(frame_wait):
+                        break
+                    try:
+                        delivered = frame_wait.result()
+                    except StopAsyncIteration:
+                        break
+                    record = self._dispatch(delivered, venue)
+                    if record is not None:
+                        records.append(record)
         finally:
+            if stop_watch is not None:
+                await stop_watch.close()
             # Not every async iterator exposes ``aclose``; close it when it does
             # so an author's cleanup runs at run end rather than at loop
             # shutdown.

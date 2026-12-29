@@ -1,6 +1,6 @@
 """Deterministic decision-frame replay for the offline bar sources.
 
-A feed turns a settled-bar series into decision frames: one frame per settled
+A feed turns a settled-bar series into decision frames: one item per settled
 bar, ascending, so a consumer decides the moment a bar arrives instead of
 walking a timeline and re-reading a window to discover that something closed.
 The backtest replay source and the synthetic fixture serve the same rule over
@@ -8,11 +8,19 @@ the frames they already hold — a recorded run must preview the live feed — s
 the walk and its closed-bar slicing live here rather than being re-derived in
 each source.
 
-A frame is the source's bounded read of ``[closed - lookback, closed]``, where
-``closed`` is :func:`quant.utils.time.closed_bar_asof` of the event's stamp and
-the window is trimmed to the bars that had closed by then. That is the same
-closed-bar rule the handlers' bounded reads apply, so a fed frame and a pulled
-frame cannot disagree about which bars were closed.
+Each item is ``(frame, stamp)``. ``stamp`` is the event's decision instant: the
+open stamp of the bar whose settlement triggered the frame — the instant a
+decision, its session gate and its fill clock are keyed on. ``frame`` is the
+source's bounded read of ``[closed - lookback, closed]``, where ``closed`` is
+:func:`quant.utils.time.closed_bar_asof` of the event's stamp and the window is
+trimmed to the bars that had closed by then. That is the same closed-bar rule
+the handlers' bounded reads apply, so a fed frame and a pulled frame cannot
+disagree about which bars were closed.
+
+A frame's right edge therefore legitimately trails its ``stamp``: the handler
+trims to the last closed bar, it does not invent the still-open one. An early
+event can even precede every bar the source holds, and its frame is then empty
+— legal, never indexed into.
 """
 
 from __future__ import annotations
@@ -31,15 +39,15 @@ async def replay_frames(
     *,
     lookback: pd.Timedelta | None,
     since: pd.Timestamp | str | None,
-) -> AsyncIterator[pd.DataFrame]:
-    """Yield one decision frame per settled bar, ascending by time.
+) -> AsyncIterator[tuple[pd.DataFrame, pd.Timestamp]]:
+    """Yield one ``(frame, stamp)`` item per settled bar, ascending by time.
 
     ``frame`` is the source's resident series. An event is a stamp at or after
-    ``since`` (every served stamp when ``since`` is ``None``). A frame ends at
-    the last bar that had closed as of the event's stamp and carries
-    ``lookback`` of history; without a lookback it starts at ``since`` (or the
-    first served stamp), so a caller that asks for the whole span gets it
-    rather than a silent trim.
+    ``since`` (every served stamp when ``since`` is ``None``). The item's
+    ``stamp`` is that event's decision instant; its frame ends at the last bar
+    that had closed as of the stamp and carries ``lookback`` of history;
+    without a lookback it starts at ``since`` (or the first served stamp), so a
+    caller that asks for the whole span gets it rather than a silent trim.
 
     The generator owns no clock and waits on nothing: the series is already in
     hand, so replay timing is the consumer's decision cadence.
@@ -53,7 +61,7 @@ async def replay_frames(
             continue
         closed = closed_bar_asof(stamp, cadence)
         start = closed - lookback if lookback is not None else origin
-        yield closed_window(frame, start, closed, cadence)
+        yield closed_window(frame, start, closed, cadence), stamp
 
 
 def closed_window(

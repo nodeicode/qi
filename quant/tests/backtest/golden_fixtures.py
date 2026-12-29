@@ -7,9 +7,9 @@ and reproducible. No network, no real strategy — the fixture is built from
 scratch so the same bars drive the equity path today and the futures path
 later.
 
-The strategy here reads its daily ``1d`` bars from ``self.data`` — the replay
-source the backtester injects: it BUYs on every N-th served bar and exits via
-the max-hold risk rule after ``manage_after_days`` calendar days.
+The strategy here awaits its daily ``1d`` decision feed from ``self.data`` —
+the replay handler the backtester injects: it BUYs on every N-th served bar
+and exits via the max-hold risk rule after ``manage_after_days`` calendar days.
 """
 
 from __future__ import annotations
@@ -26,12 +26,7 @@ from quant.portfolio import Side
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.utils.time import closed_bar_asof
 
-# Discovery window for the deterministic decision grid (see
-# example_equity/strategy.py for why a fixed wide probe is safe).
-_PROBE_START = pd.Timestamp("2000-01-01")
-_PROBE_END = pd.Timestamp("2030-12-31")
 _CADENCE = "1d"
 
 TICKER = "TEST"
@@ -90,13 +85,16 @@ class GoldenEquityStrategy(StrategyBase):
         super().__init__()
 
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """Yield one ``Delivered`` per closed daily bar, read from ``self.data``.
+        """Yield one ``Delivered`` per settled daily bar, from the handler's feed.
 
-        The served ``(TEST, bars, 1d)`` bar-open grid is walked in order and
-        each tick pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
-        tick, exactly the closed-bar shape the deterministic backtest served
-        per bar. A backtest bounds the grid at ``run_start``; live reacts to
-        bars as they close.
+        ``self.data`` is the replay handler the host injected; its ``feed`` owns
+        the schedule, the cadence and the ``BARS_LOOKBACK_DAYS`` history
+        seeding, and hands over ``(frame, stamp)`` per settled bar — the frame
+        ending at the last bar closed as of the stamp. This body only types
+        each item into a ``Delivered`` — no state, no clock, no polling. ``now``
+        is the settled bar's open stamp, the instant the fill clock keys on;
+        the frame may end before it, or be empty. ``run_start`` bounds the
+        replayed events; live passes ``None``.
         """
         source = self.data
         if source is None:
@@ -105,21 +103,11 @@ class GoldenEquityStrategy(StrategyBase):
                 "was injected before the run"
             )
         instrument = self.config.instruments[0]
-        grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)
-        if grid is None or grid.empty:
-            return
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
-        at_least = (
-            pd.Timestamp(run_start) if run_start is not None else grid.index.min()
-        )
-        for ts in grid.sort_index().index:
-            if ts < at_least:
-                continue
-            closed = closed_bar_asof(ts, _CADENCE)
-            window = source.get_data(
-                instrument, "bars", _CADENCE, closed - lookback, closed
-            )
-            yield Delivered(window, ts, _CADENCE)
+        async for frame, stamp in source.feed(
+            instrument, "bars", _CADENCE, lookback=lookback, since=run_start
+        ):
+            yield Delivered(frame, stamp, _CADENCE)
 
     def decide(self, data, portfolio) -> list[Order]:
         bars = data

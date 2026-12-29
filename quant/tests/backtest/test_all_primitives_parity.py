@@ -135,8 +135,12 @@ def _seed_venue(bt: Backtester, venue: BacktestVenue) -> BacktestExecutionClient
     """Wire one venue with the run's exec client + the strategy's replay source."""
     # The replay source loads lazily from the injected handler on the strategy's
     # first read — no prefetched frames to seed. The strategy owns it; the venue
-    # owns session + execution only.
-    handler = BacktestDataHandler(loader=bt.data_handler.get_data)
+    # owns session + execution only; the run window bounds what the feed may
+    # serve.
+    handler = BacktestDataHandler(
+        loader=bt.data_handler.get_data,
+        window=(bt.preload_start, bt.end_date),
+    )
     bt._source = handler
     bt.strategy.data = handler
     client = bt._build_execution_client()
@@ -221,7 +225,10 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
         portfolio=pf,
         venue=venue.id,
     )
-    handler = BacktestDataHandler(loader=bt.data_handler.get_data)
+    handler = BacktestDataHandler(
+        loader=bt.data_handler.get_data,
+        window=(bt.preload_start, bt.end_date),
+    )
     bt._source = handler
     bt.strategy.data = handler
 

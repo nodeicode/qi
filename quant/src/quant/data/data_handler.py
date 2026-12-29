@@ -1052,18 +1052,21 @@ class AlpacaDataHandler:
         *,
         lookback: pd.Timedelta | None = None,
         since: pd.Timestamp | str | None = None,
-    ) -> AsyncIterator[pd.DataFrame]:
-        """Yield one decision frame per settled ``cadence`` bar, as it settles.
+    ) -> AsyncIterator[tuple[pd.DataFrame, pd.Timestamp]]:
+        """Yield one ``(frame, stamp)`` decision item per settled ``cadence`` bar.
 
-        Frames arrive in ascending time order, one per bucket the live stream
-        banks; the first frame seeds the trailing window from this handler's own
-        history, so a consumer needs no separate warmup read. Each frame is the
-        closed slice of ``[closed - lookback, closed]``, where ``closed`` is
-        :func:`quant.utils.time.closed_bar_asof` of the bar's open stamp — the
-        same closed-bar rule the replay feeds apply, so a live frame and a
-        replayed frame of the same series are identical. ``since`` bounds the
-        events; a frame carries ``lookback`` of history, or everything from
-        ``since`` when no lookback is given.
+        Items arrive in ascending time order, one per bucket the live stream
+        banks; ``stamp`` is the settled bar's open stamp — the event's decision
+        instant, keyed on by the consumer's session gate and fill clock — and
+        ``frame`` is the closed slice of ``[closed - lookback, closed]``, where
+        ``closed`` is :func:`quant.utils.time.closed_bar_asof` of that stamp, so
+        the frame's right edge trails the stamp by the closed-bar rule. The
+        first frame seeds the trailing window from this handler's own history,
+        so a consumer needs no separate warmup read. The rule is the one the
+        replay feeds apply, so a live frame and a replayed frame of the same
+        series are identical. ``since`` bounds the events; a frame carries
+        ``lookback`` of history, or everything from ``since`` when no lookback
+        is given. A frame may be empty; a consumer must not index into it.
 
         Waiting is the handler's job: the aggregator's single writer thread
         calls this feed's listener when a bucket is stored, and the listener
@@ -1117,7 +1120,7 @@ class AlpacaDataHandler:
                         window = pd.DataFrame()
                     elif not window.empty:
                         window = window.loc[window.index <= closed]
-                yield closed_window(window, start, closed, interval)
+                yield closed_window(window, start, closed, interval), bar.timestamp
                 window = _extend_window(window, bar)
                 if lookback is not None:
                     # The next frame's bound is this bar's open stamp, so its

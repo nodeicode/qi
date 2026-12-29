@@ -102,19 +102,23 @@ class BacktestDataHandler:
         *,
         lookback: pd.Timedelta | None = None,
         since: pd.Timestamp | str | None = None,
-    ) -> AsyncIterator[pd.DataFrame]:
-        """Replay the resident frame as one decision frame per settled bar.
+    ) -> AsyncIterator[tuple[pd.DataFrame, pd.Timestamp]]:
+        """Replay the resident frame as one decision item per settled bar.
 
-        Frames arrive in ascending time order; the first frame is the trailing
-        window a consumer would otherwise warm up with, so it needs no separate
-        history read. Each frame is this handler's closed slice of
-        ``[closed - lookback, closed]``, where ``closed`` is
-        :func:`quant.utils.time.closed_bar_asof` of the event's stamp — the same
-        rule ``get_data`` applies, so a fed frame and a pulled frame agree bar
-        for bar. ``since`` bounds the events (bars before it are lookback only);
-        a frame carries ``lookback`` of history, or everything from ``since``
-        when no lookback is given. Replay waits on nothing: the run window is
-        already loaded.
+        Items arrive in ascending time order as ``(frame, stamp)``: ``stamp`` is
+        the event's decision instant — the open stamp of the bar whose
+        settlement triggered it — and ``frame`` is this handler's closed slice
+        of ``[closed - lookback, closed]``, where ``closed`` is
+        :func:`quant.utils.time.closed_bar_asof` of that stamp. The frame's
+        right edge therefore trails the stamp by the closed-bar rule; it is the
+        bars a decision may read, not the instant the decision happens. The
+        first frame already carries the trailing window a consumer would
+        otherwise warm up with, so it needs no separate history read. ``since``
+        bounds the events (bars before it are lookback only); a frame carries
+        ``lookback`` of history, or everything from ``since`` when no lookback
+        is given. An event that precedes every held bar yields an empty frame,
+        which a consumer must not index into. Replay waits on nothing: the run
+        window is already loaded.
 
         A ``kind`` this source cannot answer raises rather than yielding an
         empty series, matching the loud read failure.
@@ -126,10 +130,10 @@ class BacktestDataHandler:
         )
         if not frame.empty:
             frame = validate_bars(frame)
-        async for window in replay_frames(
+        async for window, stamp in replay_frames(
             frame, cadence, lookback=lookback, since=since
         ):
-            yield window
+            yield window, stamp
 
     def _feed_frame(
         self,

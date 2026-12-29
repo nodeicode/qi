@@ -7,13 +7,14 @@ add-a-strategy recipe). It is **not** tuned for profitability — it is a
 harness, not an edge.
 
 It is written against the strategy-driven surface: ``fetch`` is the strategy's
-own data entry (it reads ``1h`` bars from its injected ``self.data`` source,
-yielding one ``Delivered`` frame per closed bar) and ``decide(data, portfolio)``
-is the single author body, which BOTH evaluates the portfolio's open positions
-for exits and generates entries. The MA windows stay the legacy 10/30 and the
-entry sizing keeps the ~0.95 buying-power fraction so the entry decision
-sequence is stable over the shipped synthetic fixture — sized on the instrument
-(lot/price precision) against the injected, read-only portfolio.
+own data entry (it awaits the ``1h`` decision feed of its injected ``self.data``
+handler, yielding one ``Delivered`` frame per settled bar) and
+``decide(data, portfolio)`` is the single author body, which BOTH evaluates the
+portfolio's open positions for exits and generates entries. The MA windows stay
+the legacy 10/30 and the entry sizing keeps the ~0.95 buying-power fraction so
+the entry decision sequence is stable over the shipped synthetic fixture —
+sized on the instrument (lot/price precision) against the injected, read-only
+portfolio.
 """
 
 from __future__ import annotations
@@ -30,17 +31,9 @@ from quant.portfolio import Side
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.strategy_config import BaseStrategyConfig
-from quant.utils.time import closed_bar_asof
 
 _SYMBOL = "SPY"
 _CADENCE = "1h"
-
-# Discovery window for the deterministic decision grid: the venue trims every
-# read to the bars it actually holds (backtest: the seeded run window; live: the
-# stream tail), so a fixed wide probe returns exactly the bars a strategy walks
-# — the same bar-open stamps in both environments, anchored nowhere near today.
-_PROBE_START = pd.Timestamp("2000-01-01")
-_PROBE_END = pd.Timestamp("2030-12-31")
 
 
 def _equity_instrument() -> EquityInstrument:
@@ -110,32 +103,29 @@ class ExampleEquityStrategy(StrategyBase):
         # ``data`` is the source the host injected (live handler or replay
         # handler); the strategy owns it and reads it from ``fetch``.
         super().__init__(config or ExampleEquityConfig(), data=data)
-        # Live watermark: the newest bar already delivered. A live worker
-        # re-invokes ``run`` in a loop, so this keeps each pass from replaying
-        # the served history or deciding the same bar twice.
-        self._last_delivered: pd.Timestamp | None = None
 
     # ── data entry ─────────────────────────────────────────────────────────
     async def fetch(self, venue, *, stop=None, run_start=None):
-        """One decision per closed 1h bar, read from the injected source.
+        """One decision per settled 1h bar, awaited from the injected handler.
 
-        Reads the served ``(SPY, bars, 1h)`` bar-open stamps from ``self.data``
-        (the probe window — the source trims it to the bars it holds), then for
-        each stamp pulls the ``BARS_LOOKBACK_DAYS`` trailing window as of that
-        tick and yields one ``Delivered`` frame. ``now`` is the bar-open stamp:
-        the session gate, the fill clock, and every decision record key on that
-        same deterministic instant. ``venue`` is taken for the session gate and
-        fill routing only — it never serves data.
+        ``self.data`` is the handler the host injected — a broker-backed live
+        handler, or a replay handler over the run window in backtest. Its
+        ``feed`` owns the schedule, the cadence, the ``BARS_LOOKBACK_DAYS``
+        history seeding and the closed-bar slicing: it awaits each settled bar
+        and hands over ``(frame, stamp)``, the frame ending at the last bar
+        closed as of that bar's open stamp. This body only types the item into
+        a ``Delivered``. It holds no state and reads no clock, so the same
+        served series always yields the same frames.
 
-        Two modes, one generator:
-
-        * **Backtest** (``run_start`` given) replays every served stamp from the
-          run start — pre-run bars serve lookback only.
-        * **Live** (``run_start`` is ``None``) reacts to bars as they close: it
-          starts at the newest closed bar on a fresh boot and at the last
-          delivered watermark afterwards, skipping the served history so a
-          worker that re-invokes ``run`` never replays it or decides the same
-          bar twice. The ``stop`` event ends the pass promptly.
+        ``now`` is the settled bar's open stamp — the instant the venue session
+        gate and the fill clock key on. The frame may end before it (the
+        handler trims to closed bars), and may even be empty when an event
+        precedes all the history the handler holds. ``venue`` is taken for
+        session gating and fill routing only; it never serves data.
+        ``run_start`` bounds the replayed events in a backtest; live passes
+        ``None`` and reacts to every bar the source settles. Ending a pass while
+        it awaits the next frame is the run's job, which cancels this generator
+        and lets the handler drop its subscription in its own ``finally``.
         """
         source = self.data
         if source is None:
@@ -146,40 +136,11 @@ class ExampleEquityStrategy(StrategyBase):
                 "a replay handler) before the run"
             )
         instrument = self.config.instruments[0]
-        grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)
-        if grid is None or grid.empty:
-            return
-        stamps = grid.sort_index().index
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
-        if run_start is not None:
-            at_least: pd.Timestamp | None = pd.Timestamp(run_start)
-        else:
-            at_least = self._last_delivered
-            if at_least is None:
-                # Fresh live boot: act on the newest closed bar, never on the
-                # history the data source happens to hold.
-                at_least = stamps.max()
-        for ts in stamps:
-            if stop is not None and stop.is_set():
-                return
-            if at_least is not None and ts < at_least:
-                continue
-            if (
-                run_start is None
-                and self._last_delivered is not None
-                and ts <= self._last_delivered
-            ):
-                continue
-            # Serve the window the tick's last closed bar ends at, so the
-            # handler's closed-bar trim lands on the identical shape the
-            # deterministic backtest served per bar.
-            closed = closed_bar_asof(ts, _CADENCE)
-            window = source.get_data(
-                instrument, "bars", _CADENCE, closed - lookback, closed
-            )
-            if run_start is None:
-                self._last_delivered = ts
-            yield Delivered(window, ts, _CADENCE)
+        async for frame, stamp in source.feed(
+            instrument, "bars", _CADENCE, lookback=lookback, since=run_start
+        ):
+            yield Delivered(frame, stamp, _CADENCE)
 
     # ── author body ────────────────────────────────────────────────────────
     def decide(self, data, portfolio) -> list[Order]:

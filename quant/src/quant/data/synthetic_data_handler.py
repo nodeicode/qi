@@ -8,7 +8,7 @@ bar stream without wiring in a broker.
 
 The series mirrors the canonical backtest fixtures: tz-naive UTC business-day
 bars. ``get_data`` pulls a ``[start, end]`` slice for research; ``feed`` pushes
-one decision frame per settled bar for a decision loop.
+one ``(frame, stamp)`` decision item per settled bar for a decision loop.
 """
 
 from __future__ import annotations
@@ -77,19 +77,24 @@ class SyntheticDataHandler:
         *,
         lookback: pd.Timedelta | None = None,
         since: pd.Timestamp | str | None = None,
-    ) -> AsyncIterator[pd.DataFrame]:
-        """Replay the fixture as one decision frame per settled bar.
+    ) -> AsyncIterator[tuple[pd.DataFrame, pd.Timestamp]]:
+        """Replay the fixture as one decision item per settled bar.
 
-        Frames arrive in ascending time order; the first frame is the trailing
-        window a consumer would otherwise warm up with, so it needs no separate
-        history read. Each frame is the closed slice of
+        Items arrive in ascending time order as ``(frame, stamp)``: ``stamp`` is
+        the event's decision instant — the open stamp of the bar whose
+        settlement triggered it — and ``frame`` is the closed slice of
         ``[closed - lookback, closed]``, where ``closed`` is
-        :func:`quant.utils.time.closed_bar_asof` of the event's stamp — the same
-        rule the backtest replay applies, so both offline feeds hand over
-        identical frames for the same series. ``since`` bounds the events (bars
-        before it are lookback only); a frame carries ``lookback`` of history,
-        or everything from ``since`` when no lookback is given. The fixture is
-        in memory, so replay waits on nothing.
+        :func:`quant.utils.time.closed_bar_asof` of that stamp, so the frame's
+        right edge trails the stamp by the closed-bar rule. The first frame
+        already carries the trailing window a consumer would otherwise warm up
+        with, so it needs no separate history read. The rule is the one the
+        backtest replay applies, so both offline feeds hand over identical
+        items for the same series. ``since`` bounds the events (bars before it
+        are lookback only); a frame carries ``lookback`` of history, or
+        everything from ``since`` when no lookback is given. An event that
+        precedes every bar the fixture holds yields an empty frame, which a
+        consumer must not index into. The fixture is in memory, so replay waits
+        on nothing.
 
         A ``kind`` this source cannot answer raises rather than yielding an
         empty series, matching the loud read failure. ``instrument`` is accepted
@@ -98,7 +103,7 @@ class SyntheticDataHandler:
         """
         if kind not in self.kinds:
             raise ValueError(f"SyntheticDataHandler serves {self.kinds}, got {kind!r}")
-        async for window in replay_frames(
+        async for window, stamp in replay_frames(
             self._df, cadence, lookback=lookback, since=since
         ):
-            yield window
+            yield window, stamp

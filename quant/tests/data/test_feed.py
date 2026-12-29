@@ -47,26 +47,29 @@ def _replay(frame: pd.DataFrame, cadence: str = "1h") -> BacktestDataHandler:
     return BacktestDataHandler(frames={("SPY", "bars", cadence): frame})
 
 
-async def _collect(feed) -> list[pd.DataFrame]:
-    return [frame async for frame in feed]
+async def _collect(feed) -> list[tuple[pd.DataFrame, pd.Timestamp]]:
+    return [item async for item in feed]
 
 
-async def _first(feed) -> pd.DataFrame:
+async def _first(feed) -> tuple[pd.DataFrame, pd.Timestamp]:
     return await feed.__anext__()
 
 
-def test_backtest_feed_yields_one_frame_per_settled_bar_in_order() -> None:
+def test_backtest_feed_yields_one_item_per_settled_bar_in_order() -> None:
     frame = _hourly_bars()
     handler = _replay(frame)
     since = frame.index[8]
     lookback = pd.Timedelta(hours=4)
 
-    frames = asyncio.run(
+    items = asyncio.run(
         _collect(handler.feed(_SPY, "bars", "1h", lookback=lookback, since=since))
     )
 
-    assert len(frames) == len(frame) - 8
-    for event, out in zip(frame.index[8:], frames, strict=True):
+    assert len(items) == len(frame) - 8
+    for event, (out, stamp) in zip(frame.index[8:], items, strict=True):
+        # The stamp is the event's decision instant; the frame trails it by the
+        # closed-bar rule.
+        assert stamp == event
         closed = closed_bar_asof(event, "1h")
         expected = handler.get_data(_SPY, "bars", "1h", closed - lookback, closed)
         pd.testing.assert_frame_equal(out, expected)
@@ -76,9 +79,7 @@ def test_backtest_feed_yields_one_frame_per_settled_bar_in_order() -> None:
             closed - pd.Timedelta(hours=2),
             closed - pd.Timedelta(hours=1),
         ]
-    assert [pd.Timestamp(out.index[-1]) for out in frames] == sorted(
-        pd.Timestamp(out.index[-1]) for out in frames
-    )
+    assert [stamp for _, stamp in items] == sorted(stamp for _, stamp in items)
 
 
 def test_feed_since_bounds_events_but_keeps_their_history() -> None:
@@ -86,7 +87,7 @@ def test_feed_since_bounds_events_but_keeps_their_history() -> None:
     handler = _replay(frame)
     since = frame.index[8]
 
-    frames = asyncio.run(
+    items = asyncio.run(
         _collect(
             handler.feed(
                 _SPY, "bars", "1h", lookback=_ONE_HOUR, since=pd.Timestamp(since)
@@ -94,11 +95,12 @@ def test_feed_since_bounds_events_but_keeps_their_history() -> None:
         )
     )
 
-    assert len(frames) == len(frame) - 8
+    assert len(items) == len(frame) - 8
+    assert items[0][1] == since
     # The first event is at ``since``, and its frame already carries the bars
     # that closed before the run started: a consumer needs no warmup read.
-    assert frames[0].index[0] == closed_bar_asof(since, "1h") - _ONE_HOUR
-    assert frames[0].index[0] < since
+    assert items[0][0].index[0] == closed_bar_asof(since, "1h") - _ONE_HOUR
+    assert items[0][0].index[0] < since
 
 
 def test_feed_lookback_bounds_the_history_each_frame_carries() -> None:
@@ -125,9 +127,9 @@ def test_feed_lookback_bounds_the_history_each_frame_carries() -> None:
         )
     )
 
-    assert len(short[0]) == 1
-    assert len(long[0]) == 4
-    assert long[0].index[0] == short[0].index[0] - pd.Timedelta(hours=3)
+    assert len(short[0][0]) == 1
+    assert len(long[0][0]) == 4
+    assert long[0][0].index[0] == short[0][0].index[0] - pd.Timedelta(hours=3)
 
 
 def test_synthetic_feed_matches_the_backtest_replay_for_the_same_series() -> None:
@@ -137,17 +139,18 @@ def test_synthetic_feed_matches_the_backtest_replay_for_the_same_series() -> Non
     since = "2023-07-03"
     lookback = pd.Timedelta(days=10)
 
-    synthetic_frames = asyncio.run(
+    synthetic_items = asyncio.run(
         _collect(synthetic.feed(_SPY, "bars", "1d", lookback=lookback, since=since))
     )
-    replay_frames = asyncio.run(
+    replay_items = asyncio.run(
         _collect(replay.feed(_SPY, "bars", "1d", lookback=lookback, since=since))
     )
 
-    assert synthetic_frames
-    assert len(synthetic_frames) == len(replay_frames)
-    for pushed, replayed in zip(synthetic_frames, replay_frames, strict=True):
-        pd.testing.assert_frame_equal(pushed, replayed)
+    assert synthetic_items
+    assert len(synthetic_items) == len(replay_items)
+    for pushed, replayed in zip(synthetic_items, replay_items, strict=True):
+        pd.testing.assert_frame_equal(pushed[0], replayed[0])
+        assert pushed[1] == replayed[1]
 
 
 def test_feed_refuses_a_kind_the_source_does_not_serve() -> None:
@@ -224,7 +227,7 @@ def _drive_bucket(handler, bucket_start: str) -> None:
         )
 
 
-async def _one_live_frame(handler) -> pd.DataFrame:
+async def _one_live_item(handler) -> tuple[pd.DataFrame, pd.Timestamp]:
     feed = handler.feed(_SPY, "bars", "15m", lookback=pd.Timedelta(hours=1))
     pending = asyncio.ensure_future(feed.__anext__())
     # One loop turn lets the feed register its listener and block on delivery
@@ -243,10 +246,12 @@ async def _one_live_frame(handler) -> pd.DataFrame:
 def test_live_feed_yields_a_frame_when_a_bucket_settles(live_handler) -> None:
     _seed_quarter_hours(live_handler)
 
-    frame = asyncio.run(_one_live_frame(live_handler))
+    frame, stamp = asyncio.run(_one_live_item(live_handler))
 
-    # The settled bucket stamps 14:30; the frame ends at the bar closed by
-    # then and reaches back exactly one lookback hour.
+    # The settled bucket is stamped 14:30 — that stamp is the decision instant —
+    # and the frame ends at the bar closed by then, reaching back one lookback
+    # hour.
+    assert stamp == pd.Timestamp("2026-01-05 14:30")
     assert list(frame.index) == [
         pd.Timestamp("2026-01-05 13:15"),
         pd.Timestamp("2026-01-05 13:30"),
@@ -278,7 +283,9 @@ async def _live_frames(handler, buckets: list[str]) -> list[pd.DataFrame]:
             driver = threading.Thread(target=_drive_bucket, args=(handler, bucket))
             driver.start()
             drivers.append(driver)
-            frames.append(await asyncio.wait_for(pending, timeout=5))
+            frame, stamp = await asyncio.wait_for(pending, timeout=5)
+            assert stamp == pd.Timestamp(bucket)
+            frames.append(frame)
         return frames
     finally:
         for driver in drivers:
@@ -326,6 +333,7 @@ def test_live_feed_frames_match_the_backtest_replay_of_the_same_series(
     )
 
     assert len(live) == len(replayed) == len(buckets)
-    for pushed, pulled in zip(live, replayed, strict=True):
+    for pushed, (pulled, stamp) in zip(live, replayed, strict=True):
         pd.testing.assert_frame_equal(pushed, pulled)
+        assert stamp in pd.DatetimeIndex(buckets)
     assert live_handler._bars._listeners == ()
