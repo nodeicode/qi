@@ -21,6 +21,12 @@ surfaces over their own series:
 Data lives in this leaf. A **venue never holds or serves data** — it is
 identity, session, account, and execution only.
 
+Bars are for analysis; execution prices itself. A fill price comes from the
+market at the fill instant, resolved inside the venue's execution client (a
+host-injected quote/trade tape in backtest, the broker's fill in live), so this
+leaf ships no quote surface for execution to read and a bar price only ever
+stands in for a quote the run did not record.
+
 ## Invariants (do not break without discussion)
 
 1. **No shared data interface.** There is no data protocol, no declared

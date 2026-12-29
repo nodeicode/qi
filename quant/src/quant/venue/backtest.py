@@ -10,12 +10,19 @@ closed (e.g. holidays); with no calendar the venue is open during its hours.
 backtest fill simulator. It owns the run ledger (active positions, trade log,
 running equity) and speaks two surfaces:
 
-* the typed-order seam — ``submit(order)`` simulates a fill from the closed
-  bar's tradable price (limit-crossing rules), and
+* the typed-order seam — ``submit(order)`` prices and simulates a fill
+  (limit-crossing rules), and
 * the run-ledger surface fed by ``submit`` and the end-of-run ``force_close_remaining``,
-  so fills price on closed tradable bars, honor the entry/exit timing rules,
-  and record into the same ledger that ``Backtester.compute_equity_curve`` /
-  ``calculate_performance_metrics`` read.
+  so fills honor the entry/exit timing rules and record into the same ledger
+  that ``Backtester.compute_equity_curve`` / ``calculate_performance_metrics``
+  read.
+
+A fill is priced from what the market offered at the fill instant. A bar is the
+series a strategy analyses, not an offer: pricing a fill from a bar is an
+approximation, used only when the host injected no quote tape, and each such
+use is logged. The host injects the tape itself (a recorded quote/trade series,
+a test double) as ``price_at``; live needs no equivalent because the broker's
+fill already is the quote.
 """
 
 from __future__ import annotations
@@ -31,6 +38,7 @@ from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
 from quant.utils.strategy_config import BaseStrategyConfig
+from quant.utils.time import is_daily_cadence
 from quant.venue.base import (
     DEFAULT_CLOSE,
     DEFAULT_OPEN,
@@ -46,19 +54,21 @@ class BacktestExecutionClient:
     The backtest venue's execution client simulates the fill for every order
     the engine submits (typed ``submit`` seam) and for every entry/exit the
     shared per-bar loop dispatches (the duck surface absorbed into this
-    client). Fills price on the closed signal bar's *tradable* close — the
-    engine feeds the closed bar's price, so the author body ran on adjusted
-    bars while the fill is in tradable space — honor the entry/exit timing
-    rules (``T+I+DATA_DELAY`` with slippage), and record into the injected
-    run ledger (positions, ``trade_log``, ``running_equity``) from which the
-    backtester computes the equity curve and performance metrics.
+    client). A fill prices at the fill instant ``T+I+DATA_DELAY``: from the
+    market price the injected ``price_at`` tape reports there, or — when the
+    host injected no tape or the tape has nothing at that instant — from the
+    *tradable* price of the bar the clock lands in (a logged approximation, so
+    the author body ran on adjusted bars while the fill is in tradable space).
+    Fills honor the entry/exit timing rules (with slippage) and record into the
+    injected run ledger (positions, ``trade_log``, ``running_equity``) from
+    which the backtester computes the equity curve and performance metrics.
 
     The ledger lists are injected by reference, so ``Backtester`` keeps its
     own ``trade_log`` / positions attributes and reads the run's results back
     from this client after ``force_close_remaining``.
 
     Gating: an order outside the fill rules is not filled and never touches
-    the portfolio — a MARKET order fills at the tradable price; a LIMIT order
+    the portfolio — a MARKET order fills at the market price; a LIMIT order
     fills only when the limit is crossed (BUY: market <= limit; SELL: market
     >= limit); an order with no resolvable positive price (or an unfilled
     limit) reports ``None``. Entry-window/direction gating lives on the
@@ -83,6 +93,7 @@ class BacktestExecutionClient:
         venue: str = "backtest",
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
+        price_at: Callable[[object, pd.Timestamp, str], float | None] | None = None,
     ) -> None:
         self.config = config
         self.ticker = ticker
@@ -121,6 +132,18 @@ class BacktestExecutionClient:
         self._price_source: Callable[[Order], float | None] = price_source or (
             lambda _order: None
         )
+        # Market price at the fill instant: ``(instrument, at, side) -> price``
+        # with ``side`` one of ``"buy"`` / ``"sell"`` and ``at`` the fill clock
+        # instant. Returns the price the market offered at/after that instant,
+        # or ``None`` when the tape has nothing there. Injected by the host
+        # (a recorded quote/trade tape, a test double); absent, the run prices
+        # its fills from bars instead, which is logged as an approximation.
+        self._price_at: Callable[[object, pd.Timestamp, str], float | None] | None = (
+            price_at
+        )
+        # One INFO line per client naming the seam that prices its fills, so a
+        # run can be read off its log without guessing.
+        self._pricing_path_logged = False
         # Fill-clock cadence default (overridden per submission by the engine).
         self._cadence: str = "1h"
 
@@ -159,16 +182,17 @@ class BacktestExecutionClient:
         """Simulate a fill for *order*, or ``None`` when it cannot fill.
 
         Two pricing paths share one seam. With a tick timestamp (*now*), the
-        fill is priced on the tradable (raw) close of the first closed bar at/
-        after the fill clock ``T+I+DATA_DELAY`` (``calculate_fill_time``) — the
-        author body ran on adjusted bars while execution is in tradable space
-        with per-side slippage. Without a clock (direct seam calls), the fill
-        prices at the injected ``price_source`` with the same limit-crossing
-        rule. Both paths route through ``_apply_fill``, so every applied fill
-        books its realized dollar PnL (via ``Instrument.pnl``) immediately and
-        a full close also appends the trade-log entry; an order with no
-        resolvable positive price (or an unfilled limit), or with no attached
-        portfolio to apply to, reports ``None``. ``reference_price`` is
+        fill is priced from the market at the fill clock ``T+I+DATA_DELAY``
+        (``calculate_fill_time``): the injected ``price_at`` tape's price when
+        it has one, else the bar approximation — with per-side slippage on top
+        either way, because the author body ran on adjusted bars while
+        execution is in tradable space. Without a clock (direct seam calls),
+        the fill prices at the injected ``price_source`` with the same
+        limit-crossing rule. Both paths route through ``_apply_fill``, so every
+        applied fill books its realized dollar PnL (via ``Instrument.pnl``)
+        immediately and a full close also appends the trade-log entry; an order
+        with no resolvable positive price (or an unfilled limit), or with no
+        attached portfolio to apply to, reports ``None``. ``reference_price`` is
         accepted for shared-loop parity with the live client and unused here.
         """
         # Qty floor aligned with the live seam: any positive quantity fills
@@ -191,21 +215,9 @@ class BacktestExecutionClient:
             cadence = cadence or self._cadence or "1h"
             fill_time = calculate_fill_time(now_ts, cadence, self._data_delay())
             self._ensure_manage(order.instrument, cadence)
-            df_entry = self._slice_manage(start=fill_time)
-            if df_entry.empty:
-                return None
-            try:
-                raw_market = tradable_close_at(df_entry.iloc[0])
-            except KeyError:
-                # A manage frame without a tradable-close column cannot price
-                # the fill — skip loudly instead of crashing the run.
-                self._log.warning(
-                    "[%s] manage frame lacks a tradable close for %s — skipping fill",
-                    order.strategy,
-                    order.instrument.symbol,
-                )
-                return None
-            if raw_market <= 0:
+            self._log_pricing_path()
+            raw_market = self._market_price_at(order, fill_time, cadence)
+            if raw_market is None:
                 return None
             direction = 1 if order.side is Side.BUY else -1
             market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
@@ -243,6 +255,143 @@ class BacktestExecutionClient:
             instrument=order.instrument,
         )
         return self._apply_fill(order, fill)
+
+    # ── market pricing at the fill instant ───────────────────────────────
+    def _log_pricing_path(self) -> None:
+        """Name, once per client, the seam that prices this run's fills."""
+        if self._pricing_path_logged:
+            return
+        self._pricing_path_logged = True
+        if self._price_at is not None:
+            self._log.info(
+                "backtest fills are priced from the injected price_at market "
+                "tape; a fill the tape has nothing for is priced from bars, "
+                "logged each time"
+            )
+            return
+        self._log.info(
+            "backtest fills are priced from bar closes (bar approximation: no "
+            "price_at market tape was injected)"
+        )
+
+    def _market_price_at(
+        self, order: Order, fill_time: pd.Timestamp, cadence: str
+    ) -> float | None:
+        """The market price offered at *fill_time*, or ``None`` (warned).
+
+        The injected ``price_at`` tape answers first: it is the price the
+        market actually offered at the fill instant, which is what live gets
+        from the broker's fill. Only when no tape was injected, or the tape has
+        nothing at that instant, does the bar approximation price the fill. A
+        fill neither path can price is refused with a warning naming the order,
+        the fill clock, the cadence, and the frame the run priced from — never
+        a silent ``None``.
+        """
+        if self._price_at is not None:
+            side = "buy" if order.side is Side.BUY else "sell"
+            quote = self._tape_price(order, fill_time, side)
+            if quote is not None:
+                return quote
+        bar_price = self._bar_price_at(fill_time, cadence)
+        if bar_price is not None and bar_price > 0:
+            return bar_price
+        frame = self.df_manage
+        self._log.warning(
+            "[%s] no market price for %s at fill clock %s (cadence %s, price_at "
+            "%s): the frame holds %d bar(s), last %s, columns %s — order not filled",
+            order.strategy,
+            order.instrument.symbol,
+            fill_time,
+            cadence,
+            "injected" if self._price_at is not None else "not injected",
+            len(frame),
+            frame.index[-1] if len(frame) else None,
+            list(frame.columns),
+        )
+        return None
+
+    def _tape_price(
+        self, order: Order, fill_time: pd.Timestamp, side: str
+    ) -> float | None:
+        """The injected tape's price for *order* at *fill_time* (``None``: none)."""
+        price_at = self._price_at
+        if price_at is None:
+            return None
+        try:
+            quote = price_at(order.instrument, fill_time, side)
+        except Exception:
+            # A host tape that raises must not abort the run: the fill falls
+            # back to the bar approximation, logged here.
+            self._log.exception(
+                "price_at tape failed for %s at %s — pricing the fill from bars",
+                order.instrument.symbol,
+                fill_time,
+            )
+            return None
+        if quote is None or float(quote) <= 0:
+            self._log.debug(
+                "price_at tape has no %s price for %s at %s — pricing the fill "
+                "from bars",
+                side,
+                order.instrument.symbol,
+                fill_time,
+            )
+            return None
+        return float(quote)
+
+    def _bar_price_at(self, fill_time: pd.Timestamp, cadence: str) -> float | None:
+        """Bar-approximation price for a fill at *fill_time*.
+
+        A bar is the series a strategy analysed, so its price stands in for a
+        quote the run did not record. Daily-or-longer cadences fill at a
+        session open: the bar is the one stamped for the fill instant's
+        session, and its ``Open`` is the first price that session traded.
+        Intraday cadences fill at the bar at/after the fill clock, at its
+        tradable close.
+        """
+        frame = self.df_manage
+        if frame.empty:
+            return None
+        if is_daily_cadence(cadence):
+            row = self._session_bar(fill_time)
+            if row is None or "Open" not in frame.columns:
+                return None
+            return float(row["Open"])
+        window = self._slice_manage(start=fill_time)
+        if window.empty:
+            return None
+        try:
+            return tradable_close_at(window.iloc[0])
+        except KeyError:
+            return None
+
+    def _session_bar(self, fill_time: pd.Timestamp) -> pd.Series | None:
+        """The bar stamped for *fill_time*'s session, else the next one that exists.
+
+        Daily bar stamps are session dates (tz-naive midnight) while the daily
+        fill clock is that session's open (09:30 ET, e.g. 14:30 UTC), so
+        selecting the first bar at/after the clock would skip the very session
+        the fill belongs to. A session with no bar — a holiday or a closure —
+        moves the fill forward to the next bar that exists, logged, because the
+        fill then happened at the next tradable print.
+        """
+        # The fill clock is already canonical naive UTC (``calculate_fill_time``
+        # owns tz normalization), so its date names the session a daily bar is
+        # stamped for; the slice starts at that session's bar, or at the first
+        # bar after it when the session has none.
+        instant = pd.Timestamp(fill_time)
+        window = self._slice_manage(start=pd.Timestamp(instant.date()))
+        if window.empty:
+            return None
+        stamp = pd.Timestamp(window.index[0])
+        if stamp.date() != instant.date():
+            self._log.debug(
+                "no bar for session %s; the fill at %s moves forward to the %s bar",
+                instant.date(),
+                fill_time,
+                stamp,
+            )
+        return window.iloc[0]
 
     def _resolve_fill_price(self, order: Order, market: float) -> float | None:
         """Fill at *market* only when a limit order's limit is crossed."""

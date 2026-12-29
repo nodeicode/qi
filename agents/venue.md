@@ -38,16 +38,20 @@ calls it from `fetch` (see `agents/data-access.md`).
    accepts the typed `Order` the author body builds via
    `make_order(instrument, …)` (`quant.order`;
    `ExecutionClientProtocol.submit(order)`), with the decision instant and bar
-   cadence forwarded so the venue owns the fill clock, and reports a `Fill`; a
-   reported fill feeds the shared `Portfolio` the strategy reads. The strategy
-   never holds a broker object — only the venue declaration and its typed
-   seams.
-6. **The account is derived from the venue, never injected into the pipeline.**
+   cadence forwarded so the venue owns the fill clock and the fill price, and
+   reports a `Fill`; a reported fill feeds the shared `Portfolio` the strategy
+   reads. The strategy never holds a broker object — only the venue declaration
+   and its typed seams.
+6. **Bars are for analysis; execution prices itself.** A fill is priced from
+   the market price at the fill instant — the backtest client's host-injected
+   `price_at` tape, or live's broker fill — and a bar price is only a logged
+   approximation (never a data-layer surface the venue reads as a quote).
+7. **The account is derived from the venue, never injected into the pipeline.**
    `reconstruct_portfolio(now)` re-materialises the venue's account as a Qi
    `Portfolio` (live: the broker account; backtest: the simulation ledger).
    `StrategyBase._portfolio_view` reads it every frame, so a venue fill appears
    on the next frame's view.
-7. **Rollover recomputes.** Session state re-resolves per date; a query after
+8. **Rollover recomputes.** Session state re-resolves per date; a query after
    date rollover refreshes open/close/forced-close from the calendar rather
    than reusing a cached previous-day window.
 

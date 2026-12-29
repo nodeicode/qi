@@ -55,8 +55,8 @@ construction loudly.
 Orders MUST flow through the venue's execution client: `StrategyBase._submit`
 routes every returned typed `Order` to `venue.execution_client.submit(order,
 *, now=..., cadence=...)`, forwarding the delivery instant and cadence so the
-venue can clock/price a fill in tradable space — the fill clock is venue-owned
-in backtest and live. A venue without an execution client MUST report `None`
+venue can clock and price the fill — the fill clock and the fill price are
+both venue-owned in backtest and live. A venue without an execution client MUST report `None`
 (logged, never silently recorded as a fill). The backtest client simulates
 fills; the live client routes actual orders — the two differ only at this
 seam; the pipeline is decoupled from broker APIs.
@@ -83,7 +83,8 @@ seam; the pipeline is decoupled from broker APIs.
 
 Backtest fills MUST be simulated inside the backtest venue's execution
 client (`quant/venue/backtest.py`), the single backtest fill engine:
-fills price on closed tradable bars, honor entry/exit timing rules, are
+fills are priced from the market at the fill instant (see *Fills are priced
+from the market at the fill instant*), honor entry/exit timing rules, are
 gated (entry window, direction, session), and record into the run ledger
 from which the equity curve and performance metrics
 (`Backtester.compute_equity_curve` / `calculate_performance_metrics`) are
@@ -93,13 +94,51 @@ open positions.
 #### Scenario: Fill prices in tradable space
 - **GIVEN** a backtest order for a signal bar
 - **WHEN** the fill is simulated
-- **THEN** it prices on the tradable close of the closed signal bar while the
-  author body ran on adjusted bars
+- **THEN** it prices in tradable space (the injected market tape, else the
+  tradable bar price) while the author body ran on adjusted bars
 
 #### Scenario: Gated order not filled
 - **GIVEN** an order outside the gate (entry window, direction, or session)
 - **WHEN** submitted to the backtest venue
 - **THEN** no fill is simulated and the decision record reports the rejection
+
+### Requirement: Fills are priced from the market at the fill instant
+
+A fill MUST be priced from the market price available at the fill instant,
+resolved by the execution client's own pricing seam. A bar is the adjusted
+series a strategy analyses, not an offer, so bars MUST NOT be the pricing
+surface and the data layer MUST NOT grow one for it: the backtest client takes
+the price from a host-injected `price_at(instrument, at, side)` tape (the price
+the market offered at/after the fill clock, per side), and live needs no
+equivalent because the broker's fill already is that quote. Bar pricing is only
+a logged approximation, used when no tape was injected or the tape has nothing
+at the fill instant: daily-or-longer cadences take the fill session's `Open`
+(the fill clock is that session's open, so the open is its first tradable
+price), moving the fill forward to the next bar that exists — logged — when the
+session has no bar; intraday cadences take the bar at/after the clock at its
+tradable close. Either path keeps the existing per-side slippage and
+limit-crossing rules. A fill neither path can price MUST NOT be dropped
+silently: it is refused with a warning naming the order, the fill clock, the
+cadence, whether a tape was injected, and the last bar the run holds. The
+client MUST log once, at INFO, which pricing path its run uses.
+
+#### Scenario: Fill priced at the fill instant
+- **GIVEN** a backtest order submitted with its frame's decision instant
+- **WHEN** the execution client prices the fill
+- **THEN** the price is the market price the injected tape reports at the fill
+  clock, with per-side slippage and the limit-crossing rule applied on top
+
+#### Scenario: Bar pricing is an announced approximation
+- **GIVEN** a run with no injected price tape
+- **WHEN** the client prices a daily fill
+- **THEN** it uses that fill session's open, and the run's log names the
+  bar-approximation path
+
+#### Scenario: Unpriceable fill refused loudly
+- **GIVEN** a fill whose market price neither the tape nor the bars resolve
+- **WHEN** the client prices it
+- **THEN** no fill is reported and a warning names the order, the fill clock,
+  the cadence, the tape state, and the last bar the run holds
 
 ### Requirement: Live orders through venue-bound clients
 
