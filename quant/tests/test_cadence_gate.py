@@ -24,8 +24,8 @@ import pytest
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
 from quant.order import make_order
-from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.utils.time import DAILY_CADENCES, is_daily_cadence
+from tests._configs import FakeStrategyConfig
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
@@ -88,9 +88,9 @@ class _DecideStrategy(StrategyBase):
         return [make_order(_SPY, "BUY", 1, strategy=self.name)]
 
 
-def _gate_config() -> ExampleEquityConfig:
+def _gate_config() -> FakeStrategyConfig:
     """The example strategy's config, declaring the instrument the gate trades."""
-    return ExampleEquityConfig(instruments=[_SPY])
+    return FakeStrategyConfig(instruments=[_SPY])
 
 
 def _gated_venue(is_open: bool) -> tuple[Any, list[Any]]:

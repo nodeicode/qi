@@ -24,8 +24,8 @@ from quant.core import StrategyBase
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Side
-from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
+from tests._configs import FakeStrategyConfig
 
 _ES = FutureInstrument(symbol="ES", venue="backtest", multiplier=50.0, margin=12_000.0)
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
@@ -38,7 +38,7 @@ class OrderStrategy(StrategyBase):
     venue = "backtest"
     instruments: ClassVar[list] = [_ES]
     instruments_unused: ClassVar[list] = [(_ES, "bars", "1h")]
-    config = ExampleEquityConfig(
+    config = FakeStrategyConfig(
         BASE_SLIPPAGE_FACTOR=0.0,
         instruments=[_ES],
         venue="backtest",

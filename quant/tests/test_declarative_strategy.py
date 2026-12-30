@@ -19,14 +19,14 @@ import pytest
 
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
-from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.venue.base import Venue
+from tests._configs import FakeStrategyConfig
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
-def _config(**overrides) -> ExampleEquityConfig:
-    """A config for the test strategies below (the example's own dataclass)."""
+def _config(**overrides) -> FakeStrategyConfig:
+    """A config for the test strategies below (this test's own declaration)."""
     kwargs: dict = {
         "MAX_HOLDING_MINUTES": 60,
         "BASE_SLIPPAGE_FACTOR": 0.0,
@@ -34,7 +34,7 @@ def _config(**overrides) -> ExampleEquityConfig:
         "venue": "backtest",
     }
     kwargs.update(overrides)
-    return ExampleEquityConfig(**kwargs)
+    return FakeStrategyConfig(**kwargs)
 
 
 class MaCross(StrategyBase):

@@ -15,6 +15,7 @@ every N-th served bar and exits via the max-hold risk rule after
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import numpy as np
@@ -24,7 +25,6 @@ from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
-from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
 from quant.utils.time import closed_bar_asof
@@ -71,6 +71,33 @@ class FakeDataHandler:
         return self._df.loc[(self._df.index >= s) & (self._df.index <= e)].copy()
 
 
+@dataclass
+class GoldenConfig:
+    """The golden fixture strategy's own config.
+
+    A strategy owns its config, so this fixture declares the class it reads
+    instead of borrowing the reference strategy's. The driver takes no config:
+    a run copies these values onto ``Backtester`` as ``initial_capital`` /
+    ``preload_days`` / ``data_delay`` / ``slippage``.
+    """
+
+    PRE_LOAD_DAYS: int = PRELOAD
+    INITIAL_CAPITAL: float = 10_000.0
+    MAX_CONCURRENT_POSITIONS: int = 2
+    STOP_LOSS_PERCENT: float = 0.30
+    TAKE_PROFIT_PERCENT: float = -1.0
+    USE_TRAIL_LOSS: bool = False
+    MAX_HOLDING_MINUTES: int = 43_200
+    MIN_SIGNAL_CONFIDENCE: float = 0.5
+    BASE_SLIPPAGE_FACTOR: float = 0.0
+    DATA_DELAY: int = 0
+    BARS_LOOKBACK_DAYS: int = 120
+    instruments: list = field(
+        default_factory=lambda: [EquityInstrument(symbol=TICKER, venue="backtest")]
+    )
+    venue: str = "backtest"
+
+
 class GoldenEquityStrategy(StrategyBase):
     """Deterministic strategy: BUY every N-th bar, max-hold exit."""
 
@@ -79,7 +106,7 @@ class GoldenEquityStrategy(StrategyBase):
 
     def __init__(
         self,
-        config: ExampleEquityConfig | None = None,
+        config: GoldenConfig | None = None,
         *,
         bars: Any = None,
         n: int = 7,
@@ -170,14 +197,14 @@ class GoldenEquityStrategy(StrategyBase):
         return out
 
 
-def make_config(**overrides) -> ExampleEquityConfig:
+def make_config(**overrides) -> GoldenConfig:
     """This fixture strategy's own config (its risk fields + declarations).
 
     The driver takes no config: a run that wants these values passes them to
     ``Backtester`` as ``initial_capital`` / ``preload_days`` / ``data_delay`` /
     ``slippage``.
     """
-    cfg = ExampleEquityConfig(
+    cfg = GoldenConfig(
         PRE_LOAD_DAYS=PRELOAD,
         INITIAL_CAPITAL=10_000.0,
         MAX_CONCURRENT_POSITIONS=2,

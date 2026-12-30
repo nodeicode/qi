@@ -33,6 +33,7 @@ from quant.strategies import get_builder
 from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.utils.time import closed_bar_asof
+from tests._configs import FakeStrategyConfig
 
 
 class _RecordedSource:
@@ -74,12 +75,9 @@ def _quotes() -> pd.DataFrame:
     return pd.DataFrame({"mid": 100.0 + pd.RangeIndex(len(idx))}, index=idx)
 
 
-def _config(venue: str = "backtest") -> ExampleEquityConfig:
-    """The example strategy's config, declaring one instrument and a venue."""
-    return ExampleEquityConfig(
-        PRE_LOAD_DAYS=5,
-        INITIAL_CAPITAL=10_000.0,
-        BASE_SLIPPAGE_FACTOR=0.0,
+def _config(venue: str = "backtest") -> FakeStrategyConfig:
+    """A probe config: one instrument and the venue its orders route to."""
+    return FakeStrategyConfig(
         instruments=[EquityInstrument(symbol="SPY", venue=venue)],
         venue=venue,
     )

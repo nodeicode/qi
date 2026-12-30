@@ -219,7 +219,3 @@ def _crossed(fast_ma: pd.Series, slow_ma: pd.Series, *, down: bool) -> bool:
     if down:
         return prev_fast >= prev_slow and curr_fast < curr_slow
     return prev_fast <= prev_slow and curr_fast > curr_slow
-
-
-# Backwards-friendly alias (consumers may import by the pattern name).
-StrategyConfig = ExampleEquityConfig
