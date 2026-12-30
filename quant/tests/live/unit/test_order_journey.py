@@ -119,3 +119,27 @@ def test_a_partial_fill_is_its_own_state() -> None:
 
     assert fill is not None and fill.qty == 0.5
     assert client.order_state("ord-1") is OrderState.PARTIALLY_FILLED
+
+
+def test_quantity_decides_the_state_not_the_broker_label() -> None:
+    """A broker that says 'accepted' while already filled is still filled.
+
+    ``open_orders`` is the reconciliation set: an order reported as open after it
+    filled would be closed twice.
+    """
+    assert OrderJourney.state_for("accepted", 1.0, 1.0) is OrderState.FILLED
+    assert OrderJourney.state_for("new", 0.5, 2.0) is OrderState.PARTIALLY_FILLED
+    assert OrderJourney.state_for("accepted", 0.0, 1.0) is OrderState.PLACED
+    assert OrderJourney.state_for("rejected", 0.0, 1.0) is OrderState.REJECTED
+
+
+def test_a_filled_order_past_the_poll_is_not_left_open() -> None:
+    client = _client_with(
+        lambda *a: FillReport("ord-1", "accepted", 1.0, 1.0, 0.0, 1.5), timeout=0.2
+    )
+
+    fill = client.submit(_order(), now=datetime.datetime(2026, 12, 30, 15, 0))
+
+    assert fill is not None
+    assert client.order_state("ord-1") is OrderState.FILLED
+    assert client.open_orders() == []

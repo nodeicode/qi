@@ -173,6 +173,23 @@ class OrderJourney:
     def __init__(self) -> None:
         self._updates: dict[str, list[OrderUpdate]] = {}
 
+    @staticmethod
+    def state_for(
+        status: object, filled_qty: float, requested_qty: float
+    ) -> OrderState:
+        """The state a report implies, quantity first.
+
+        A broker can report ``filled_qty`` while still calling the order
+        ``accepted`` or ``new``. Quantity is the fact that decides whether a fill
+        happened, so it wins over the label; the label is used only when no
+        quantity has arrived.
+        """
+        if filled_qty > 0:
+            if requested_qty > 0 and filled_qty + 1e-9 < requested_qty:
+                return OrderState.PARTIALLY_FILLED
+            return OrderState.FILLED
+        return OrderState.from_broker(status)
+
     def record(
         self,
         order_id: str,
@@ -389,7 +406,9 @@ class LiveExecutionClient:
         self._reports[order_id] = report
         self._journey.record(
             order_id,
-            OrderState.from_broker(report.status),
+            self._journey.state_for(
+                report.status, report.filled_qty, report.requested_qty
+            ),
             filled_qty=report.filled_qty,
             avg_price=report.avg_price,
             status=str(report.status),
@@ -458,7 +477,9 @@ class LiveExecutionClient:
                 return report
             self._journey.record(
                 order_id,
-                OrderState.from_broker(report.status),
+                self._journey.state_for(
+                    report.status, report.filled_qty, report.requested_qty
+                ),
                 filled_qty=report.filled_qty,
                 avg_price=report.avg_price,
                 status=str(report.status),
