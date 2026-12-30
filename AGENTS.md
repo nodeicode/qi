@@ -7,28 +7,31 @@ For human contributors **and** AI agents. Read this before changing anything.
 **Qi** (`nodeicode/qi`, public, PolyForm Internal Use 1.0.0) is a lean, boring-Python SDK for
 quantitative research → backtest → paper → live. One decision pipeline
 (`quant.core.strategy.StrategyBase.run`) runs byte-for-byte identically in
-backtest and live — only the venue differs — so research results are
+backtest and live — only the environment differs (the venue's execution client
+and the data handlers a host injects) — so research results are
 truthful previews of live behavior. Qi is the public foundation cut from a
 private production superset; the public story is `README.md`.
 
-This repo is mid-rebuild: the active contract is the OpenSpec change
-`openspec/changes/lean-quant-engine/` (primitives: venue, portfolio,
-observability, data; agent-context docs). Its specs are the contract
-and `tasks.md` is the checklist — read both before working on the SDK shape.
+This repo is mid-rebuild: the contract is the capability specs under
+`openspec/specs/` (one directory per capability, each stating requirements and
+the scenarios that prove them), mirrored into the agent docs under `agents/`.
+Read the spec for the capability you are changing before touching the SDK shape.
 
 ## 1. Invariants (do not break without discussion)
 
 1. **One pipeline.** Backtest and live both run `StrategyBase.run(venue)`;
    live and backtest differ **only** in the environment: the venue's execution
-   client and the concrete data handlers the host binds on the strategy. A
-   venue never holds or serves data.
+   client and the concrete data handlers a host injects into the strategy at
+   construction. A venue never holds or serves data.
 2. **Adjusted-bar invariant.** Signals run on adjusted bars only; `Raw_Close`
    is backtest-only execution.
-3. **The strategy owns its schedule.** `fetch` decides what to read and when,
-   through the handlers the strategy holds; `decide` is a pure function of the
-   delivered frame and the portfolio — it never reads data, polls a timer or
-   reads a clock.
-4. **Determinism.** Pipeline decisions are a pure function of (strategy,
+3. **The strategy owns its schedule and its config.** `fetch` decides what to
+   read and when, through the handlers the strategy holds; `decide` is a pure
+   function of the delivered frame and the portfolio — it never reads data,
+   polls a timer or reads a clock. `config` is the strategy's own object (its
+   own dataclass, its own field names): the base stores whatever it is handed
+   and reads no field of it.
+4. **Determinism.** Pipeline decisions are a pure function of (strategy, its
    config, bars, venue effects), guarded by two-process golden replay tests
    (`quant/tests/backtest/test_determinism_two_process.py`,
    `test_golden_regression.py`).
@@ -67,23 +70,27 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 
 | Path | Responsibility |
 |---|---|
-| `quant/src/quant/core/` | Decision engine, protocols, sizing |
-| `quant/src/quant/data/` | Data source + MemBars fast path + cache |
+| `quant/src/quant/core/` | Decision engine (one pipeline) |
+| `quant/src/quant/data/` | Data handlers + MemBars fast path + cache |
 | `quant/src/quant/backtest/` | Backtest driver, fill simulation, metrics |
 | `quant/src/quant/strategies/` | `example_equity` + `get_strategy` registry / entry points |
-| `quant/src/quant/monitor/` | Telemetry lane (spans + OpenTelemetry emit) for the observability primitive; a live host is an example, not SDK surface |
-| `quant/src/quant/utils/` | Time, positions, indicators, config helpers |
+| `quant/src/quant/monitor/` | Telemetry lane (spans + OpenTelemetry emit) for the observability primitive |
+| `quant/src/quant/venue/` | Venue primitive: identity + session + account + execution |
+| `quant/src/quant/portfolio/` | Portfolio / position state machines |
+| `quant/src/quant/instruments/` | Instrument ontology |
+| `quant/src/quant/utils/` | Time, cadence and fill pricing helpers |
 | `quant/src/quant/observability.py` | Spans (age ∥ duration) + emitter interface |
 | `quant/tests/` | The one test suite (incl. import-layering + goldens) |
+| `examples/` | Runnable hosts and recipes outside the SDK surface (`live_host.py`) |
 | `agents/` | Per-subsystem agent docs (invariants + extension points — see §6) |
 | `docs/` | primitives index (§5) / quickstart / extensibility / architecture / deployment / evaluation-methodology / whitepaper-backtest-live-drift |
-| `openspec/` | Specs + the active change `openspec/changes/lean-quant-engine/` |
+| `openspec/` | Capability specs (`openspec/specs/`) + the archive of past changes |
 
-## 5. Closed primitives (counted set — design D11)
+## 5. Closed primitives (counted set)
 
 The SDK exposes a closed, counted set of **7 primitives** (full index with
-derivation + tier tags: `docs/primitives.md`; mirrored from the OpenSpec design
-D11). Keep all three in sync when the set changes:
+derivation + tier tags: `docs/primitives.md`; the matching spec is
+`openspec/specs/agent-context/`). Keep the three in sync when the set changes:
 
 | # | Primitive | Derivation | Tier |
 |---|---|---|---|
@@ -99,7 +106,9 @@ D11). Keep all three in sync when the set changes:
 = every strategy touches it. **Pinned** = the spine (least replaceable);
 **port** = replaceable behind per-port conformance (see
 `quant/tests/extensions/test_conformance_*.py`). A composed convenience (e.g. a
-universe) is a concept (`docs/concepts/`), never an 8th primitive.
+universe) is a concept (`docs/concepts/`), never an 8th primitive. There is no
+config primitive: a strategy owns its config object and the SDK defines no
+config schema, backend or poller.
 
 ## 6. Per-subsystem agent docs (index)
 
@@ -117,11 +126,11 @@ for the area you are changing. Links reference files in this tree (resolve-check
 | [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyBase` fetch/decide/run, strategy-owned handlers injected at construction, the registry `build=` instruction, one registry line, add-a-strategy example |
 | [`agents/live-trading.md`](agents/live-trading.md) | live host | host recipe: build clients → venue → handler → telemetry → own config poll → `strategy.run`; Qi ships no supervisor |
 
-**Scheduled under their owning task groups** (referenced, but not yet shipped):
-per-port conformance/extension docs (instruments, execution, backtest) land
-with their conformance suites (11.x).
-The public story is `README.md`. `docs/extensibility.md` holds the runnable
-add-a-recipe examples.
+Per-port conformance for the replaceable primitives ships as tests
+(`quant/tests/extensions/test_conformance_*.py`), not as separate docs: venue,
+portfolio and instrument each have a suite a replacement must pass. The public
+story is `README.md`. `docs/extensibility.md` holds the runnable add-a-recipe
+examples.
 
 ## 7. Comment hygiene (self-contained comments)
 
@@ -150,16 +159,17 @@ itself.
 
 ## 8. Where to look next
 
-- `README.md` — quickstart + CLI (`uv run quant-backtest`).
-- `docs/quickstart.md` — <5-minute clone → backtest → paper, no AWS.
-- `openspec/changes/lean-quant-engine/` — specs + tasks for the current rebuild.
+- `README.md` — the library-first quickstart and the extension model.
+- `docs/quickstart.md` — <5-minute clone → backtest → paper, no keys.
+- `openspec/specs/` — the capability contracts this repo is built against.
 - Per-subsystem agent docs (`agents/*.md`) — index in §6.
 
 ## 9. Definition of done
 
-- [ ] Fits the OpenSpec plan; does not break an invariant in §1.
+- [ ] Fits the capability spec it changes; does not break an invariant in §1.
 - [ ] `uv run test` green; `ruff check .` / `ruff format .` clean.
 - [ ] No secrets added; no tracked secret paths touched.
-- [ ] README/docs updated where behavior or CLI changed.
-- [ ] Touches the live path? A test guards it, and the monitor would catch
-      divergence (see `docs/whitepaper-backtest-live-drift.md`).
+- [ ] README/docs updated where behavior changed, and every doc snippet still
+      matches the shipped signature.
+- [ ] Touches the decision pipeline? The golden and parity tests guard it (see
+      `docs/whitepaper-backtest-live-drift.md`).

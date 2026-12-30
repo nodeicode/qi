@@ -25,24 +25,32 @@ Portfolio.
 ### Requirement: Declarative strategy surface
 
 A strategy MUST subclass `quant.core.StrategyBase` and carry the declarative
-surface: `name` (registry key / log prefix), `config: BaseStrategyConfig`
-with declarative fields (`instruments`, `venue`), plus the two implemented
-pieces of the one pipeline — `fetch` (an async generator, the data entry) and
-`decide` (the author body). There is no declared subscription set on the
-config or the strategy: the series a strategy reads are named at each read
-call inside `fetch`. Construction MUST validate the surface: callable
-`fetch` and `decide` (naming what is missing), a `BaseStrategyConfig`
-instance, and a registered venue id. `Delivered(data, now, cadence)` is the
-frame a decision consumes. The 3-method contracted
-(`calculate_indicators`/`generate_signals`/`manage_trade`) and its signal
-strings MUST NOT appear on this surface.
+surface: `name` (registry key / log prefix), its **own** config object (any
+object it chooses, kept on `self.config`; the base stores it and reads no field
+of it) with whatever declarations it needs (`instruments`, `venue`), plus the
+two implemented pieces of the one pipeline — `fetch` (an async generator, the
+data entry) and `decide` (the author body). The venue the orders route on MUST
+be declared to the base — as a `venue=` constructor argument or a class
+attribute — and MUST resolve against the venue registry. There is no base
+config class to subclass and no declared subscription set on the config or the
+strategy: the series a strategy reads are named at each read call inside
+`fetch`. Construction MUST validate the surface: callable `fetch` and `decide`
+(naming what is missing) and a registered venue id (naming the registered
+ids). `Delivered(data, now, cadence)` is the frame a decision consumes. The
+3-method contract (`calculate_indicators`/`generate_signals`/`manage_trade`)
+and its signal strings MUST NOT appear on this surface.
 
 #### Scenario: Strategy constructs with resolvable declarations
 - **GIVEN** a strategy declaring an equity instrument and a venue, with
   `fetch` and `decide` implemented
 - **WHEN** it is constructed
-- **THEN** the declarations resolve against `quant/venue` and `decide` is
+- **THEN** the declared venue resolves against `quant.venue` and `decide` is
   callable over delivered frames
+
+#### Scenario: An unknown venue fails at construction
+- **GIVEN** a strategy declaring a venue id that is not registered
+- **WHEN** it is constructed
+- **THEN** construction raises naming the unknown id and the registered ids
 
 #### Scenario: No declared subscription is required
 - **GIVEN** a strategy that reads one series from one handler
@@ -135,26 +143,32 @@ client directly.
 `example_equity` MUST be the single canonical worked example of this surface
 (the reference the SDK, docs, and golden/parity tests use): it reads one series
 — closed `1h` `SPY` bars — from the handler it holds as `self.bars`, accepts
-that handler through its own constructor keyword, registers a `build=`
-instruction a generic host follows, and spells out its declaration, data entry,
-and author body concretely:
+that handler through its own constructor keyword, declares the venue on its own
+config object, and spells out its declaration, data entry, and author body
+concretely:
 
 ```python
 # quant/strategies/example_equity/strategy.py
+from typing import ClassVar
+
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
 from quant.order import Order, make_order
+from quant.portfolio import Side
 from quant.utils.time import closed_bar_asof
 
 class ExampleEquityStrategy(StrategyBase):
-    name = "example_equity"
-    venue = "backtest"
+    name: ClassVar[str] = "example_equity"
+    venue: ClassVar[str] = "backtest"
 
     def __init__(self, config=None, *, bars=None):
-        super().__init__(config or ExampleEquityConfig())
+        # The config is this strategy's own dataclass (config.py); the base
+        # stores it and reads no field. The venue is validated by the base.
+        self.config = config or ExampleEquityConfig()
+        super().__init__(venue=self.config.venue or type(self).venue)
         # The handler this strategy reads is its OWN attribute: the base has no
-        # data slot. A host that builds the strategy may pass it here.
+        # data slot. A host that builds the strategy passes it here.
         self.bars = bars
         self._last_delivered: pd.Timestamp | None = None
 
@@ -166,8 +180,9 @@ class ExampleEquityStrategy(StrategyBase):
         source = self.bars
         if source is None:
             raise RuntimeError(
-                f"strategy {self.name!r} reads 1h bars but was constructed "
-                "without one; build it with bars=<handler>"
+                f"strategy {self.name!r} reads 1h bars but no bar handler was "
+                "injected: the host that runs it must construct the strategy "
+                "with one, e.g. ExampleEquityStrategy(config, bars=handler)"
             )
         instrument = self.config.instruments[0]
         # A deliberately wide probe: the handler trims every read to the bars it
@@ -179,37 +194,60 @@ class ExampleEquityStrategy(StrategyBase):
         if grid is None or grid.empty:
             return
         lookback = pd.Timedelta(days=self.config.BARS_LOOKBACK_DAYS)
-        at_least = pd.Timestamp(run_start) if run_start is not None else None
+        if run_start is not None:
+            at_least: pd.Timestamp | None = pd.Timestamp(run_start)
+        else:
+            # Live: start at the watermark, or at the newest closed bar on a
+            # fresh boot, so a re-invoked run never replays served history.
+            at_least = self._last_delivered
+            if at_least is None:
+                at_least = grid.sort_index().index.max()
         for ts in grid.sort_index().index:
+            if stop is not None and stop.is_set():
+                return
             if at_least is not None and ts < at_least:
                 continue
-            # The window ending at the last closed bar for this tick: the same
-            # closed-bar trim the backtest replay handler applies per bar.
+            if (
+                run_start is None
+                and self._last_delivered is not None
+                and ts <= self._last_delivered
+            ):
+                continue
+            closed = closed_bar_asof(ts, "1h")
             window = source.get_data(
-                instrument, "bars", "1h",
-                closed_bar_asof(ts, "1h") - lookback, closed_bar_asof(ts, "1h"),
+                instrument, "bars", "1h", closed - lookback, closed
             )
+            if run_start is None:
+                self._last_delivered = ts
             yield Delivered(window, ts, "1h")
 
     def decide(self, data, portfolio) -> list[Order]:
         bars = data                     # adjusted Close only (invariant)
-        fast = bars["Close"].rolling(self.config.fast_window).mean()
-        slow = bars["Close"].rolling(self.config.slow_window).mean()
+        if bars.empty:
+            return []
+        close = bars["Close"]
+        fast = close.rolling(self.config.fast_window).mean()
+        slow = close.rolling(self.config.slow_window).mean()
+        last_close = float(close.iloc[-1])
+        at = bars.index[-1]
         instrument = self.config.instruments[0]
         out: list[Order] = []
 
         # Manage pass — the folded manage_trade/evaluate_manage_exit role:
         # exits are opposite-side orders sized from the open position.
         for pos in portfolio.open_positions(self.name):
-            if exit_risk_hit(pos, self.config) or _crossed(fast, slow, down=True):
+            if exit_risk_hit(pos, self.config, spot=last_close, at=at) or _crossed(
+                fast, slow, down=True
+            ):
                 side = Side.SELL if pos.direction > 0 else Side.BUY
                 out.append(make_order(instrument, side, pos.qty,
                                       strategy=self.name, tag="exit"))
 
         # Signal pass — the folded generate_signals + sizing role.
-        if _crossed(fast, slow, down=False) and not portfolio.open_positions(self.name):
-            qty = size_equity_lot(portfolio, float(bars["Close"].iloc[-1]),
-                                  instrument=instrument,
+        if _crossed(fast, slow, down=False) and len(
+            portfolio.open_positions(self.name)
+        ) < self.config.MAX_CONCURRENT_POSITIONS:
+            qty = size_equity_lot(portfolio, last_close, instrument=instrument,
                                   buying_power_fraction=self.config.buying_power_fraction)
             if qty > 0:
                 out.append(make_order(instrument, Side.BUY, qty, strategy=self.name))
@@ -293,14 +331,14 @@ data slot and no `data=` keyword, and the venue serves no data, so every read
 names its series on a handler the strategy holds
 (`self.bars.get_data(instrument, kind, cadence, start, end)`). Handlers MUST
 arrive at construction: a strategy takes them as constructor keywords, and a
-strategy that a generic host must build registers a `build=` instruction with
-its name — a callable that takes the host's environment object and returns a
-constructed instance. A host MUST construct the strategy through that
-instruction and MUST NOT attach anything to an instance after construction. A
-strategy needing several handlers takes all of them through its constructor,
-and its builder reads one named role per handler from the host environment.
-`fetch` MUST NOT read a wall clock or poll — producers own timing — and
-`decide` MUST NOT read data at all.
+host MUST NOT attach anything to an instance after construction. A strategy
+needing several handlers takes all of them through its constructor. A strategy
+MAY register a `build=` instruction next to its name — a callable that takes a
+host's environment object and returns a constructed instance — as the
+instruction a host that builds strategies it did not write follows; the SDK's
+backtest driver composes through `strategy_build`, and a live host constructs
+its strategy itself. `fetch` MUST NOT read a wall clock or poll — producers own
+timing — and `decide` MUST NOT read data at all.
 
 #### Scenario: fetch reads the strategy's own handler
 - **GIVEN** a strategy constructed with a bar handler
@@ -310,9 +348,9 @@ and its builder reads one named role per handler from the host environment.
 
 #### Scenario: A generic host builds through the registry instruction
 - **GIVEN** a strategy whose registry entry carries a `build=` callable
-- **WHEN** a host composes that strategy
-- **THEN** the host calls the builder with its environment, receives a
-  constructed instance, and never mutates an instance afterwards
+- **WHEN** a host that builds strategies it did not write composes that strategy
+- **THEN** it calls the builder with its environment, receives a constructed
+  instance, and never mutates an instance afterwards
 
 #### Scenario: A strategy with no builder is constructed bare
 - **GIVEN** a strategy registered without a `build=` callable

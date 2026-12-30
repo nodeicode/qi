@@ -6,7 +6,7 @@ The shared, deterministic decision pipeline: backtest and live execute the
 same `StrategyBase.run` over the same decisions, so research-to-live parity is
 structural, not duplicated. The pipeline is the one place Qi is opinionated;
 everything else is replaceable at its own seam — the venue's execution client,
-and the concrete handlers a host binds onto the strategy.
+and the concrete handlers a host injects into the strategy.
 
 ## Requirements
 
@@ -24,15 +24,15 @@ records of typed orders and venue-reported fills.
 - **THEN** decisions reproduce byte-identically
 
 #### Scenario: Golden suite re-pinned on the transcript
-- **GIVEN** the reshaped `StrategyBase`
-- **WHEN** `quant/tests/backtest/config.py`, `_replay_runner.py`,
-  `test_determinism_two_process.py`, and `test_golden_regression.py` run
+- **GIVEN** the shipped `StrategyBase`
+- **WHEN** `quant/tests/backtest/_replay_runner.py`,
+  `test_determinism_two_process.py` and `test_golden_regression.py` run
 - **THEN** they replay `strategy.records` of the transformed path and pass (no
   legacy engine branch is pinned)
 
 ### Requirement: End-to-end parity proof (declarative capstone)
 
-The change MUST ship an end-to-end parity test that drives the **same
+The suite MUST ship an end-to-end parity test that drives the **same
 declarative reference strategy** (`example_equity`) through the backtest venue
 AND a live venue (offline, same deterministic synthetic fixture) via the one
 `StrategyBase.run(venue)`, asserting: each venue's path is deterministic
@@ -42,10 +42,10 @@ divergence** (a fill priced by the venue feed). Because the author body sizes
 and evaluates risk against the injected read-only Portfolio, once fills price
 differently the Portfolio — and thus later decisions — legitimately diverge;
 the divergence is therefore attributable to the venue's fills, never to a
-difference in the decision pipeline. This MUST upgrade
-`quant/tests/backtest/test_all_primitives_parity.py` onto `StrategyBase.run`
-through the two venues, and freeze the reference strategy's output to a golden
-artifact a fresh run reproduces exactly.
+difference in the decision pipeline. The capstone is
+`quant/tests/backtest/test_all_primitives_parity.py`, and the reference
+strategy's output is frozen to a golden artifact a fresh run reproduces
+exactly.
 
 #### Scenario: Same declarative strategy through both venues
 - **GIVEN** one declarative `example_equity` and the same synthetic fixture
@@ -79,7 +79,8 @@ generator) + `decide` (the author body) + `run` (dispatch) are the whole path.
 `run` consumes `fetch` serially and per frame: session gate, venue portfolio
 snapshot, author body, typed-`Order` submission to the venue's execution
 client, deterministic record. Backtest and live MUST invoke the same `run`
-over the same frame stream; the venue is the only divergence.
+over the same frame stream; the venue's execution client and the injected
+handlers are the only divergence.
 
 #### Scenario: Backtest and live drive the same function
 - **GIVEN** a backtest run and a live run of the same strategy
@@ -297,11 +298,14 @@ decision item to the venue's execution client as-is.
 The pipeline MUST NOT accept a `Portfolio` as host input. On every frame
 `StrategyBase._portfolio_view` MUST obtain the account view injected to the
 author body from the given venue's account access
-(`venue.reconstruct_portfolio(now)` or `venue.portfolio`, falling back to a
-fresh `Portfolio` seeded with the config's `INITIAL_CAPITAL`). A host MUST be
-able to run a strategy for a venue that owns account access and an execution
-client without injecting either; the data handlers the strategy reads are the
-strategy's own attributes, not host input to the pipeline.
+(`venue.reconstruct_portfolio(now)` or `venue.portfolio`). A failed account read
+falls back to the venue's last known portfolio; a venue that reports no account
+at all MUST raise, naming the venue, rather than inventing a starting balance —
+an empty account would silently skip every exit and position cap. The base
+reads no config, so there is no starting-capital field to fall back to. A host
+MUST be able to run a strategy for a venue that owns account access and an
+execution client without injecting either; the data handlers the strategy reads
+are the strategy's own attributes, not host input to the pipeline.
 
 #### Scenario: Author body account comes from the venue
 - **GIVEN** a strategy driven through a venue that owns account access
@@ -310,7 +314,7 @@ strategy's own attributes, not host input to the pipeline.
   `Portfolio`, and no portfolio was passed to the strategy
 
 #### Scenario: Reads come from the strategy's own handler
-- **GIVEN** a strategy holding a bar handler it was bound
+- **GIVEN** a strategy holding a bar handler a host injected into it
 - **WHEN** `fetch` reads a window
 - **THEN** bars come from that handler, and the venue takes no part in the read
 
@@ -322,14 +326,15 @@ strategy's own attributes, not host input to the pipeline.
 
 ### Requirement: StrategyBase is the one pipeline
 
-A strategy MUST be one class on `StrategyBase`: it carries the declarative
-surface (`name`, `config`, `instruments`, `venue`), implements `fetch` (an
+A strategy MUST be one class on `StrategyBase`: it declares `name`, its own
+config object and the venue id its orders route on (`venue=` or a class
+attribute), implements `fetch` (an
 async generator — the data entry that reads the handlers the strategy owns)
 and `decide` (the single author body returning typed `Order`s only), and
 inherits `run(venue)`. The base carries no data slot, accepts no data keyword,
-and reads nothing. Construction MUST
-reject a strategy missing `fetch` or `decide`, carrying a non-
-`BaseStrategyConfig` config, or declaring an unregistered venue id — each
+reads no config field, and reads nothing. Construction MUST
+reject a strategy missing `fetch` or `decide` and one declaring an unregistered
+venue id — each
 error names what is missing. `Delivered(data, now, cadence)` is the minimal
 frame payload (no feed identity).
 
@@ -339,8 +344,8 @@ frame payload (no feed identity).
 - **THEN** construction raises a readable error naming the missing `fetch`
 
 #### Scenario: Valid strategy constructed
-- **GIVEN** a strategy implementing `fetch` and `decide` with a
-  `BaseStrategyConfig` and a registered venue id
+- **GIVEN** a strategy implementing `fetch` and `decide`, with its own config
+  and a registered venue id
 - **WHEN** it is constructed
 - **THEN** construction succeeds and `run(venue)` drives the pipeline
 

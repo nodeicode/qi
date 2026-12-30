@@ -16,8 +16,9 @@ that question, and the answers are structured so a stranger can re-derive them.
 The single non-negotiable invariant across the whole system:
 
 > There is **one** decision pipeline (`StrategyBase.run`). Backtest and live
-> drive it identically; **only the venue differs** (backtest = simulated
-> fills, live = real orders).
+> drive it identically; **only the environment differs** — the venue's
+> execution client and the data handlers a host injects (backtest = simulated
+> fills and a replay handler, live = real orders and a broker-backed handler).
 
 This eliminates the largest class of evaluation error: a live rewrite that
 drifts from the backtest. When a backtest says something, it is the *same code*
@@ -29,14 +30,19 @@ close is backtest-only. On the decision bar adjusted `Close == Raw_Close`
 (factor 1.0 after the last corporate action), so the strategy genuinely sees
 the same numbers in both worlds.
 
-## 2. The correctness sidecar (live truth)
+## 2. Runtime truth: the telemetry lane, and the consumer you build
 
-Even with one pipeline, *data* and *order handling* could drift. The sidecar
-monitor runs the backtest-reference decision live, in shadow, on the same bars,
-and diffs it against what the live path did — surfacing `signal_drift`,
-`manage_exit_drift`, `shadow_bar_missing`, and reconciling orders to position.
-See `docs/whitepaper-backtest-live-drift.md` §3 (the sidecar). A strategy is
-"honest" only if its shadow and live decisions agree.
+Even with one pipeline, *data* and *order handling* could drift. What Qi ships
+is the seam that makes drift visible: every decision record and every reported
+fill is streamed through the observability primitive, and the built-in lane
+(`quant.monitor`) exports those rows over OpenTelemetry with the exporter on a
+batch processor of its own. A shadow check — re-running the reference decision
+on the same bars and diffing it against what the live path did, reconciling
+orders to position — is a consumer over that seam that a team writes for its own
+strategy. Qi ships no such consumer and no pre-named drift sentinels; see
+`docs/whitepaper-backtest-live-drift.md` §3 (the telemetry lane and its
+consumers). A strategy is "honest" only if its shadow and live decisions agree,
+and the rows that prove it are the same rows in both environments.
 
 ## 3. The evaluation bar (what a deployable strategy must show)
 
@@ -63,7 +69,8 @@ positive alpha) to even be eligible.
 - **One pipeline → no separate live reimplementation** to silently overfit.
 - **Adjusted-bar discipline → no lookahead via unadjusted history.**
 - **Param plateau → results must be stable, not peaked.**
-- **Shadow correctness → live behavior must match reference, or it's flagged.**
+- **Shadow correctness → live behavior compared against the reference over the
+  emit seam, or the divergence is invisible.**
 - **Regime join → a strategy must not be a single-environment artifact.**
 - **Monte Carlo → must survive synthetic paths, not just its realized one.**
 

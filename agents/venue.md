@@ -11,7 +11,8 @@ code unchanged.
 A venue serves **no market data**: there is no data-source attribute, no data
 read method and no data-source registry on it. A strategy that reads a series
 owns the handler and reads it from its own `fetch` (see
-`agents/data-access.md`); the host binds that handler onto the strategy.
+`agents/data-access.md`); a host injects that handler into the strategy at
+construction.
 
 ## Invariants (do not break without discussion)
 
@@ -21,7 +22,7 @@ owns the handler and reads it from its own `fetch` (see
    supported path that reads these from elsewhere.
 2. **No data surface.** A venue never holds, attaches or dispatches to a
    market-data handler. Backtest and live differ in the venue's execution client
-   and in the handler the host binds to the strategy — nothing else.
+   and in the handlers a host injects into the strategy — nothing else.
 3. **Naive-UTC decision boundary.** Timezone-aware values live *inside* venue
    adapters; everything crossing into the decision path is UTC-naive. The only
    sanctioned conversion is `to_utc_naive`. A value that violates this is a bug
@@ -47,6 +48,11 @@ owns the handler and reads it from its own `fetch` (see
 7. **Rollover recomputes.** Session state re-resolves per date; a query after
    date rollover refreshes open/close/forced-close from the calendar rather
    than reusing a cached previous-day window.
+8. **A live venue never authenticates.** `AlpacaVenue` requires the broker
+   `clients` ledger as a constructor argument (a mapping of account name to
+   broker trading client) and raises `ValueError` when it is `None`. The host
+   reads credentials and builds the clients; the venue, its account access and
+   its execution client all trade through that ledger.
 
 ## The venue surface (`quant.venue.base`)
 
@@ -69,10 +75,11 @@ The `Venue` Protocol composes four concerns:
   `StrategyBase._portfolio_view` reads it every frame, so the venue stays the
   single account boundary.
 
-Hosts may leave `execution_client` unset at construction and attach it later
-(the backtester wires its fill engine, the live trader its broker client).
-`BaseVenue` provides the shared session/calendar resolution; concrete venues
-subclass it.
+Hosts attach the seams the venue does not build for them: the backtester wires
+its fill engine as `execution_client`; a live venue builds its execution client
+and account access in `__init__` from the injected ledger. `BaseVenue` provides
+the shared session/calendar resolution; concrete venues subclass it. A calendar
+or account object is injectable on both, so a venue is testable without keys.
 
 ## Where it lives
 
@@ -80,7 +87,7 @@ subclass it.
 |---|---|
 | `quant/src/quant/venue/base.py` | `Venue` / `CalendarProtocol` / `ExecutionClientProtocol` protocols, `BaseVenue` (session resolution + account access), `to_utc_naive`, `SessionDay` |
 | `quant/src/quant/venue/backtest.py` | `BacktestVenue` — deterministic simulation-timeline venue; `BacktestExecutionClient` — the backtest fill engine (typed-`Order` seam + run ledger + end-of-run forced-close) |
-| `quant/src/quant/venue/alpaca.py` | `AlpacaCalendar` + `AlpacaVenue` — live NY→UTC calendar, broker auth ledger, account reconstruction, injectable execution |
+| `quant/src/quant/venue/alpaca.py` | `AlpacaCalendar` + `AlpacaVenue` — live NY→UTC calendar, injected broker clients ledger, account reconstruction, injectable execution |
 | `quant/src/quant/venue/live.py` | `LiveExecutionClient` — live gated submission + partial-fill reconciliation feeding the shared `Portfolio` |
 | `quant/src/quant/venue/_registry.py` | `register_venue` / `venue_by_name` (built-ins `alpaca`, `backtest`) |
 
@@ -105,17 +112,20 @@ print(venue.is_open_at(datetime(2024, 6, 3, 9, 0)))    # False  (pre-open)
 print(to_utc_naive(pd.Timestamp("2024-06-03 15:00", tz="UTC")))
 # 2024-06-03 15:00:00
 
-# The venue carries no data source: `data_source` is not an attribute, and a
-# strategy reads bars from the handler its host bound onto it.
-print(hasattr(venue, "data_source"))   # False
+# The venue carries no market data: it has no data read, and a strategy
+# reads bars from the handler the host injected into it.
+print(hasattr(venue, "get_data"))      # False
 
-# Venues also resolve by name from config.
+# Venues also resolve by name from the registry.
 print(venue_by_name("backtest").id)    # "backtest"
 ```
 
 The same strategy code runs identically against `AlpacaVenue` (live) — the
 venue object differs in its session calendar and execution client, and the host
-binds a broker-backed handler instead of a replay handler.
+injects a broker-backed handler instead of a replay handler. A live venue is
+constructed with the clients its host built:
+`AlpacaVenue(clients={"paper": TradingClient(...)}, strategies=[strategy])` —
+it reads no credentials itself.
 
 ## Extension points
 
@@ -132,4 +142,5 @@ binds a broker-backed handler instead of a replay handler.
 - **Execution client** — inject an execution client with your broker's fill
   semantics; only the venue's execution surface changes.
 - **Data** — not a venue concern: give the strategy a handler of its own (see
-  `agents/data-access.md`).
+  `agents/data-access.md`), and remember a live venue takes its broker clients
+  from the host rather than reading them.

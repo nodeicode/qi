@@ -10,14 +10,14 @@ numbering is for counting/indexing, never ranking.
   (engine decisions, position, portfolio, instrument, venue identity,
   adjusted-bar / interval semantics);
 - **universal-seam** — every strategy touches this regardless of venue/asset
-  (data, execution, observability).
+  (data, observability).
 
 **Tier** (replaceability — decided by how Qi is used):
 
 - **pinned** — the spine: engine decisions, portfolio/position accounting,
   instrument-ontology root rules;
-- **port** — replaceable behind conformance: venue, data handler, executor,
-  instrument type.
+- **port** — replaceable behind conformance: venue (its session, account and
+  execution client travel with it), data handler, instrument type.
 
 ## The closed 7
 
@@ -27,7 +27,7 @@ numbering is for counting/indexing, never ranking.
 | 2 | portfolio | `quant.portfolio` | parity-load-bearing | pinned |
 | 3 | position | `quant.portfolio` | parity-load-bearing | pinned |
 | 4 | instrument | `quant.instruments` | parity-load-bearing | port (type) / pinned (ontology root) |
-| 5 | observability | `quant.observability` + `quant.monitor` (the lane) | universal-seam | port (emitter) / pinned (span-key set) |
+| 5 | observability | `quant.observability` + `quant.monitor` (the telemetry lane) | universal-seam | port (emitter) / pinned (span-key set) |
 | 6 | data | `quant.data` (concrete handlers) | universal-seam | port |
 | 7 | engine | `quant.core.strategy` | parity-load-bearing | pinned |
 
@@ -49,6 +49,15 @@ roots is parity-safe; one that does not must not paper/live a run.
 
 This index is mirrored in root `AGENTS.md`; keep the two in sync when the set
 changes (membership is derived by test, so a change starts there).
+
+## What the venue primitive is
+
+`quant.venue` is identity + session calendar + account access + execution
+client in one object, and nothing else. A live venue is constructed with the
+broker `clients` ledger its host built and never reads credentials itself (see
+`agents/venue.md`); the backtest venue answers session state from the simulated
+instant and fills from the closed tradable bar. There is no data surface on a
+venue.
 
 ## What the data primitive is
 

@@ -8,10 +8,10 @@ Observability primitives, nothing more: named span timing and an optional emit i
 
 ### Requirement: Span timing primitive
 
-The SDK MUST provide a span primitive that records elapsed time for a named stage (signal compute, generate, manage, sizing, dispatch) and MUST keep age (bar staleness) perpendicular to duration (loop/fetch time), so feed skew is never conflated with slowness. Spans MUST cost nothing measurable when unobserved (context-manager overhead only).
+The SDK MUST provide a span primitive that records elapsed time for a named stage (the decision body, order submission, a dispatch unit) and MUST keep age (bar staleness) perpendicular to duration (loop/fetch time), so feed skew is never conflated with slowness. Spans MUST cost nothing measurable when unobserved (context-manager overhead only).
 
 #### Scenario: Named stage timing
-GIVEN the engine executes signal and manage stages
+GIVEN the pipeline dispatches a decision frame
 WHEN the stage timings are collected
 THEN each stage reports its own duration
 
@@ -101,10 +101,12 @@ nothing to frames with no fills.
 ### Requirement: Stdlib-logging bridge is additive and never blocks
 
 An in-repo `logging.Handler` MUST bridge standard log lines to OpenTelemetry
-log records, attached idempotently to the host and strategy loggers at
-boot. Existing console/file handlers keep running — the bridge is additive.
-Without the `quant[otel]` extra the bridge MUST NOT be installed and `emit`
-is a no-op at zero cost.
+log records, attached idempotently by `configure_telemetry(loggers=...)` to the
+loggers a host names. Existing console/file handlers keep running — the bridge
+is additive.
+The OpenTelemetry API and SDK are base dependencies, so the bridge ships in
+base installs; only network export (OTLP) needs the `quant[otel]` extra, and a
+host that configures no exporter gets no hook and pays nothing.
 
 #### Scenario: Log lines reach the logs lane
 - **GIVEN** monitoring enabled with OpenTelemetry installed

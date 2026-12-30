@@ -16,10 +16,11 @@ runs in production. This paper describes a concrete, working alternative: a
 production strategy surface in which the **exact same decision pipeline**
 executes in backtest and live, differing only in the **environment** — the
 venue (whose execution client turns a decision into a fill) and the concrete
-data handlers the host binds onto the strategy. The invariant is maintained by
+data handlers a host injects into the strategy. The invariant is maintained by
 construction, not by convention, and
-is enforced operationally by a sidecar that re-runs the backtest's decision
-logic live and diffs it against actual decisions.
+is enforced operationally by the telemetry lane plus consumers a team builds on
+it (a shadow decision path, a divergence check), which re-run the backtest's
+decision logic live and diff it against actual decisions.
 
 ## 1. The problem
 
@@ -46,7 +47,7 @@ The strategy base centralizes the decision in one function
 (`StrategyBase.run`), and both environments call it:
 
 ```
-production:  trader → asyncio.run(strategy.run(alpaca_venue))
+live:        host → asyncio.run(strategy.run(alpaca_venue))
 backtest:    driver → asyncio.run(strategy.run(backtest_venue))
 ```
 
@@ -54,7 +55,7 @@ The entire decision — session gate, entry/exit evaluation, sizing, submission 
 is identical. The **venue** is the thin environment seam: the backtest venue's
 execution client returns a simulated fill; the live venue's client routes an
 actual order. A venue never serves market data, so the other half of the
-environment is the handler the host binds onto the strategy — a per-run replay
+environment is the handlers a host injects into the strategy — a per-run replay
 handler in backtest, a broker-backed one live — and both answer the same
 `get_data(instrument, kind, cadence, start, end)` read over the same canonical
 bar frame. Everything the optimizer or reviewer wants to inspect lives in
@@ -74,17 +75,20 @@ Two invariants make this sound rather than cosmetic:
   from history or the feed, so the decision cadence is identical by
   construction.
 
-## 3. Enforcing trust at runtime: the sidecar
+## 3. Enforcing trust at runtime: the telemetry lane and its consumers
 
 "One pipeline" is a strong *structural* guarantee, but data and order handling
-can still drift. So the system adds an **operational guarantee**: the monitor
-plane (``Span`` timings + every frame's deterministic record, shipped through
-the OTel emit seam) carries live behavior, and a reconciliation consumer diffs
-it against the reference decision on the same bars. Divergence is surfaced as a
-named sentinel, and orders are reconciled to position.
+can still drift. So the system adds an **operational guarantee**: the
+observability primitive (``Span`` timings + every frame's deterministic record,
+carried through the emit hook) ships in every install, the built-in lane
+(`quant.monitor`) exports it over OpenTelemetry, and a consumer diffs live
+behavior against the reference decision on the same bars. Divergence is
+surfaced as a named sentinel, and orders are reconciled to position.
 
-The watcher is deliberately **out-of-band** — a sink over the emit hook, async
-and non-blocking — so the thing that watches the hot path never perturbs the
+That consumer is not SDK surface — Qi ships the seam, and a team builds the
+diff on top of it. The watcher is deliberately **out-of-band** — a sink over
+the emit hook, async and non-blocking, with every exporter on a batch processor
+of the SDK's own — so the thing that watches the hot path never perturbs the
 timing it was built to measure.
 
 ## 4. What this buys
@@ -96,7 +100,8 @@ timing it was built to measure.
 - **Backtests are honest by construction** about *logic* (there is no second
   implementation to silently overfit); the residual honesty concerns — data,
   fills, execution realism — are addressed explicitly by the shadow/reconcile
-  layer and the evaluation methodology.
+  consumers a team builds on the telemetry lane and by the evaluation
+  methodology.
 - **Reviewable.** A hiring engineer or auditor can clone, run the pipeline, and
   independently confirm the live path and backtest path are the same code.
 
@@ -116,8 +121,10 @@ timing it was built to measure.
 
 Backtest-live drift is the quiet killer of quant strategies. Rather than fight
 it with discipline, this design removes it by construction: one decision
-pipeline, differing only in the venue, with a monitor plane that re-derives
-the reference decision live and flags any divergence. The result is a system
+pipeline, differing only in the venue's execution client and the data handlers
+a host injects, with a telemetry lane that makes both environments comparable
+and lets a team re-derive the reference decision live and flag any divergence.
+The result is a system
 where "what I validated" and "what I run" are the same artifact — which is the
 property that makes a backtest trustworthy at all.
 

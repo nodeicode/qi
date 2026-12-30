@@ -10,7 +10,8 @@ no configuration poller in the SDK: a deployment writes a **host** — a script
 that builds the broker clients, constructs the venue and the strategy's data
 handler, wires telemetry, polls whatever configuration it owns, and runs
 `asyncio.run(strategy.run(venue, stop=...))` in a loop it controls.
-`examples/live_host.py` is that host, ~60 runnable lines.
+`examples/live_host.py` is that host: a short, runnable reference you copy and
+edit, not an importable SDK module.
 
 ## Tiers
 
@@ -49,18 +50,26 @@ local portfolio snapshot file is read or written.
 
 Handlers are built by the host and injected into the strategy's constructor, so
 each strategy holds what it reads from construction on. On shutdown the host
-asks each handler to stop its live ingestion and reads fall back to the
-market-data cache, which lives at one machine-level root (`QI_CACHE_DIR`, else
-`~/.qi/cache`) shared by every checkout.
+calls `handler.stop_streams()` on the handlers it built, and reads fall back to
+the market-data cache, which lives at one machine-level root (`QI_CACHE_DIR`,
+else `~/.qi/cache`) shared by every checkout.
+
+Telemetry is the host's to wire: one call to
+`quant.monitor.configure_telemetry(...)` returns an emit hook (or `None` when
+no exporter is configured), and the host hands that hook to the strategies it
+runs. Metrics, structured log rows and spans are base dependencies; only OTLP
+export over the network needs the `quant[otel]` extra.
 
 ## Config in production
 
 Whatever you would have put in a config service, your host reads itself — an
 SSM parameter, a Vault path, a mounted file — and applies to the running
 strategy. `examples/live_host.py` polls a local JSON file on its own timer and
-sets the keys onto the live strategy's config object; swapping that reader for
-SSM is host code, not an SDK feature, and keeps config and credentials in the
-same place the process already gets its keys from.
+sets the keys onto the running strategy's config object; swapping that reader
+for SSM is host code, not an SDK feature, and keeps config and credentials in
+the same place the process already gets its keys from. A strategy's config is
+its own dataclass — Qi defines no config schema, no config backend and no
+config module to import.
 
 ## Environment contract
 

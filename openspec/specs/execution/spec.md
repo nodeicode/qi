@@ -25,12 +25,13 @@ THEN the round-tripped order equals the original, and the venue/portfolio seams 
 ### Requirement: Venue resolved from the strategy declaration
 
 The driver (the backtester on the backtest root; the host on the live root) MUST
-resolve `config.venue` (a registered venue id) to a `Venue` instance wired
-with its `execution_client` (`quant/venue/base.py` +
-`quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`. The
-venue serves no market data: the driver constructs the strategy with the run's
-data handlers (`strategy_build` in the backtester, the registered builder in
-the live loader).
+resolve the strategy's declared venue id to a `Venue` instance wired with its
+`execution_client` (`quant/venue/base.py` + `quant/venue/_registry.py`), and
+hand it to `StrategyBase.run(venue)`. The strategy declares the id to
+`StrategyBase` (`venue=` or a class attribute), so resolution never guesses at a
+config shape. The venue serves no market data: the driver constructs the
+strategy with the run's data handlers (the backtester's `strategy_build`, a live
+host's own constructor calls).
 Backtest resolves the backtest venue (deterministic fills); live resolves the
 registered live venue (broker-bound). An unknown venue id MUST fail
 construction loudly.
@@ -105,19 +106,19 @@ open positions.
 
 ### Requirement: Live orders through venue-bound clients
 
-The live path MUST reshape `LiveExecutor`/`UnifiedExecutor`
-(`quant/live/executors/*`) and any supervision loop into the live venue's
-execution client: order submission is gated (venue session state + strategy
-gates), fills and partial fills are tracked into the position schema, and
-failures surface as errors rather than silent no-ops. No strategy talks to a
-broker client directly.
+The live path MUST place orders through the live venue's `execution_client`
+(`quant/venue/live.py` `LiveExecutionClient`): order submission is gated (venue
+session state + strategy gates), fills and partial fills are tracked into the
+position schema, and failures surface as errors rather than silent no-ops. No
+strategy talks to a broker client directly, and the SDK ships no separate
+executor tree or supervision loop for the live path.
 
 The live venue's execution client MUST OWN the reconciliation of a submitted
 order's outcome from the broker's async order surface (status, filled
 quantity, average price) into a `FillReport`, including partial fills and
-offline-stub fallback. The live loop MUST NOT define or inject broker-order
-parsing; it only routes the execution client's reported fill back into the
-portfolio.
+offline-stub fallback. The host that runs the loop MUST NOT define or inject
+broker-order parsing; it only routes the execution client's reported fill back
+into the portfolio.
 
 #### Scenario: Gated submission
 GIVEN a typed order from the author body
@@ -141,10 +142,10 @@ WHEN the execution client reconciles the submitted order
 THEN it reports a full fill at the resolved price rather than inventing a
 partial-fill split
 
-#### Scenario: Live loop carries no broker parsing
-GIVEN a trading run
-WHEN the live loop submits an order and receives its fill
-THEN the loop never inspects raw broker fields (`qty`, `filled_qty`,
+#### Scenario: Host carries no broker parsing
+GIVEN a live run driven by a host
+WHEN the host submits an order and receives its fill
+THEN the host never inspects raw broker fields (`qty`, `filled_qty`,
 `filled_avg_price`) — reconciliation is the execution client's job
 
 ### Requirement: Parity contract

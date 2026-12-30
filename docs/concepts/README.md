@@ -2,7 +2,7 @@
 
 Anything that is an **amalgamation of existing primitives** — a dynamic
 universe with listing/delisting, a rotation, a hedge shape — is *not* a new
-primitive (the counted set stays at 8 — see `docs/primitives.md`). It is
+primitive (the counted set stays at 7 — see `docs/primitives.md`). It is
 shipped here, in `docs/concepts/`, in exactly one of two flavors:
 
 **recipe** — prose + a worked example, assembled on demand. Use when the
