@@ -1,121 +1,89 @@
-# Deployment — paper by default, SSM for prod
+# Deployment — paper by default, your host owns the process
 
 Qi is designed to run **paper by default and prod only when you opt into it**.
 The base install is brokerless and needs no cloud: every development path works
-offline with synthetic bars. Live/prod paths add optional extras and
+offline with synthetic bars. Live/prod paths add an optional extra and
 credentials, never inline secrets.
+
+Qi ships no live runtime. There is no trader process, no supervision loop and
+no configuration poller in the SDK: a deployment writes a **host** — a script
+that builds the broker clients, constructs the venue and the strategy's data
+handler, wires telemetry, polls whatever configuration it owns, and runs
+`asyncio.run(strategy.run(venue, stop=...))` in a loop it controls.
+`examples/live_host.py` is that host, ~60 runnable lines.
 
 ## Tiers
 
 | Tier | How | Needs | Notes |
 |---|---|---|---|
-| Dev / paper dry-run | `FileConfigSource` + `ConfigSync` loop | none | offline, keyless; polls a local JSON config |
+| Dev / paper dry-run | your own script reads a local JSON config | none | offline, keyless |
 | Backtest (offline) | `Backtester` + `SyntheticDataHandler` | none | synthetic bars, deterministic |
 | Portfolio report | `Portfolio.from_snapshot(...)` | none | snapshot or demo metrics |
-| Paper/live trader | `UnifiedTrader().run()` | `quant[alpaca]` + Alpaca creds | real venue fills |
-| Prod config backend | `QI_CONFIG_BACKEND=ssm` + trader run | `quant[ssm]` (boto3) + AWS | SSM Parameter Store |
+| Paper/live | a host of yours (`examples/live_host.py`) | `quant[alpaca]` + broker credentials | real venue fills |
 
 ## Paper is the default (zero-AWS dev mode)
 
-The development path never touches AWS or Alpaca. A dry-run is the runtime-config
-path driving the reference strategy — see `docs/quickstart.md` §3:
-
-- Uses the **file config backend** (`FileConfigSource` + `ConfigSync`), a
-  single stat per poll — no boto3, no IMDS.
-- Resolves the named strategy (`example_equity`) through the registry.
-- Exits cleanly after the configured ticks.
-
-The config payload is a validated dict:
-
-```json
-{ "strategies": [ { "name": "example_equity", "clients": ["paper"], "config": {} } ] }
-```
-
-A named-but-unknown strategy is refused at load time (spec `runtime-config`),
-and the runtime keeps already-running strategies untouched.
+The development path never touches AWS or a broker. A dry-run reads a local
+JSON config file with `json` and constructs the reference strategy — see
+`docs/quickstart.md` §3. Configuration is the host's own; there is no backend
+to select and no SDK code reads it.
 
 ## Paper/live with a real venue
 
-To run the trader, install the broker extra, export credentials, and invoke the
-`UnifiedTrader` from a script of your own (a cron/systemd unit just runs that
-script):
+Install the broker extra, export the credentials your host reads, and run the
+host — a cron/systemd unit runs that script:
 
 ```bash
 uv sync --extra alpaca            # or: pip install 'quant[alpaca]'
-export APCA_API_KEY_ID=<...>      # paper or live key
-export APCA_API_SECRET_KEY=<...>
-cat > run_trader.py <<'PY'
-from quant.live.trader import UnifiedTrader
-
-UnifiedTrader().run()      # resolves the config backend from the environment
-PY
-python run_trader.py
+export ALPACA_PAPER_API_KEY=<...>      # paper or live key
+export ALPACA_PAPER_API_SECRET=<...>
+PYTHONPATH=quant/src python examples/live_host.py
 ```
 
-The trader fails fast with an actionable message if the extra or credentials
-are missing (never silently half-starts). Point it at a paper/hardened Alpaca
-account for a true paper run; the live account state is read from the broker
-(the venue's account access is the source of truth) — no local portfolio
-snapshot file is read or written.
+The venue takes the clients ledger the host built and **never reads
+credentials itself**, so a missing extra or a missing key is your host's error
+to report, at construction, before anything trades. Point it at a
+paper/hardened Alpaca account for a true paper run; the live account state is
+read from the broker (the venue's account access is the source of truth) — no
+local portfolio snapshot file is read or written.
 
-At boot the trader builds one broker-backed data handler per data role
-(`data_handlers`) and hands that named map to its loader, which constructs every
-strategy through the builder its registry entry declares, so each strategy holds
-its handlers from construction on; a config update composes any newly added
-strategy the same way, reusing the handlers already built. On
-shutdown each of those handlers is asked to stop its live ingestion, and reads
-fall back to the market-data cache, which lives at one machine-level root
-(`QI_CACHE_DIR`, else `~/.qi/cache`) shared by every checkout.
+Handlers are built by the host and injected into the strategy's constructor, so
+each strategy holds what it reads from construction on. On shutdown the host
+asks each handler to stop its live ingestion and reads fall back to the
+market-data cache, which lives at one machine-level root (`QI_CACHE_DIR`, else
+`~/.qi/cache`) shared by every checkout.
 
-## Prod config: SSM Parameter Store (`quant[ssm]`)
+## Config in production
 
-The optional prod config backend reads validated config from an SSM Parameter,
-so **no config/credentials are committed to the repo**.
-
-```bash
-uv sync --extra ssm               # or: pip install 'quant[ssm]'
-```
-
-Select the backend explicitly and (optionally) pin the region:
-
-```bash
-QI_CONFIG_BACKEND=ssm QI_AWS_REGION=us-east-1 python run_trader.py
-```
-
-
-- **Backend**: `SSMConfigSource` (fetched lazily — importing the SDK never
-  imports boto3).
-- **Parameter**: `/trading/<env>/strategies_config`, where `<env>` is
-  `staging` or `prod`, read from the `<project_root>/.environment` marker
-  (defaults to `staging` when absent).
-- **Version semantics**: unchanged SSM `Version` short-circuits to a silent
-  `None` (no re-parse); an invalid payload is refused once per version and
-  prior config stays active; any poll error is silent.
-- **Backend selection** is by config, not code: `file` / `env` / `ssm`
-  (`QI_CONFIG_BACKEND`, or `QI_CONFIG_JSON` selects `env`; otherwise `file`).
+Whatever you would have put in a config service, your host reads itself — an
+SSM parameter, a Vault path, a mounted file — and applies to the running
+strategy. `examples/live_host.py` polls a local JSON file on its own timer and
+sets the keys onto the live strategy's config object; swapping that reader for
+SSM is host code, not an SDK feature, and keeps config and credentials in the
+same place the process already gets its keys from.
 
 ## Environment contract
 
 | Env var | Purpose |
 |---|---|
-| `QI_CONFIG_BACKEND` | `file`, `env`, or `ssm` (explicit; otherwise auto) |
-| `QI_CONFIG_FILE` | local JSON config path for the file backend (default `strategies_config.json`) |
-| `QI_CONFIG_JSON` | inline JSON config for the env backend |
-| `QI_AWS_REGION` | SSM region override (default: IMDS) |
-| `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Alpaca credentials (paper or live) |
+| `ALPACA_PAPER_API_KEY` / `ALPACA_PAPER_API_SECRET` | Alpaca paper credentials, read by the example host |
+| `ALPACA_API_KEY` / `ALPACA_API_SECRET` | data credentials a data handler reads from the environment (the example host defaults them to the paper pair) |
+| `QI_HOST_CONFIG` | local JSON config path the example host polls (default `live_config.json`) |
+| `MONITOR` | `0` disables telemetry in the example host |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP base URL for the monitor (needs `quant[otel]`) |
 | `QI_CACHE_DIR` | Override the machine-level market-data cache root (default `~/.qi/cache` on POSIX, `%LOCALAPPDATA%/qi/cache` on Windows) |
 
 ## Security
 
 - No credentials, `.env`, or `*.pem`/`*.key`/`*.p12` files are tracked.
-- Real credentials run in the private ops path only (AWS SSM, fetched at
-  runtime, never inline).
+- A host reads credentials from its environment or a secret store at runtime,
+  never inline.
 - The public repo ships no secrets by construction; report vulnerabilities via
   `SECURITY.md`.
 
 ## Prod runbook sanity
 
 1. Base install green: `uv run test` (suite incl. the offline data/backtest/live paths).
-2. Paper dry-run green: the `FileConfigSource` + `ConfigSync` loop runs.
-3. Paper (real venue) green: `UnifiedTrader().run()` on a paper account.
-4. Then enable the SSM backend and point it at a hardened Alpaca account.
+2. Paper dry-run green: the host's own config reader runs keyless.
+3. Paper (real venue) green: the host runs a strategy on a paper account.
+4. Then point the host at a hardened live account.

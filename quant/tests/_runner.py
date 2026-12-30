@@ -6,7 +6,7 @@ folded ``live`` layer). ``uv run test`` at the repo root or inside ``quant/``
 runs the one suite; ``-m`` scopes it.
 
     uv run test                  # whole suite
-    uv run test -m live          # the folded live layer (trader/executors/monitor)
+    uv run test -m live          # the live layer (venue client, monitor, parity)
     uv run test -m unit          # live/unit only
     uv run test -m data          # engine data tests
     uv run test -k <filter>      # keyword filter (passed through to pytest)

@@ -1,25 +1,19 @@
-"""A strategy owns the data handlers it reads; the hosts compose them.
+"""A strategy owns the data handlers it reads; the host composes them.
 
 The venue serves no market data, ``StrategyBase`` carries no data slot, and
 there is no data protocol and no locator: a strategy that reads market data
 takes its handlers through its own constructor and keeps them on attributes it
 declares. These tests pin that contract — one handler, several handlers from
-several sources, a loud failure when none was given, and the two composition
-roots that inject them:
-
-* ``Backtester`` builds the run's replay handler and constructs the strategy
-  with it through ``strategy_build``;
-* the live trader keeps one handler per data role ("bars", "quotes", …) and
-  hands its loader the named map, which the loader passes to the strategy's
-  registered builder.
+several sources, a loud failure when none was given, and the backtest
+composition root: ``Backtester`` builds the run's replay handler and constructs
+the strategy with it through ``strategy_build``. A live host does the same by
+hand, passing the handlers it built to the strategy's constructor.
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Any
-from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -28,8 +22,6 @@ from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.backtester import BacktestEnv, Backtester
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
-from quant.live.strategy_loader import LiveEnv, load_strategies
-from quant.strategies import get_builder
 from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.utils.time import closed_bar_asof
@@ -110,11 +102,6 @@ class _TwoSeriesStrategy(StrategyBase):
 
     def decide(self, data, portfolio) -> list:
         return []
-
-
-def _build_two_series(env: LiveEnv) -> _TwoSeriesStrategy:
-    """The builder form of the two-series strategy: one role per handler."""
-    return _TwoSeriesStrategy(bars=env.handlers["bars"], quotes=env.handlers["quotes"])
 
 
 class _ComposedProbe(StrategyBase):
@@ -261,166 +248,6 @@ def test_backtester_keeps_a_strategy_it_was_handed() -> None:
 
 def test_backtester_requires_a_strategy_or_a_builder() -> None:
     with pytest.raises(ValueError, match="strategy_build"):
-        Backtester(
-            None,
-            "2024-01-02",
-            "2024-01-31",
-            "SPY",
-            data_handler=_RecordedSource(_bars()),
-        )
-
-
-# ── the trader is a composition root ────────────────────────────────────────
-def _trader_shell() -> Any:
-    """A trader carrying only the state the composition path touches (no boot).
-
-    No config backend, no credentials, no venue construction: this exercises
-    the named handlers the trader hands its loader.
-    """
-    from quant.live.trader import UnifiedTrader
-
-    trader = UnifiedTrader.__new__(UnifiedTrader)
-    trader.logger = logging.getLogger("quant.tests.composition")
-    trader.clients = {"paper": object(), "prod": object()}
-    trader.data_handlers = {"bars": _RecordedSource(_bars())}
-    return trader
-
-
-def test_reference_strategy_builder_composes_example_equity() -> None:
-    """The shipped registry entry is the instruction a generic host follows."""
-    handler = _RecordedSource(_bars())
-    config = {"strategies": [{"name": "example_equity", "clients": ["paper"]}]}
-
-    assert get_builder("example_equity") is not None
-    (strategy,) = load_strategies(
-        config,
-        {"paper": object()},
-        logging.getLogger("quant.tests.composition"),
-        data_handlers={"bars": handler},
-    )
-
-    assert isinstance(strategy, ExampleEquityStrategy)
-    assert strategy.bars is handler
-
-
-def test_trader_composes_every_client_with_the_named_handlers() -> None:
-    """One named handler map; every instance of the strategy reads it.
-
-    Two instances of one strategy on two clients share the same handler
-    objects — composing a strategy never reopens a stream.
-    """
-    trader = _trader_shell()
-    seen: list[LiveEnv] = []
-
-    def build(env: LiveEnv) -> _ComposedProbe:
-        seen.append(env)
-        return _ComposedProbe(bars=env.handlers["bars"])
-
-    with (
-        patch("quant.live.strategy_loader.get_strategy", return_value=_ComposedProbe),
-        patch("quant.live.strategy_loader.get_builder", return_value=build),
-    ):
-        loaded = load_strategies(
-            {"strategies": [{"name": "composed_probe", "clients": ["paper", "prod"]}]},
-            trader.clients,
-            trader.logger,
-            data_handlers=trader.data_handlers,
-        )
-
-    assert [s.name for s in loaded] == ["composed_probe_paper", "composed_probe_prod"]
-    first, second = seen
-    assert first.handlers is trader.data_handlers
-    assert first.handlers["bars"] is second.handlers["bars"]
-    assert (first.client_name, second.client_name) == ("paper", "prod")
-    # A class that declares no config hands the builder None; the loader applies
-    # the entry's overrides afterwards, to the instance.
-    assert first.config is None
-    assert [s.bars for s in loaded] == [trader.data_handlers["bars"]] * 2
-
-
-def test_a_builder_can_take_several_roles_from_one_handlers_map() -> None:
-    """A multi-source strategy names the roles it needs; the host supplies them."""
-    bars = _RecordedSource(_bars())
-    quotes = _RecordedSource(_quotes(), kind="quotes")
-    seen: list[tuple[Any, Any]] = []
-
-    def build(env: LiveEnv) -> _TwoSeriesStrategy:
-        strategy = _TwoSeriesStrategy(
-            bars=env.handlers["bars"], quotes=env.handlers["quotes"]
-        )
-        seen.append((strategy.bars, strategy.quotes))
-        return strategy
-
-    with (
-        patch(
-            "quant.live.strategy_loader.get_strategy", return_value=_TwoSeriesStrategy
-        ),
-        patch("quant.live.strategy_loader.get_builder", return_value=build),
-    ):
-        (strategy,) = load_strategies(
-            {"strategies": [{"name": "two_series", "clients": ["paper"]}]},
-            {"paper": object()},
-            logging.getLogger("quant.tests.composition"),
-            data_handlers={"bars": bars, "quotes": quotes},
-        )
-
-    assert strategy.bars is bars
-    assert strategy.quotes is quotes
-
-
-def test_a_builder_asking_for_a_role_the_host_did_not_provide_is_dropped_loudly(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A missing role is a construction error the book refuses to run without.
-
-    The loader refuses that one entry (it can never read what it was built for)
-    and records the failure, so a mis-wired book is visible at boot instead of
-    deciding on nothing.
-    """
-    with (
-        patch(
-            "quant.live.strategy_loader.get_strategy", return_value=_TwoSeriesStrategy
-        ),
-        patch("quant.live.strategy_loader.get_builder", return_value=_build_two_series),
-        caplog.at_level(logging.ERROR, logger="quant.tests.composition"),
-    ):
-        loaded = load_strategies(
-            {"strategies": [{"name": "two_series", "clients": ["paper"]}]},
-            {"paper": object()},
-            logging.getLogger("quant.tests.composition"),
-            data_handlers={"bars": _RecordedSource(_bars())},
-        )
-
-    assert loaded == []
-    assert "quotes" in caplog.text
-
-
-def test_a_strategy_without_a_builder_still_loads() -> None:
-    """A class registered without a builder is constructed bare, as before."""
-    handler_calls: list[str] = []
-
-    with (
-        patch(
-            "quant.live.strategy_loader.get_strategy",
-            return_value=_NoDataSourceProbe,
-        ),
-        patch("quant.live.strategy_loader.get_builder", return_value=None),
-    ):
-        (strategy,) = load_strategies(
-            {"strategies": [{"name": "no_data_source_probe", "clients": ["paper"]}]},
-            {"paper": object()},
-            logging.getLogger("quant.tests.composition"),
-            data_handlers={},
-        )
-
-    assert isinstance(strategy, _NoDataSourceProbe)
-    assert strategy.bars is None
-    assert handler_calls == []  # nothing needed a handler, so none was built
-
-
-def test_backtester_rejects_a_run_with_neither_strategy_nor_builder() -> None:
-    """A run needs something to run: an instance, or a builder that makes one."""
-    with pytest.raises(ValueError, match="needs a strategy"):
         Backtester(
             None,
             "2024-01-02",

@@ -41,8 +41,8 @@ from quant.strategies.example_equity.strategy import (
 # The reference strategy reads a bar series, so its registration carries the
 # construction instruction a host follows: hand it the host's bar handler and
 # the config to run on. The builder receives whatever environment object the
-# host defines — the live trader passes a ``LiveEnv`` whose ``handler`` is the
-# broker-backed handler for the strategy's venue.
+# host defines — the host's own mapping of the handlers it built (``bars``,
+# ``quotes``, …) plus the config to run on. No such type is SDK-defined.
 register_strategy(
     "example_equity",
     ExampleEquityStrategy,

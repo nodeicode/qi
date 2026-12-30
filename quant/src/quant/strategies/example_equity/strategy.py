@@ -110,9 +110,9 @@ class ExampleEquityStrategy(StrategyBase):
             raise RuntimeError(
                 f"strategy {self.name!r} reads 1h bars but no bar handler was "
                 "injected: the host that runs it must construct the strategy "
-                "with one (the live trader passes the broker-backed handler "
-                "for its venue, the backtester the replay handler for its "
-                "run), e.g. ExampleEquityStrategy(config, bars=handler)"
+                "with one (a live host passes the broker-backed handler for "
+                "its venue, the backtester the replay handler for its run), "
+                "e.g. ExampleEquityStrategy(config, bars=handler)"
             )
         instrument = self.config.instruments[0]
         grid = source.get_data(instrument, "bars", _CADENCE, _PROBE_START, _PROBE_END)

@@ -1,20 +1,19 @@
-"""AlpacaVenue — the live venue: auth + accounting + calendar + execution.
+"""AlpacaVenue — the live venue: account access + calendar + execution.
 
 Timezone (NY→UTC) is owned inside this adapter, so the decision boundary stays
 naive-UTC. ``AlpacaVenue`` is the live execution context a strategy trades
-through: it owns broker **auth** (a ``clients`` ledger of ``TradingClient``s),
-**account access** (reads real broker positions/cash and derives a Qi
+through: it holds the broker **clients** ledger it was constructed with (its
+**account access** reads real broker positions/cash and derives a Qi
 ``Portfolio``), the **calendar**, and the **execution client**. It serves no
-market data — the trader injects each strategy's own handler. All seams are
-injectable so the venue is testable without keys; defaults are constructed in
-``__init__`` when not injected.
+market data — the host injects each strategy's own handler. All seams are
+injectable so the venue is testable without keys; the account reader and the
+execution client are constructed in ``__init__`` when not injected.
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import threading
 from collections.abc import Callable
 from datetime import date, datetime, timezone
@@ -41,22 +40,6 @@ _log = logging.getLogger(__name__)
 # position collection. Position/model types vary by SDK+stub, so a loose
 # ``object`` annotation keeps the venue broker-agnostic without ``Any``.
 PositionList = list[object]
-
-# Broker trading-account definitions: (client key, candidate key env vars,
-# candidate secret env vars, paper flag). Identical to the former
-# AlpacaDataHandler ledger — the venue owns auth now, so the data handler
-# (data-only) is injected with a client reference instead of building its own.
-_BROKER_CLIENT_DEFS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], bool], ...] = (
-    (
-        "paper",
-        ("ALPACA_PAPER_API_KEY", "ALPACA_API_KEY"),
-        ("ALPACA_PAPER_API_SECRET", "ALPACA_API_SECRET"),
-        True,
-    ),
-    ("paper1", ("ALPACA_PAPER1_API_KEY",), ("ALPACA_PAPER1_API_SECRET",), True),
-    ("paper2", ("ALPACA_PAPER2_API_KEY",), ("ALPACA_PAPER2_API_SECRET",), True),
-    ("prod", ("ALPACA_LIVE_API_KEY",), ("ALPACA_LIVE_API_SECRET",), False),
-)
 
 
 def _minute_key(now: object) -> object:
@@ -85,34 +68,6 @@ def _minute_key(now: object) -> object:
         return ts.floor("min")
     except Exception:
         return ts.replace(second=0, microsecond=0)
-
-
-def build_alpaca_clients(
-    logger: logging.Logger | None = None,
-) -> dict[str, TradingClient]:
-    """Build the broker ``clients`` ledger from configured env credentials.
-
-    One ``TradingClient`` per present key+secret pair in ``_BROKER_CLIENT_DEFS``;
-    an entry whose key or secret is absent is skipped. This is the single
-    auth ledger the venue owns; ``LiveExecutionClient`` and (for option-data
-    reads) ``AlpacaDataHandler`` hold a reference to it. The alpaca SDK import
-    is deferred so importing this module never pulls alpaca-py eagerly.
-    """
-    from alpaca.trading.client import TradingClient  # noqa: PLC0415
-
-    log = logger or _log
-    clients: dict[str, TradingClient] = {}
-    for name, key_envs, secret_envs, paper in _BROKER_CLIENT_DEFS:
-        key = next((os.getenv(k) for k in key_envs if os.getenv(k)), None)
-        secret = next((os.getenv(s) for s in secret_envs if os.getenv(s)), None)
-        if key and secret:
-            try:
-                clients[name] = TradingClient(
-                    api_key=key, secret_key=secret, paper=paper
-                )
-            except Exception as e:  # a bad credential must not kill boot
-                log.warning("Failed to init %s Client: %s", name, e)
-    return clients
 
 
 def _pos_value(pos: object, name: str, default: float) -> float:
@@ -255,13 +210,13 @@ class AlpacaCalendar(CalendarProtocol):
 
 
 class AlpacaVenue(BaseVenue):
-    """Live equity venue: auth + account access + session + execution.
+    """Live equity venue: account access + session + execution.
 
     Session = Alpaca calendar (with fallback); account = ``AlpacaAccount`` (real
     broker positions/cash -> ``reconstruct_portfolio``); execution =
     ``LiveExecutionClient`` bound to the venue's broker ``clients`` and
     strategies. ``id`` is the stable ``"alpaca"``. Market data is not a venue
-    concern: the trader attaches a handler to each strategy it serves.
+    concern: the host attaches a handler to each strategy it serves.
     """
 
     id = "alpaca"
@@ -269,7 +224,7 @@ class AlpacaVenue(BaseVenue):
     def __init__(
         self,
         *,
-        clients: dict[str, TradingClient] | None = None,
+        clients: dict[str, TradingClient] | None,
         strategies: list | None = None,
         account: object | None = None,
         calendar: CalendarProtocol | None = None,
@@ -277,7 +232,12 @@ class AlpacaVenue(BaseVenue):
         logger: logging.Logger | None = None,
     ) -> None:
         log = logger or logging.getLogger(f"{__name__}.{self.__class__.__name__}")
-        clients = clients if clients is not None else build_alpaca_clients(log)
+        if clients is None:
+            raise ValueError(
+                "AlpacaVenue requires an injected clients ledger: the venue is "
+                "constructed by its host with the broker clients it built from "
+                "the operator's credentials, and never reads credentials itself"
+            )
         strategies = strategies if strategies is not None else []
         super().__init__(
             calendar=calendar,
@@ -307,7 +267,7 @@ class AlpacaVenue(BaseVenue):
             )
         )
         # Account-read memoization: one broker read per tick (keyed by ``now``)
-        # shared by every strategy on this venue, guarded against the trader's
+        # shared by every strategy on this venue, guarded against a host's
         # concurrent dispatch threads.
         self._portfolio_lock = threading.Lock()
         self._portfolio_cache_ts: object | None = None
@@ -317,7 +277,7 @@ class AlpacaVenue(BaseVenue):
 
         Reads real positions/cash via ``account`` and rebuilds the portfolio,
         memoized per tick window keyed by ``now`` (one broker read per venue
-        per tick, shared across the venue's strategies). Both the trader and
+        per tick, shared across the venue's strategies). Both the host and
         the engine call this with the same per-tick ``now``; the lock keeps
         concurrent dispatch threads from double-reading or racing on
         ``account``. An absent ``now`` falls back to the wall clock, so direct

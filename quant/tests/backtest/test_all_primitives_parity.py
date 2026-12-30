@@ -12,9 +12,7 @@ while explicitly exercising every counted primitive:
   simulation-timeline session (open/closed answered only from the injected
   simulated ``now``) and its venue id threads into the fill accounting;
 * ``quant.portfolio`` — a ``Portfolio`` collects the simulated fills in each
-  path (fill-driven accounting, spec ``portfolio``);
-* ``quant.config`` — the strategy config is sourced from a ``FileConfigSource``
-  + ``ConfigSync`` (the zero-AWS runtime-config backend).
+  path (fill-driven accounting, spec ``portfolio``).
 
 Both paths must produce **matching decision sequences, fills, and portfolio
 metrics** (research ↔ backtest parity). The direct run's output is frozen to a
@@ -41,7 +39,6 @@ import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.backtester import Backtester
-from quant.config import ConfigSync, FileConfigSource
 from quant.instruments import EquityInstrument, equity_from_tickers, validate_instrument
 from quant.portfolio import Portfolio
 from quant.strategies.example_equity.config import ExampleEquityConfig
@@ -69,12 +66,13 @@ GOLDEN_FILE = (
 
 
 def source_equity_config(tmp_path) -> ExampleEquityConfig:
-    """Obtain the strategy config through a ``quant.config`` ``ConfigSource``.
+    """Read the strategy config from a local JSON file, the way a host does.
 
-    The zero-AWS ``FileConfigSource`` + ``ConfigSync`` backend polls a local
-    JSON file and yields the validated ``example_equity`` entry, which is then
-    bound into a typed ``ExampleEquityConfig`` — the same config both parity
-    drivers run on. The sourced config must equal the canonical defaults.
+    Qi ships no config backend: a host owns its configuration. This writes the
+    canonical ``example_equity`` knobs to a file, reads them back with ``json``,
+    and binds the payload into a typed ``ExampleEquityConfig`` — the same
+    config both parity drivers run on. The file-sourced config must equal the
+    canonical defaults.
     """
     canonical = make_example_config()
     entry: dict = {"name": "example_equity"}
@@ -89,15 +87,12 @@ def source_equity_config(tmp_path) -> ExampleEquityConfig:
     config_file.write_text(
         json.dumps({"strategies": [entry]}, default=str), encoding="utf-8"
     )
-    adopted = ConfigSync(FileConfigSource(config_file)).poll()
-    assert adopted is not None and adopted["strategies"], (
-        "a valid config payload must be adopted"
-    )
-    sourced = adopted["strategies"][0]
-    sourced = {k: v for k, v in sourced.items() if k != "name"}
+    payload = json.loads(config_file.read_text(encoding="utf-8"))
+    assert payload.get("strategies"), "a valid config payload must be present"
+    sourced = {k: v for k, v in payload["strategies"][0].items() if k != "name"}
     from_config = ExampleEquityConfig(**sourced)
     assert from_config == canonical, (
-        "config sourced through quant.config must equal the canonical config"
+        "the file-sourced config must equal the canonical config"
     )
     return from_config
 
@@ -305,8 +300,8 @@ def portfolio_snapshot(pf: Portfolio) -> dict:
 # ── the tests ────────────────────────────────────────────────────────────────
 
 
-def test_all_four_primitives_compose(tmp_path) -> None:
-    """Instruments + venue + portfolio + config all construct and interoperate."""
+def test_all_primitives_compose(tmp_path) -> None:
+    """Instruments + venue + portfolio all construct and interoperate."""
     cfg = source_equity_config(tmp_path)
     strategy = ExampleEquityStrategy(cfg)
     instrument = build_instrument()
@@ -329,7 +324,7 @@ def test_all_four_primitives_compose(tmp_path) -> None:
 def test_strategy_run_matches_backtester(tmp_path) -> None:
     """The direct strategy run and the Backtester driver agree.
 
-    Same deterministic data, same primitives (``quant.config``-sourced config,
+    Same deterministic data, same primitives (a file-sourced config,
     ``BacktestVenue`` id, a ``Portfolio`` each). Decision sequences, fills
     (portfolio snapshot) and portfolio metrics must all match (parity).
     """

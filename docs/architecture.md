@@ -36,7 +36,7 @@ strategy ──▶ StrategyBase.run(venue)
   (`self.bars`, …) and calls `get_data(instrument, kind, cadence, start, end)`
   in `fetch`. A host supplies them at construction — the backtester builds the
   run's per-role replay handlers and constructs the strategy through
-  `strategy_build`; the live trader builds one handler per data role and its
+  `strategy_build`; a live host builds one handler per data role and its
   loader constructs each strategy through the builder the registry declares.
   Backtest and live therefore run the
   same read signature over the same canonical bar frame.
@@ -80,9 +80,8 @@ test, not taste:
 | 3 | position | `quant.portfolio` | yes |
 | 4 | instrument | `quant.instruments` | yes (ontology root) |
 | 5 | observability | `quant.observability` | no (universal) |
-| 6 | config | `quant.config` | no (universal) |
-| 7 | data | `quant.data` (concrete handlers) | no (universal) |
-| 8 | engine | `quant.core.strategy` | yes |
+| 6 | data | `quant.data` (concrete handlers) | no (universal) |
+| 7 | engine | `quant.core.strategy` | yes |
 
 **Replaceable** (guarded by conformance): venue, data handler, execution client,
 instrument. **Pinned**: the decision sequence (`StrategyBase.run`) and
@@ -99,8 +98,7 @@ deliberately **not** a primitive.
 | Data handlers + live stream/in-memory store + cache | `quant/src/quant/data/` |
 | Backtest driver, fill simulation, metrics | `quant/src/quant/backtest/` |
 | Strategy registry / entry points + reference strategy | `quant/src/quant/strategies/` |
-| Trader loop, executors, monitor, config, session | `quant/src/quant/live/` |
-| Runtime-config backends | `quant/src/quant/config/` |
+| Monitor (spans + emit) | `quant/src/quant/live/monitor/` |
 | Portfolio / position state machines | `quant/src/quant/portfolio/` |
 | Venue (broker + session unit) | `quant/src/quant/venue/` |
 | Instrument ontology | `quant/src/quant/instruments/` |
@@ -108,13 +106,11 @@ deliberately **not** a primitive.
 
 ## 5. Concurrency / live shape
 
-- The trader's supervisor polls a **passive, version-checked config** every
-  loop cycle (`ConfigSync`); applied changes rebalance the strategy book,
-  no restarts (spec `runtime-config`). Each strategy runs in its own worker
-  thread (`asyncio.run(strategy.run(venue, stop=...))`).
-- Config backends are **local-first** (file / env) — zero AWS by default — with
-  SSM as an opt-in prod backend (`quant[ssm]`), resolved lazily so
-  `import quant.config` never imports boto3.
+- Qi ships no live runtime: a host owns the process. It builds the broker
+  clients, constructs the venue and the strategy's data handler, wires
+  telemetry, polls whatever configuration it owns, and calls
+  `asyncio.run(strategy.run(venue, stop=...))` — one loop per strategy, no
+  shared engine tick (`examples/live_host.py` is the recipe).
 - Live state is the broker account, read through the venue — there is no
   `trader_state.json` snapshot file.
 

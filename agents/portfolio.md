@@ -31,9 +31,10 @@ construction — no forks.
 4. **Accounts settle.** When a position closes, realized PnL is recorded on the
    position and the portfolio folds the proceeds into its cash ledger:
    `equity - starting_equity == realized + unrealized`.
-5. **Live state is recoverable.** The trader persists a portfolio snapshot
-   (open + settled positions and account state) in `trader_state.json` and
-   restores it on restart via `Portfolio.from_snapshot` — no manual re-derivation.
+5. **Live state is recoverable.** Live positions are rebuilt from the broker
+   account by the venue's account access, not from a local snapshot: a host that
+   wants a portable record writes one itself with `portfolio.to_snapshot()` and
+   reads it back with `Portfolio.from_snapshot()`.
 
 ## Where it lives
 
@@ -49,10 +50,10 @@ construction — no forks.
   the backtest venue's execution client (`quant/venue/backtest.py`) streams
   simulated fills into the optional portfolio.
 - **Live**: the live venue's execution client
-  (`quant/venue/live.py` `LiveExecutionClient`, wired with `portfolio=`)
-  emits fills from venue entry/exit execution; `UnifiedTrader` owns a
-  `Portfolio(name="live")` and persists/restores its snapshot with the trader
-  state.
+  (`quant/venue/live.py` `LiveExecutionClient`) emits fills from venue
+  entry/exit execution; the venue derives its `Portfolio` from the broker
+  account, which is the live source of truth. The host keeps no separate live
+  portfolio and no snapshot file.
 
 ## Quickstart — the position lifecycle
 
@@ -94,8 +95,9 @@ mean the same thing in research, backtest, and live.
   `Portfolio` per strategy, then read `portfolio.metrics(prices)` — a single
   combined view plus a `per_strategy` breakdown.
 - **Snapshot/recovery**: `portfolio.to_snapshot()` / `Portfolio.from_snapshot()`
-  are the persistence seam; the live trader already calls them around
-  `trader_state.json`.
+  are the persistence seam a host calls itself if it wants to keep one; the
+  live path needs no snapshot because the broker account is the source of
+  truth.
 - **Composite add-on data**: a venue attaches composition (a multi-leg
   breakdown, a net price, unit attribution) via `Fill.addon_data` /
   `Position.addon_data`; the ledger never reads it — portfolio math is

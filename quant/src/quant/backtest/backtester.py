@@ -14,8 +14,8 @@ Architecture (strategy-driven):
      ``asyncio.run(strategy.run(venue))`` consumes
      the strategy's ``fetch`` serially, dispatches each frame through the
      author body ``decide``, and submits typed orders to the backtest venue's
-     execution client (the fill seam) — the exact same code path the live
-     trader runs.
+     execution client (the fill seam) — the exact same code path a live
+     host runs.
   3. **Fill simulation** — ``BacktestExecutionClient.submit`` prices fills in
      tradable space, end-of-run ``force_close_remaining`` closes stragglers,
      and the run ledger (positions, trade log, running equity) feeds
@@ -130,7 +130,7 @@ class Backtester(BaseBacktester):
         # bar-reading strategy has to be built inside ``_simulate``.
         self._strategy_build = strategy_build
         # One replay handler per data role this run can serve. The run injects
-        # them by name, exactly as the live trader injects its broker-backed
+        # them by name, exactly as a live host injects its broker-backed
         # handlers, so the same strategy reads the same roles in both
         # environments. Defaults to the single bars role the driver has always
         # served.
@@ -256,9 +256,9 @@ class Backtester(BaseBacktester):
     def _simulate(self) -> None:
         """Seed the venue and run the strategy once — full live parity.
 
-        The strategy's own ``run`` executes identically here and in
-        ``trader.py``; the backtest venue's execution client is the fill seam
-        it submits to, and owns the end-of-run forced-close.
+        The strategy's own ``run`` executes identically here and live; the
+        backtest venue's execution client is the fill seam it submits to, and
+        owns the end-of-run forced-close.
         """
         # One replay handler per named role, each loading lazily from its own
         # source: first read pulls a series once, later reads serve the resident

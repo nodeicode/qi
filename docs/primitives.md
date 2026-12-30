@@ -1,6 +1,6 @@
 # Primitives — the counted index
 
-Qi exposes a **closed, counted set of 8 primitives**. It is an editorial
+Qi exposes a **closed, counted set of 7 primitives**. It is an editorial
 reduction, not a vocabulary: membership is derived by test, not taste, and
 numbering is for counting/indexing, never ranking.
 
@@ -10,7 +10,7 @@ numbering is for counting/indexing, never ranking.
   (engine decisions, position, portfolio, instrument, venue identity,
   adjusted-bar / interval semantics);
 - **universal-seam** — every strategy touches this regardless of venue/asset
-  (data, execution, config, observability).
+  (data, execution, observability).
 
 **Tier** (replaceability — decided by how Qi is used):
 
@@ -19,7 +19,7 @@ numbering is for counting/indexing, never ranking.
 - **port** — replaceable behind conformance: venue, data handler, executor,
   instrument type.
 
-## The closed 8
+## The closed 7
 
 | # | Primitive | Home | Derivation | Tier |
 |---|---|---|---|---|
@@ -28,16 +28,15 @@ numbering is for counting/indexing, never ranking.
 | 3 | position | `quant.portfolio` | parity-load-bearing | pinned |
 | 4 | instrument | `quant.instruments` | parity-load-bearing | port (type) / pinned (ontology root) |
 | 5 | observability | `quant.observability` | universal-seam | port (emitter) / pinned (span-key set) |
-| 6 | config | `quant.config` | universal-seam | port |
-| 7 | data | `quant.data` (concrete handlers) | universal-seam | port |
-| 8 | engine | `quant.core.strategy` | parity-load-bearing | pinned |
+| 6 | data | `quant.data` (concrete handlers) | universal-seam | port |
+| 7 | engine | `quant.core.strategy` | parity-load-bearing | pinned |
 
 ## What is deliberately NOT a primitive
 
 Anything narrow, non-universal, or alpha-specific: caches, clocks, message
 buses, risk engines, and the strategy itself are implementation details or
 alpha-owned, not primitives. A composed convenience (a universe, a rotation, a
-hedge shape) is a **concept**, not a 9th primitive — see `docs/concepts/`.
+hedge shape) is a **concept**, not an 8th primitive — see `docs/concepts/`.
 
 ## Why it matters
 

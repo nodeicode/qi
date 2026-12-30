@@ -2,10 +2,10 @@
 
 The v1 observability surface is deliberately small: **named span timing** (one
 primitive that keeps *age* — bar staleness — perpendicular to *duration* —
-loop/decision time) and an **emit interface**. Producers (the engine, the live
-trader) share the exact same closed set of span keys with the monitor
+loop/decision time) and an **emit interface**. Producers (the engine, a live
+host) share the exact same closed set of span keys with the monitor
 consumer, so a producer can never invent an off-registry span string at call
-time. The live trader wires those rows to a built-in OpenTelemetry consumer
+time. A live host wires those rows to a built-in OpenTelemetry consumer
 (`quant.live.monitor.emit`, extra `quant[otel]`) so a live run is observable
 end to end by default. Shadow signals, reconciliation, sidecars, and dashboards
 are extended functionality developers build *on top of* these primitives —

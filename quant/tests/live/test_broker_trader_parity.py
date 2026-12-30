@@ -1,19 +1,22 @@
-"""Foundational parity: the broker-backed ``UnifiedTrader`` is deterministic.
+"""Foundational parity: a live run against a broker is deterministic.
 
-Proves the FULL live trader (the real ``UnifiedTrader`` constructed as in prod,
-but with a **mocked Alpaca broker** — no keys, no network) walks the shared
-decision pipeline deterministically: the same inputs yield the same decision
-sequence, the same broker orders, and the same Portfolio state, every run.
+Proves the full live path — a venue wired to a **mocked Alpaca broker** (no
+keys, no network) with the strategy run by a small in-test host exactly as a
+deployment host runs it — walks the shared decision pipeline
+deterministically: the same inputs yield the same decision sequence, the same
+broker orders, and the same Portfolio state, every run.
 
 This is the live-side half of the Qi parity guarantee: the capstone
 ``test_all_primitives_parity`` proves the live *venue* path matches the backtest
-golden; this test pins the *broker-backed trader object* itself as a
-deterministic, repeatable surface on every change/commit (`uv run test` → CI).
+golden; this test pins the broker-backed live run itself as a deterministic,
+repeatable surface on every change/commit (`uv run test` → CI).
 
 The mocked broker exposes the identical ``TradingClient`` surface prod uses
 (``get_account`` / ``submit_order`` / ``get_order_by_id``) and returns
 deterministic fills, so the decision → order → fill → Portfolio → live book
-loop is fully exercised offline.
+loop is fully exercised offline. Qi ships no supervisor: the host below is the
+recipe — build clients, build the venue and the strategy's handler, then
+``asyncio.run(strategy.run(venue))``.
 """
 
 from __future__ import annotations
@@ -24,13 +27,12 @@ import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
-from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
 from quant.strategies.sizing import size_equity_lot
@@ -102,7 +104,7 @@ class _Strat(StrategyBase):
     def __init__(self, *, bars: Any = None) -> None:
         self.config = _Cfg()
         self.instruments = list(self.config.instruments)
-        # The bar handler the trader injects at construction — this strategy's
+        # The bar handler the host injects at construction — this strategy's
         # own attribute; the base class carries no data slot.
         self.bars: Any = bars
         self.env = "paper"
@@ -214,31 +216,27 @@ def _bars(now: datetime.datetime) -> pd.DataFrame:
     )
 
 
-def _build_broker_trader():
-    """Build a broker-backed ``UnifiedTrader`` against a fresh mocked broker.
+def _run_host():
+    """Run the strategy through a live venue against a fresh mocked broker.
 
-    Strategy loading is stubbed so the trader constructs as in production (no
-    network/credentials); the strategy arrives composed with its deterministic
-    bar handler, exactly as the real loader composes it. The ``alpaca`` venue
-    is then re-wired to the mocked broker account (venue-owned auth + account
-    access); the venue serves no data.
+    The host owns every seam a deployment host owns: it builds the broker
+    clients ledger (here a double), constructs the venue with it, constructs
+    the strategy with its bar handler, and runs the strategy's own pipeline —
+    ``asyncio.run(strategy.run(venue))``. Qi supervises nothing.
     """
     broker = _Broker()
     mock_dh = MagicMock()
     strategy = _Strat(bars=mock_dh)
+    now = _FIXED_NOW
+    df = _bars(now)
+    mock_dh.get_historical_data.return_value = df
+    mock_dh.get_data.return_value = df
 
-    with (
-        patch("quant.live.trader.load_strategies", return_value=[strategy]),
-        patch("quant.live.trader.AlpacaDataHandler", return_value=MagicMock()),
-    ):
-        trader = UnifiedTrader()
-
-    # Rewire the alpaca venue: broker-backed clients + account access (broker
-    # positions/cash). The venue serves no data.
+    clients = {"paper": broker}
     venue = AlpacaVenue(
-        clients={"paper": broker},
+        clients=clients,
         strategies=[strategy],
-        account=AlpacaAccount({"paper": broker}),
+        account=AlpacaAccount(clients),
     )
     venue.execution_client = _SeamExecutionClient(broker)
     # The mocked-broker test drives the decision pipeline at a fixed 09:30
@@ -246,32 +244,21 @@ def _build_broker_trader():
     # orders are not gated (the default-hours gate is exercised elsewhere).
     venue.allows_entry_at = lambda now: True  # type: ignore[method-assign]
     venue.is_open_at = lambda now: True  # type: ignore[method-assign]
-    trader.venues = {"alpaca": venue}
-    trader.venue_for = {strategy.name: venue}
-    trader._strategies_by_venue = {"alpaca": [strategy]}
 
-    def service_data(now):
-        df = _bars(now)
-        mock_dh.get_historical_data.return_value = df
-        mock_dh.get_data.return_value = df
-
-    return trader, strategy, broker, service_data
+    records = asyncio.run(strategy.run(venue))
+    return records, venue, broker
 
 
-# A fixed start so two determinism runs seed the *identical* trader clock
-# (wall clock would make the transcript timestamps drift run-to-run).
+# A fixed start so two determinism runs see the *identical* bar grid (a wall
+# clock would make the frame timestamps drift run-to-run).
 _FIXED_NOW = datetime.datetime(2024, 1, 2, 9, 30)
 
 
 def _run_once() -> tuple[dict, int, list[dict]]:
-    """Drive the broker-backed trader's strategy run; return a stable
-    serialization of its decision records + broker orders + portfolio state.
-    The account is the venue-derived portfolio torn from broker state."""
-    trader, strategy, broker, service_data = _build_broker_trader()
-    service_data(_FIXED_NOW)
-    venue = trader.venue_for[strategy.name]
-    records = asyncio.run(strategy.run(venue))
-
+    """Drive one broker-backed live run; return a stable serialization of its
+    decision records + broker orders + portfolio state. The account is the
+    venue-derived portfolio torn from broker state."""
+    records, venue, broker = _run_host()
     transcript = [
         {
             "now": t["now"],
@@ -281,7 +268,7 @@ def _run_once() -> tuple[dict, int, list[dict]]:
         }
         for t in records
     ]
-    pf = trader.venues["alpaca"].portfolio
+    pf = venue.portfolio
     state = {
         "transcript": transcript,
         "broker_submits": broker.submit_count,
@@ -291,10 +278,10 @@ def _run_once() -> tuple[dict, int, list[dict]]:
     return state, broker.submit_count, transcript
 
 
-def test_broker_backed_trader_executes_and_updates_portfolio():
+def test_broker_backed_live_run_executes_and_updates_portfolio():
     """The mocked broker is exercised and fills feed the Portfolio/live book."""
     state, submits, _ = _run_once()
-    assert submits >= 1, "the broker-backed trader must submit at least one order"
+    assert submits >= 1, "the broker-backed live run must submit at least one order"
     assert any(d["decisions"] for d in state["transcript"]), "it must decide"
     # The deterministic BUY entry opens a position (nothing closes in 2 ticks),
     # so the live position book must mirror the just-entered fill.
@@ -302,7 +289,7 @@ def test_broker_backed_trader_executes_and_updates_portfolio():
     assert state["open_positions"], "the live position book must mirror the Portfolio"
 
 
-def test_broker_backed_trader_is_deterministic_across_runs():
+def test_broker_backed_live_run_is_deterministic_across_runs():
     """Two identically-seeded broker-backed runs produce byte-identical output.
 
     This is the foundational parity property: same inputs → same decisions,
@@ -310,4 +297,4 @@ def test_broker_backed_trader_is_deterministic_across_runs():
     """
     a, _a_sub, _a_tr = _run_once()
     b, _b_sub, _b_tr = _run_once()
-    assert a == b, "broker-backed UnifiedTrader must be deterministic"
+    assert a == b, "a broker-backed live run must be deterministic"

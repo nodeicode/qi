@@ -12,8 +12,8 @@ so it cannot silently rot as the codebase grows.
 ### Requirement: Live layer imports only public quant surfaces
 
 The live layer (`python/`) MUST import `quant` only through public homes
-(`quant.utils.*` for shared helpers, `quant.venue.base` / `quant.config.base`
-for protocol types, and `quant.core.strategy` / `quant.core` for `StrategyBase`
+(`quant.utils.*` for shared helpers, `quant.venue.base` for protocol types,
+and `quant.core.strategy` / `quant.core` for `StrategyBase`
 — the one strategy base) and MUST NOT import `quant.backtest`, `quant.strategies`,
 `quant.core._utils`, `quant.data._times`, or any other `quant/*/_*.py` private
 module. The `python/` lint configuration MUST ban these modules at the AST
@@ -29,8 +29,7 @@ the deleted `TradingEngine` is absent from the boundary.
 #### Scenario: Private alpha stays out of the order path
 - **WHEN** an executor imports `quant.strategies.example_equity.utils` to snap IC strikes
 - **THEN** the import fails lint with the `quant.strategies` ban message, and the
-  only permitted strategy import in `python/` is the single dynamic-load line in
-  `quant/live/strategy_loader.py` (with the inline `# layering-ok`)
+  no module outside `src/quant/strategies/**` may import it
 
 #### Scenario: New private module must be adopted by the bans
 - **WHEN** a developer adds a new `quant/*/_*.py` module and the live layer imports it
@@ -63,7 +62,7 @@ imports from `quant/core/`); the dependency edge runs strictly
 
 Every shared protocol type MUST be defined once, in the module that owns the
 seam it describes: `Venue`, `CalendarProtocol` and `ExecutionClientProtocol` in
-`quant/venue/base.py`; `ConfigSource` in `quant/config/base.py`. There is no
+`quant/venue/base.py`. There is no
 `quant.core.protocols` re-export module — a type is imported from the module
 that defines it, so a second copy of a contract cannot exist. Data access has
 no protocol at all: a handler is a concrete object whose `get_data(instrument,
@@ -71,7 +70,7 @@ kind, cadence, start, end)` a strategy calls directly. The deleted engine-era
 types (`TradingEngine`, `StrategyProtocol`, `ExecutorProtocol`) have no home.
 
 #### Scenario: Live layer imports a protocol type
-- **WHEN** `python/trader.py` imports a venue protocol
+- **WHEN** a live host script imports a venue protocol
 - **THEN** the import names the defining module (`quant.venue.base`), and any
   `from quant.core.protocols import ...` fails because that module does not
   exist
@@ -112,7 +111,7 @@ from it; protocol types are imported from the module that defines them.
   `quant.core.engine`
 - **THEN** the import fails — the engine module was deleted — and the type is
   imported from its defining module (`quant.utils.positions` /
-  `quant.venue.base` / `quant.config.base`)
+  `quant.venue.base`)
 
 ### Requirement: quant.core._utils stays private to core
 

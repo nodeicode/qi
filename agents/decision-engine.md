@@ -108,9 +108,9 @@ through `strategy_build`, and runs one
 simulates fills into the shared `Portfolio`. See `docs/quickstart.md` for the
 runnable offline example and `agents/strategy-sdk.md` for the authoring surface.
 
-The same `StrategyBase.run` drives the live trader (`quant.live.UnifiedTrader`),
-which spawns one `asyncio.run(strategy.run(venue, stop=...))` per strategy in
-its own worker thread; only the venue differs.
+The same `StrategyBase.run` drives a live strategy: the host that runs it
+calls `asyncio.run(strategy.run(venue, stop=...))` in a loop it controls, one
+run per strategy; only the venue differs.
 
 ## Extension points
 

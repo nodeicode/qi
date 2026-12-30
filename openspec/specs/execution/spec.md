@@ -24,7 +24,7 @@ THEN the round-tripped order equals the original, and the venue/portfolio seams 
 
 ### Requirement: Venue resolved from the strategy declaration
 
-The driver (backtester on the backtest root; trader on the live root) MUST
+The driver (the backtester on the backtest root; the host on the live root) MUST
 resolve `config.venue` (a registered venue id) to a `Venue` instance wired
 with its `execution_client` (`quant/venue/base.py` +
 `quant/venue/_registry.py`), and hand it to `StrategyBase.run(venue)`. The
@@ -43,7 +43,7 @@ construction loudly.
 
 #### Scenario: Live resolves the registered live venue
 - **GIVEN** a strategy declaring a registered live venue id
-- **WHEN** the trader constructs the run
+- **WHEN** the host constructs the run
 - **THEN** it resolves that venue's execution client (broker-bound, gated) and
   drives `StrategyBase.run` with the venue
 
@@ -106,7 +106,7 @@ open positions.
 ### Requirement: Live orders through venue-bound clients
 
 The live path MUST reshape `LiveExecutor`/`UnifiedExecutor`
-(`quant/live/executors/*`) and the `trader.py` loop into the live venue's
+(`quant/live/executors/*`) and any supervision loop into the live venue's
 execution client: order submission is gated (venue session state + strategy
 gates), fills and partial fills are tracked into the position schema, and
 failures surface as errors rather than silent no-ops. No strategy talks to a
