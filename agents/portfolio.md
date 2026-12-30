@@ -100,4 +100,4 @@ mean the same thing in research, backtest, and live.
   breakdown, a net price, unit attribution) via `Fill.addon_data` /
   `Position.addon_data`; the ledger never reads it — portfolio math is
   bit-identical with or without it, and it round-trips verbatim through
-  snapshot/recovery and `PositionDict`.
+  snapshot/recovery.

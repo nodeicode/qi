@@ -4,7 +4,6 @@ Covers the pure primitives (no AWS / no engine):
   - Position state machine: opened -> adjusting -> closed, fills-only mutation
   - Fill accounting: weighted average price, cost basis, realized PnL, flips
   - Per-(venue, symbol) keying: distinct positions across venues
-  - Legacy PositionDict schema round-trip (to/from_position_dict)
   - Portfolio aggregation: cash/equity, realized + unrealized PnL, settled close
   - Per-strategy + combined metrics (spec combined scenario)
   - Snapshot persistence / restart recovery (spec persistence scenario)
@@ -16,7 +15,6 @@ import pandas as pd
 import pytest
 
 from quant.instruments.base import AssetClass, Instrument, InstrumentClass
-from quant.instruments.future import FutureInstrument
 from quant.portfolio import Fill, Portfolio, Position, PositionState, Side
 
 
@@ -190,55 +188,6 @@ class TestRecoveryRoundTrip:
         assert recovered._extras == pos._extras
         assert recovered.addon_data == _ADDON_PAYLOAD
 
-    def test_position_dict_round_trip_reconstructs_equal_position(self) -> None:
-        pos = self._built_position()
-        restored = Position.from_position_dict(pos.to_position_dict())
-
-        assert restored == pos
-        assert restored.order_ids == ["o1", "o2", "o3"]  # full history, not truncated
-        assert restored._extras == pos._extras
-        assert restored.addon_data == _ADDON_PAYLOAD
-
-    def test_position_dict_round_trip_preserves_futures_asset_type(self) -> None:
-        """A futures position stays FUTURE through the legacy dict round-trip.
-
-        The dict carries ``AssetType`` as a flat field; recovery now rebuilds the
-        typed instrument from it, so a second emission does not degrade a futures
-        position back to the EQUITY default.
-        """
-        fut = FutureInstrument(symbol="ES", venue="paper")
-        pos = Position(
-            Fill(
-                venue="paper",
-                symbol="ES",
-                side=Side.BUY,
-                qty=2,
-                price=5000.0,
-                strategy="es",
-                instrument=fut,
-            )
-        )
-
-        d = pos.to_position_dict()
-        assert d["AssetType"] == AssetClass.FUTURE.value
-        restored = Position.from_position_dict(d)
-
-        assert restored.to_position_dict()["AssetType"] == AssetClass.FUTURE.value
-
-    def test_legacy_singleton_order_id_still_restores(self) -> None:
-        """A legacy one-element ``OrderId`` record keeps its fallback path."""
-        restored = Position.from_position_dict(
-            {
-                "Venue": "paper",
-                "Ticker": "SPY",
-                "Direction": 1,
-                "Qty": 10,
-                "EntryPrice": 100.0,
-                "OrderId": "legacy-1",
-            }
-        )
-        assert restored.order_ids == ["legacy-1"]
-
     def test_snapshot_entry_time_parses_back_from_string(self) -> None:
         """JSON persistence (which stringifies timestamps) still recovers equal."""
         import json
@@ -270,28 +219,7 @@ class TestRecoveryRoundTrip:
         assert a.symbol == b.symbol == "SPY"
 
 
-class TestPositionDictCompatibility:
-    def test_to_position_dict_carries_legacy_fields(self) -> None:
-        pos = Position(_fill(price=100.0, qty=10, strategy="mom"), signal="BUY")
-        d = pos.to_position_dict()
-        assert d["Ticker"] == "SPY"
-        assert d["Direction"] == 1
-        assert d["Qty"] == 10
-        assert d["EntryPrice"] == 100.0
-        assert d["Venue"] == "paper"
-        assert d["_signed_qty"] == 10
-        assert d["_state"] == "opened"
-
-    def test_to_and_from_position_dict_roundtrip(self) -> None:
-        pos = Position(_fill(price=100.0, qty=10))
-        pos.apply(_fill(price=120.0, qty=10))  # qty 20 avg 110
-        pos.apply(_fill(side=Side.SELL, price=130.0, qty=5))  # realized 100
-        restored = Position.from_position_dict(pos.to_position_dict())
-        assert restored.signed_qty == pos.signed_qty
-        assert restored.avg_price == pytest.approx(pos.avg_price)
-        assert restored.realized_pnl == pytest.approx(pos.realized_pnl)
-        assert restored.state is pos.state
-
+class TestTypedInstrumentKeying:
     def test_keyed_by_typed_instrument(self) -> None:
         inst = Instrument(
             symbol="SPY",
@@ -333,13 +261,6 @@ class TestAddonDataChannel:
     def test_position_inherits_opening_fill_addon_data(self) -> None:
         pos = Position(self._fill(addon_data=_ADDON_PAYLOAD))
         assert pos.addon_data == _ADDON_PAYLOAD
-
-    def test_addon_data_round_trips_through_position_dict(self) -> None:
-        pos = Position(self._fill(addon_data=_ADDON_PAYLOAD))
-        restored = Position.from_position_dict(pos.to_position_dict())
-        assert restored.addon_data == _ADDON_PAYLOAD
-        # Carried as its own key, not folded into the free-form extras.
-        assert "addon_data" in pos.to_position_dict()
 
     def test_addon_data_round_trips_through_snapshot_recovery(self) -> None:
         pos = Position(self._fill(addon_data=_ADDON_PAYLOAD))
