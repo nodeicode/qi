@@ -95,7 +95,10 @@ def broker_fill_resolver(
             return default
 
     qty = _num("qty", order.quantity) or order.quantity
-    filled = _num("filled_qty", order.quantity) or order.quantity
+    # A missing ``filled_qty`` means nothing has filled yet, never a full fill: a
+    # broker that has only accepted the order omits it, and the old default made
+    # an accepted order look completely filled.
+    filled = _num("filled_qty", 0.0) or 0.0
     avg = _num("filled_avg_price", None)
     return FillReport(
         order_id,

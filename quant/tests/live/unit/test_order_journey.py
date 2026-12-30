@@ -143,3 +143,31 @@ def test_a_filled_order_past_the_poll_is_not_left_open() -> None:
     assert fill is not None
     assert client.order_state("ord-1") is OrderState.FILLED
     assert client.open_orders() == []
+
+
+def test_an_accepted_order_is_not_a_full_fill() -> None:
+    """A broker that omits ``filled_qty`` has filled nothing yet.
+
+    The old default substituted the requested quantity, so an accepted order read
+    as completely filled and the client booked a position the broker did not hold.
+    """
+    from quant.venue.live import broker_fill_resolver
+
+    class _Broker:
+        def get_order_by_id(self, order_id):
+            return {"status": "accepted", "qty": "1", "filled_avg_price": None}
+
+    report = broker_fill_resolver("ord-1", _order(), _Broker())
+
+    assert report.status.upper() == "ACCEPTED"
+    assert report.filled_qty == 0.0
+
+
+def test_a_reported_zero_fill_stays_zero() -> None:
+    from quant.venue.live import broker_fill_resolver
+
+    class _Broker:
+        def get_order_by_id(self, order_id):
+            return {"status": "new", "qty": "1", "filled_qty": "0"}
+
+    assert broker_fill_resolver("ord-1", _order(), _Broker()).filled_qty == 0.0

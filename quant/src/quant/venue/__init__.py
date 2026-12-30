@@ -27,7 +27,13 @@ from quant.venue.base import (
     Venue,
     to_utc_naive,
 )
-from quant.venue.live import FillReport, LiveExecutionClient
+from quant.venue.live import (
+    FillReport,
+    LiveExecutionClient,
+    OrderJourney,
+    OrderState,
+    OrderUpdate,
+)
 
 __all__ = [
     "DEFAULT_CLOSE",
@@ -41,6 +47,9 @@ __all__ = [
     "ExecutionClientProtocol",
     "FillReport",
     "LiveExecutionClient",
+    "OrderJourney",
+    "OrderState",
+    "OrderUpdate",
     "SessionDay",
     "Venue",
     "register_venue",
