@@ -1,14 +1,21 @@
-# Alpaca-py imports
+"""The live data handler: Alpaca REST reads behind a persistent cache.
+
+Databento is an optional second provider: its SDK is an extra
+(``quant[databento]``) imported only when a handler is built with
+``provider="databento"``, so importing this module never requires it.
+Credentials and configuration come from the host process environment; this
+module reads no ``.env`` file of its own, so importing the library never
+depends on the checkout it happens to live in.
+"""
+
 import logging
 import os
 import threading
 import time
 import warnings
 from collections import deque
-from pathlib import Path
 from typing import ClassVar
 
-import databento as db
 import pandas as pd
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDataClient
@@ -17,7 +24,6 @@ from alpaca.data.requests import (
 )
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
-from dotenv import load_dotenv
 
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
 from quant.utils.time import (
@@ -62,15 +68,6 @@ class HistoricalDataCoverageError(RuntimeError):
 class HistoricalDataFetchError(HistoricalDataCoverageError):
     """Raised when a provider failure would otherwise yield partial data."""
 
-
-# Load environment variables from a .env at the repository root (four levels
-# up from this module: quant/src/quant/data → qi/). Gitignored; credentials
-# otherwise arrive via the process environment (e.g. a systemd EnvironmentFile
-# or an injected secret). No warning at import — an absent .env is the normal
-# case and env-set credentials still work.
-_dotenv_path = Path(__file__).resolve().parents[4] / ".env"
-if _dotenv_path.exists():
-    load_dotenv(dotenv_path=_dotenv_path)
 
 # =============================================================================
 # Alpaca Data Handler
@@ -124,6 +121,10 @@ class AlpacaDataHandler:
                 )
                 self.provider = "alpaca"
             else:
+                # The Databento SDK is an optional extra (quant[databento]):
+                # importing it here keeps an Alpaca-only install working.
+                import databento as db  # noqa: PLC0415 - optional provider SDK
+
                 self.databento_client = db.Historical(key=api_key)
 
         self.stock_client = StockHistoricalDataClient(
