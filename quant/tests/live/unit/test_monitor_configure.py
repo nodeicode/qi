@@ -15,10 +15,10 @@ from typing import Any
 
 import pytest
 
-import quant.live.monitor as monitor_mod
-import quant.live.monitor.emit as emit_lane
-import quant.live.monitor.logs as logs_lane
-from quant.live.monitor import configure_telemetry
+import quant.monitor as monitor_mod
+import quant.monitor.emit as emit_lane
+import quant.monitor.logs as logs_lane
+from quant.monitor import configure_telemetry
 
 _BASE = "http://127.0.0.1:4318"
 

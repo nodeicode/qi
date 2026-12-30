@@ -1,15 +1,18 @@
-"""Async trading monitor — the OpenTelemetry-backed emit hot path.
+"""Telemetry lane — the OpenTelemetry-backed emit hot path.
 
-``quant.live.monitor.emit`` records ``Span`` rows as OpenTelemetry histograms
-and spans, and ``quant.live.monitor.logs`` ships structured records (a
+``quant.monitor.emit`` records ``Span`` rows as OpenTelemetry histograms
+and spans, and ``quant.monitor.logs`` ships structured records (a
 strategy's per-frame ``decision`` rows) plus bridged stdlib log lines as
-OpenTelemetry log records — both on the ``quant[otel]`` extra, no-ops when
-that extra is absent. Derived monitors (drift, reconciliation, dashboards)
-build on top of the rows they export. Import from submodules to avoid
-shadowing the modules' names (a documented re-export):
+OpenTelemetry log records. The OpenTelemetry API and SDK are base
+dependencies, so both lanes are present in every install; only network
+*export* is optional (the ``quant[otel]`` extra's OTLP HTTP exporter), and an
+install stripped of the SDK leaves every lane a no-op. Derived monitors
+(drift, reconciliation, dashboards) build on top of the rows they export.
+Import from submodules to avoid shadowing the modules' names (a documented
+re-export):
 
-    from quant.live.monitor.emit import emit
-    from quant.live.monitor.logs import install, emit as emit_log
+    from quant.monitor.emit import emit
+    from quant.monitor.logs import install, emit as emit_log
 
 One call configures all three signals — :func:`configure_telemetry`. It
 resolves the exporter **once**, builds **one** ``Resource`` and hands it to
@@ -244,12 +247,13 @@ def configure_telemetry(
     running) when that lane is live.
 
     Returns the emit callable, or ``None`` when no signal is enabled or the
-    ``quant[otel]`` extra is absent — callers already treat ``None`` as "no
-    telemetry". Calling it again replaces the previous configuration, shutting
-    the old providers (and their export threads) down first.
+    OpenTelemetry SDK cannot be imported — callers already treat ``None`` as
+    "no telemetry", so an emit hook that is off costs one ``is None`` check.
+    Calling it again replaces the previous configuration, shutting the old
+    providers (and their export threads) down first.
     """
-    from quant.live.monitor import emit as emit_lane  # noqa: PLC0415
-    from quant.live.monitor import logs as logs_lane  # noqa: PLC0415
+    from quant.monitor import emit as emit_lane  # noqa: PLC0415
+    from quant.monitor import logs as logs_lane  # noqa: PLC0415
 
     resolved = _resolve_exporter(exporter)
     _shutdown()
@@ -286,8 +290,8 @@ def configure_telemetry(
             exporters["logs"] = log_exporter
     except ImportError as exc:
         logger.warning(
-            "[MONITOR] OpenTelemetry is not installed (`quant[otel]`); telemetry "
-            "is a no-op: %s",
+            "[MONITOR] the OpenTelemetry SDK is not installed; telemetry is a "
+            "no-op: %s",
             exc,
         )
         _shutdown()

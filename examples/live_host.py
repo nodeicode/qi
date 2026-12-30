@@ -31,7 +31,7 @@ from alpaca.trading.client import TradingClient
 from quant.core import StrategyBase
 from quant.data.data_handler import AlpacaDataHandler
 from quant.instruments import EquityInstrument
-from quant.live.monitor import configure_telemetry
+from quant.monitor import configure_telemetry
 from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.venue import AlpacaVenue
@@ -109,7 +109,7 @@ def main() -> None:
     venue = AlpacaVenue(clients=clients, strategies=[strategy])
 
     # One call configures metrics, logs and traces and returns the emit
-    # callable; without the `quant[otel]` extra it returns None and every span
+    # callable; with no exporter configured it returns None and every span
     # stays a no-op. MONITOR=0 is the hard off switch.
     emit = None
     if os.environ.get("MONITOR", "1") == "1":

@@ -1,7 +1,7 @@
-"""Live monitor emit — non-blocking telemetry into OpenTelemetry.
+"""Monitor emit — non-blocking telemetry into OpenTelemetry.
 
-The live trader's ``Span`` rows are recorded here as OpenTelemetry metrics so
-Qi is observable end to end: durations become histograms named
+The pipeline's ``Span`` rows are recorded here as OpenTelemetry metrics so Qi
+is observable end to end: durations become histograms named
 ``qi.<span>_ns`` with identifiers (``kind``, ``strategy``) as attributes, so
 decide vs. per-strategy series stay separable.
 
@@ -14,10 +14,10 @@ keep flowing and nothing is double counted here.
 
 Structured *record* rows are not measurements: an event whose ``kind`` is in
 the logs lane's closed set (``decision``, ``fill``) is routed to the
-OpenTelemetry log bridge (``quant.live.monitor.logs``) the moment the producer
+OpenTelemetry log bridge (``quant.monitor.logs``) the moment the producer
 generated it, and never touches the metrics lane.
 
-The lanes are built once by ``quant.live.monitor.configure_telemetry``, which
+The lanes are built once by ``quant.monitor.configure_telemetry``, which
 hands this module the meter to record into and the tracer span rows become
 spans on. This module never builds a provider of its own: the exporter, the
 endpoint and the ``Resource`` identity are arguments of that one call, never
@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from quant.live.monitor import logs as _logs
+from quant.monitor import logs as _logs
 
 # Mutable module state (a dict rather than rebinding globals) so the configured
 # meter can be swapped without ``global`` statements, which the strict quality
@@ -76,7 +76,7 @@ def reset() -> None:
 
 
 def enabled() -> bool:
-    """True when a lane is configured (extra ``quant[otel]``)."""
+    """True when a lane is configured."""
     return _state["meter"] is not None or _state["tracer"] is not None
 
 
@@ -153,7 +153,7 @@ def _emit_span(event: dict[str, Any]) -> None:
 
 def _export_span(tracer: Any, event: dict[str, Any]) -> None:
     """Export one span row with its recorded timestamps and parent link."""
-    from opentelemetry.trace import (  # noqa: PLC0415 - optional extra
+    from opentelemetry.trace import (  # noqa: PLC0415 - deferred to the first span
         NonRecordingSpan,
         set_span_in_context,
     )

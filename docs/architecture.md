@@ -98,7 +98,7 @@ deliberately **not** a primitive.
 | Data handlers + live stream/in-memory store + cache | `quant/src/quant/data/` |
 | Backtest driver, fill simulation, metrics | `quant/src/quant/backtest/` |
 | Strategy registry / entry points + reference strategy | `quant/src/quant/strategies/` |
-| Monitor (spans + emit) | `quant/src/quant/live/monitor/` |
+| Telemetry lane (spans + emit on OpenTelemetry) | `quant/src/quant/monitor/` |
 | Portfolio / position state machines | `quant/src/quant/portfolio/` |
 | Venue (broker + session unit) | `quant/src/quant/venue/` |
 | Instrument ontology | `quant/src/quant/instruments/` |

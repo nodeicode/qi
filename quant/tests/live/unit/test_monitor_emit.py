@@ -1,9 +1,8 @@
-"""Unit tests for quant.live.monitor emit — the OpenTelemetry consumer.
+"""Unit tests for quant.monitor emit — the OpenTelemetry consumer.
 
-The hot-path ``emit`` is the built-in OpenTelemetry backend (extra
-``quant[otel]``): numeric fields become ``qi.*`` histograms with ``kind`` /
-``strategy`` attributes. The lane is built by
-``quant.live.monitor.configure_telemetry`` and handed here by ``configure``;
+The hot-path ``emit`` is the built-in OpenTelemetry backend: numeric fields
+become ``qi.*`` histograms with ``kind`` / ``strategy`` attributes. The lane is built by
+``quant.monitor.configure_telemetry`` and handed here by ``configure``;
 until then the module is a no-op and ``enabled()`` is False.
 """
 
@@ -11,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-import quant.live.monitor.emit as emit_mod
+import quant.monitor.emit as emit_mod
 
 
 @pytest.fixture(autouse=True)
@@ -110,7 +109,7 @@ def test_emit_routes_structured_records_to_logs_lane(monkeypatch):
     def _capture(event):
         landed.append(event)
 
-    monkeypatch.setattr("quant.live.monitor.logs.emit", _capture)
+    monkeypatch.setattr("quant.monitor.logs.emit", _capture)
     event = {
         "kind": "decision",
         "strategy": "example_equity",
@@ -135,7 +134,7 @@ def test_emit_keeps_measurement_rows_off_the_logs_lane(monkeypatch):
     """A numeric measurement (heartbeat/decide) never touches the log bridge."""
     _install_meter(monkeypatch)
     landed: list[dict] = []
-    monkeypatch.setattr("quant.live.monitor.logs.emit", landed.append)
+    monkeypatch.setattr("quant.monitor.logs.emit", landed.append)
     emit_mod.emit({"kind": "heartbeat", "main_loop_lag_ns": 5})
     emit_mod.emit({"kind": "decide", "strategy": "example_equity", "decide_ns": 7})
     assert landed == []

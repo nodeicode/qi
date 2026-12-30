@@ -58,7 +58,7 @@ src/quant/            # the SDK — one distribution
   data/               # data handlers + live stream/in-memory store + cache
   backtest/           # driver, fill simulation, metrics
   strategies/         # example_equity (reference) + registry/entry-points
-  live/monitor/       # spans + OpenTelemetry emit (no runtime, no supervisor)
+  monitor/            # telemetry lane: spans + OpenTelemetry emit (no runtime)
   observability.py    # spans (age ∥ duration) + emitter interface
   utils/              # time, positions, indicators, config
 ```

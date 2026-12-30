@@ -1992,6 +1992,8 @@ dependencies = [
     { name = "massive" },
     { name = "matplotlib" },
     { name = "numpy" },
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-sdk" },
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "python-dotenv" },
@@ -2008,9 +2010,7 @@ alpaca = [
     { name = "alpaca-py" },
 ]
 otel = [
-    { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
-    { name = "opentelemetry-sdk" },
 ]
 
 [package.dev-dependencies]
@@ -2021,9 +2021,7 @@ dev = [
     { name = "ipywidgets" },
     { name = "marimo", extra = ["recommended"] },
     { name = "nbformat" },
-    { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
-    { name = "opentelemetry-sdk" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -2041,9 +2039,9 @@ requires-dist = [
     { name = "massive", specifier = "==2.4.0" },
     { name = "matplotlib", specifier = "==3.10.8" },
     { name = "numpy", specifier = "==1.26.4" },
-    { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.24" },
+    { name = "opentelemetry-api", specifier = ">=1.24" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.24" },
-    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.24" },
+    { name = "opentelemetry-sdk", specifier = ">=1.24" },
     { name = "pandas", specifier = "==2.2.3" },
     { name = "pyarrow", specifier = "==21.0.0" },
     { name = "python-dotenv", specifier = "==1.2.2" },
@@ -2064,9 +2062,7 @@ dev = [
     { name = "ipywidgets", specifier = "==8.1.8" },
     { name = "marimo", extras = ["recommended"], specifier = ">=0.25.2" },
     { name = "nbformat", specifier = ">=5.10.4" },
-    { name = "opentelemetry-api", specifier = ">=1.24" },
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.24" },
-    { name = "opentelemetry-sdk", specifier = ">=1.24" },
     { name = "pre-commit", specifier = ">=4.0.0" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-cov", specifier = ">=6.0" },

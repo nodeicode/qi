@@ -20,8 +20,9 @@ importable module.
    construction on — nothing is attached afterwards, and the base class carries
    no data slot.
 4. **Configure telemetry** with `configure_telemetry(loggers=...)`, which
-   returns an emit callable or `None` (no `quant[otel]` extra, or no exporter
-   configured). A host that gets one hands it to the strategy's `_monitor_emit`.
+   returns an emit callable or `None` (no exporter configured, or an install
+   without the OpenTelemetry SDK). A host that gets one hands it to the
+   strategy's `_monitor_emit`.
 5. **Run** `asyncio.run(strategy.run(venue, stop=stop_event))` in the host's own
    loop, re-invoking it because a live `fetch` returns once it is caught up; the
    strategy's watermark keeps each pass to newly closed bars. A `threading.Event`

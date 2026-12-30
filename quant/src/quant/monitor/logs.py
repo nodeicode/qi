@@ -1,18 +1,18 @@
-"""Live logs bridge — OpenTelemetry log records for the trader and strategies.
+"""Logs bridge — OpenTelemetry log records for the pipeline and strategies.
 
 Everything that is a *record* rather than a measurement — a strategy's
-deterministic per-frame decision row, a trader or strategy log line — is
+deterministic per-frame decision row, a host or strategy log line — is
 shipped here as an OpenTelemetry log record the instant it is produced. The
 metrics lane (``emit.py``) carries the ``qi.*_ns`` timing series; this logs
-lane carries what happened. Both share the ``quant[otel]`` extra and the
-absent-extra no-op contract, and both are configured by the one call in
-``quant.live.monitor.configure_telemetry`` — so metrics, logs and spans cannot
+lane carries what happened. Both are built on the base OpenTelemetry SDK and
+share the no-provider no-op contract, and both are configured by the one call
+in ``quant.monitor.configure_telemetry`` — so metrics, logs and spans cannot
 disagree about where they go or who they are.
 
 Two entry points cover both producers:
 
 * :func:`install` — the stdlib-logging bridge. Attaches one in-repo
-  ``logging.Handler`` to the trader/strategy loggers (idempotently); every
+  ``logging.Handler`` to the host/strategy loggers (idempotently); every
   ``logger.*`` call becomes an OTel log record in real time. The SDK's
   ``BatchLogRecordProcessor`` drains on its own thread, so ``logging`` never
   blocks the producer. Built in-repo instead of the SDK's deprecated
@@ -25,8 +25,8 @@ Two entry points cover both producers:
 
 This module builds no provider: :func:`configure` adopts the ``LoggerProvider``
 ``configure_telemetry`` built from the one resolved exporter and ``Resource``.
-Without that call no log record is exported, and ``quant[otel]`` absent means
-:func:`install` returns ``False`` and :func:`emit` is a no-op.
+Without that call no log record is exported: :func:`install` returns ``False``
+and :func:`emit` is a no-op.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ _state: dict[str, Any] = {
 }
 
 # Loggers already bridged, keyed by object id: ``install`` may be called from
-# several wiring points (trader boot, later config updates), and re-attaching
+# several wiring points (host boot, later config updates), and re-attaching
 # the same handler to one logger must be a no-op rather than a duplicate line.
 _BRIDGED: set[int] = set()
 
@@ -61,7 +61,7 @@ _BRIDGED: set[int] = set()
 LOG_ROW_KINDS: frozenset[str] = frozenset({"decision", "fill"})
 
 # Stdlib levelno → OTel SeverityNumber value (semantic-convention severity
-# ladder). Stored as ints so this module imports without OpenTelemetry; the
+# ladder). Stored as ints so the module-level import stays free of the SDK; the
 # enum is materialized lazily at emit time. 5/9/13/17/21 = DEBUG/INFO/WARN/
 # ERROR/FATAL.
 _STDLIB_SEVERITY: dict[int, int] = {
@@ -151,8 +151,8 @@ def install(*loggers: logging.Logger) -> bool:
     Attaches one ``_LogBridgeHandler`` to each given logger (idempotent by
     logger identity) so every ``logger.*`` call ships as an OTel log record in
     real time. The existing console/file handlers keep running — the bridge is
-    additive. Returns False when the extra is absent; standard logging is then
-    untouched and :func:`enabled` is False.
+    additive. Returns False when no logs lane is configured; standard logging
+    is then untouched and :func:`enabled` is False.
     """
     sdk_logger = _ensure_logger()
     if sdk_logger is None:
@@ -204,7 +204,7 @@ def emit(event: dict[str, Any]) -> None:
 
 
 def enabled() -> bool:
-    """True when the OpenTelemetry logs lane is live (extra ``quant[otel]``)."""
+    """True when a ``LoggerProvider`` has been adopted for the logs lane."""
     return _ensure_logger() is not None
 
 

@@ -2,14 +2,21 @@
 
 The v1 observability surface is deliberately small: **named span timing** (one
 primitive that keeps *age* — bar staleness — perpendicular to *duration* —
-loop/decision time) and an **emit interface**. Producers (the engine, a live
-host) share the exact same closed set of span keys with the monitor
-consumer, so a producer can never invent an off-registry span string at call
-time. A live host wires those rows to a built-in OpenTelemetry consumer
-(`quant.live.monitor.emit`, extra `quant[otel]`) so a live run is observable
-end to end by default. Shadow signals, reconciliation, sidecars, and dashboards
-are extended functionality developers build *on top of* these primitives —
-never inside the engine.
+loop/decision time) and an **emit interface**. Producers (the engine, a host)
+share the exact same closed set of span keys with the monitor consumer, so a
+producer can never invent an off-registry span string at call time. A host
+wires those rows to the built-in OpenTelemetry lane (`quant.monitor`) so a run
+is observable end to end by default. Shadow signals, reconciliation, sidecars,
+and dashboards are extended functionality developers build *on top of* these
+primitives — never inside the engine.
+
+Observability is a primitive because it is the only seam every decision and
+every fill crosses: the pipeline times itself with `Span` and emits the rows
+that describe what it decided and what filled, and those rows are how a
+research run and a live run are compared at all. Backtest/live divergence is
+only visible if both sides cross the same seam, which is why the lane lives
+beside the primitives (`quant.observability` + `quant.monitor`) rather than in
+a runtime package of its own.
 
 ## Invariants (do not break without discussion)
 
@@ -32,13 +39,33 @@ never inside the engine.
    primitives and consume the same rows backtest and live produce — no engine
    modification.
 
+## Hot-path budget
+
+An `emit` call is a call into the OpenTelemetry API: the row is recorded or
+queued, and the SDK's batch processors drain it on threads of their own, so no
+exporter and no queue flush ever runs on the thread that made the decision.
+`quant/tests/test_observability_hot_path.py` pins both halves of that: every
+installed processor is a batch processor, and a timed `Span` through the
+installed lane stays far inside a fixed p99 ceiling.
+
+The pipeline pays the two `perf_counter_ns` reads of the `Span` plus one dict
+per timed row (~1 µs p50 measured for the per-frame record lane, which is
+where the numbers and the `decision` / `fill` records go). With no exporter
+configured the hook is `None` and nothing is paid at all. The trace lane adds
+one SDK span built on the caller's thread per span record — tens of
+microseconds, once per decision, against a decision that takes milliseconds —
+while its export stays on the SDK's thread. The OpenTelemetry API and SDK are
+base dependencies; only OTLP export over the network is the `quant[otel]`
+extra.
+
 ## Where it lives
 
 | Path | Responsibility |
 |---|---|
 | `quant/src/quant/observability.py` | `SpanName`, `span_key`, `Span` / `span()`, `MonitorEmit` / `MonitorEvent`, emitters (`NoopEmitter`, `JsonlEmitter`) |
-| `quant/src/quant/live/monitor/emit.py` | OpenTelemetry metric consumer (durations → `qi.*_ns` histograms); routes registered record kinds to the logs lane |
-| `quant/src/quant/live/monitor/logs.py` | OpenTelemetry log lane: bridges stdlib logging (``install``) and emits structured rows (``emit``) as log records the instant they are produced |
+| `quant/src/quant/monitor/__init__.py` | `configure_telemetry` — the one call that resolves the exporter, builds one `Resource` and hands the meter, tracer and logger providers to the lanes |
+| `quant/src/quant/monitor/emit.py` | OpenTelemetry metric consumer (durations → `qi.*_ns` histograms); builds a real span from a span record and routes registered record kinds to the logs lane |
+| `quant/src/quant/monitor/logs.py` | OpenTelemetry log lane: bridges stdlib logging (``install``) and emits structured rows (``emit``) as log records the instant they are produced |
 
 `SpanName` members are the stable keys; the emitted key is
 `span_key(name)` → `"<value>_ns"`. Registered **duration** spans:

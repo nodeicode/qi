@@ -4,8 +4,9 @@
 #   uv sync            # create venv: runtime deps + dev group
 #   uv run test        # full suite — see [project.scripts] below
 #
-# The package lives at quant/src (module-root); the live layer is
-# folded in as quant.live. CI enforces lock freshness: uv lock --check.
+# The package lives at quant/src (module-root); the observability primitives
+# are quant.observability and their telemetry lane is quant.monitor. CI
+# enforces lock freshness: uv lock --check.
 # ============================================================
 
 [build-system]
@@ -59,6 +60,13 @@ dependencies = [
     # ── HTTP / env ────────────────────────────────────────────────────────
     "requests==2.32.5",
     "python-dotenv==1.2.2",
+    # ── Observability ─────────────────────────────────────────────────────
+    # The telemetry lane (quant.monitor) is built on the OpenTelemetry API and
+    # SDK, so both are base deps: every decision and fill crosses the emit hook
+    # and an install without the SDK could not record anything. Only exporting
+    # over the network stays a deployment choice (the quant[otel] extra).
+    "opentelemetry-api>=1.24",
+    "opentelemetry-sdk>=1.24",
 ]
 
 # ── Optional extras ─────────────────────────────────────────────────────────
@@ -67,15 +75,11 @@ dependencies = [
 # handler, need `quant[alpaca]`.
 [project.optional-dependencies]
 alpaca = ["alpaca-py==0.43.2"]
-# OpenTelemetry for the live monitor consumer (quant.live.monitor.emit).
-# Without it, monitoring is a no-op and the configuration call warns once.
-# opentelemetry-exporter-otlp-proto-http enables OTLP export; the default
-# ConsoleMetricExporter needs only api+sdk.
-otel = [
-    "opentelemetry-api>=1.24",
-    "opentelemetry-sdk>=1.24",
-    "opentelemetry-exporter-otlp-proto-http>=1.24",
-]
+# OTLP over HTTP for the telemetry lane: the only part of observability that
+# leaves the process, and therefore the only part behind an extra. The lanes
+# themselves (console exporter included) need nothing beyond the base
+# OpenTelemetry API and SDK.
+otel = ["opentelemetry-exporter-otlp-proto-http>=1.24"]
 
 # ── Dev tooling — installed by default via `uv sync` (PEP 735 dev group).
 # Not part of the packaged extras: this is repo-local tooling only. Deployments
@@ -85,9 +89,7 @@ otel = [
 [dependency-groups]
 dev = [
     "alpaca-py==0.43.2", # live tests / live data handler (quant[alpaca])
-    "opentelemetry-sdk>=1.24",  # monitor consumer tests (quant[otel])
-    "opentelemetry-api>=1.24",  # monitor consumer tests (quant[otel])
-    "opentelemetry-exporter-otlp-proto-http>=1.24",  # monitor OTLP export tests
+    "opentelemetry-exporter-otlp-proto-http>=1.24",  # telemetry OTLP tests
     # ── Notebook / REPL (marimo-first) ────────────────────────────────────
     "marimo[recommended]>=0.25.2",
     "ipython==8.29.0",
@@ -234,22 +236,11 @@ ignore = [
 # data handlers: debug prints acceptable; many ctor params are by design;
 # annotation breadth (ANN) deferred to a dedicated data pass.
 "quant/src/quant/data/**" = ["ANN", "T20"]
-# live layer (ported from the old python/) — pre-existing debt surfaced by this
-# (stricter) config: os.path usage (PTH*), conftest IMDS/urllib fetch (S1xx),
-# loop-append (PERF401). Revisit during SDK cleanup (group 3/4/7); do NOT copy
-# these into new code.
-"quant/src/quant/live/**" = [
-    "ANN",
-    "PTH101",
-    "PTH105",
-    "PTH110",
-    "PTH120",
-    "PTH123",
-    "S105",
-    "S110",
-    "S310",
-    "PERF401",
-]
+# telemetry lane: meter, tracer, logger provider and resource are opaque
+# OpenTelemetry objects handed through the lane, so they are annotated as Any
+# rather than mirroring the SDK's type unions in this module's signatures.
+# Everything else here is annotated like the rest of the package.
+"quant/src/quant/monitor/**" = ["ANN401"]
 # strategies: .at[] is intentional for scalar perf; _v2 naming is public API;
 # annotation breadth (ANN) deferred to a dedicated strategies pass.
 "quant/src/quant/strategies/**" = ["ANN", "PD008", "N801"]

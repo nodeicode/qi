@@ -27,7 +27,7 @@ numbering is for counting/indexing, never ranking.
 | 2 | portfolio | `quant.portfolio` | parity-load-bearing | pinned |
 | 3 | position | `quant.portfolio` | parity-load-bearing | pinned |
 | 4 | instrument | `quant.instruments` | parity-load-bearing | port (type) / pinned (ontology root) |
-| 5 | observability | `quant.observability` | universal-seam | port (emitter) / pinned (span-key set) |
+| 5 | observability | `quant.observability` + `quant.monitor` (the lane) | universal-seam | port (emitter) / pinned (span-key set) |
 | 6 | data | `quant.data` (concrete handlers) | universal-seam | port |
 | 7 | engine | `quant.core.strategy` | parity-load-bearing | pinned |
 
