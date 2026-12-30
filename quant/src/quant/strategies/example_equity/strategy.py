@@ -75,7 +75,8 @@ class ExampleEquityStrategy(StrategyBase):
         # also validates the declared venue id at construction. The base takes
         # no data handler: ``bars`` is this strategy's own slot, filled here by
         # the host that constructs it.
-        super().__init__(config or ExampleEquityConfig())
+        self.config = config or ExampleEquityConfig()
+        super().__init__(venue=self.config.venue or type(self).venue)
         self.bars = bars
         # Live watermark: the newest bar already delivered. A live worker
         # re-invokes ``run`` in a loop, so this keeps each pass from replaying

@@ -62,7 +62,6 @@ import pandas as pd
 
 from quant.observability import MonitorEmit, Span, SpanName
 from quant.order import Order
-from quant.portfolio import Portfolio
 from quant.portfolio.base import Fill
 from quant.portfolio.portfolio import _ReadOnlyPortfolio
 from quant.utils.time import is_daily_cadence
@@ -87,13 +86,6 @@ class Delivered:
     data: object
     now: pd.Timestamp
     cadence: str | None = None
-
-
-#: Starting equity of the synthetic account the author body sees when the venue
-#: reports no account at all (a venue stub, or a first boot with nothing
-#: attached). It is a property of the engine's last-resort fallback, not of any
-#: strategy, so it is a constant here rather than a value read off a config.
-_DEFAULT_STARTING_EQUITY = 100_000.0
 
 
 def _iso(value: datetime | pd.Timestamp) -> str:
@@ -121,12 +113,12 @@ def _fill_record(fill: Fill | None) -> dict[str, Any] | None:
     if fill is None:
         return None
     return {
-        "venue": str(getattr(fill, "venue", "")),
-        "symbol": str(getattr(fill, "symbol", "")),
-        "side": str(getattr(fill, "side", "")).lower(),
-        "qty": float(getattr(fill, "qty", 0) or 0),
-        "price": float(getattr(fill, "price", 0) or 0),
-        "strategy": str(getattr(fill, "strategy", "")),
+        "venue": str(fill.venue),
+        "symbol": str(fill.symbol),
+        "side": str(fill.side).lower(),
+        "qty": float(fill.qty),
+        "price": float(fill.price),
+        "strategy": str(fill.strategy),
     }
 
 
@@ -142,44 +134,33 @@ def _canonical_now(value: object) -> pd.Timestamp:
 class StrategyBase:
     """One class owning the whole decision pipeline.
 
-    Subclasses carry a ``config`` — their own object, typically a dataclass of
-    their own fields with no base class — and the two declarations the run
-    needs from it, ``instruments`` and ``venue``. They implement :meth:`fetch`
-    (the event-driven data entry, an async generator) and :meth:`decide` (the
-    author body returning typed ``Order`` s only), and inherit :meth:`run` plus
-    the dispatch record. Construction rejects a strategy missing ``fetch`` or
-    ``decide``, or declaring an unregistered venue id — each error names what
-    is wrong. The config object itself is never inspected.
+    A subclass implements :meth:`fetch` (the event-driven data entry, an async
+    generator) and :meth:`decide` (the author body returning typed ``Order`` s
+    only), and inherits :meth:`run` plus the dispatch record. It also declares
+    the venue its orders route to — as a class attribute or by assigning
+    ``self.venue`` before calling this constructor — which is validated against
+    the venue registry here.
 
-    A subclass taking data handlers overrides ``__init__``, stores them, and
-    forwards a config to this constructor; the base stores no handler, so the
-    subclass's own parameters are the whole wiring surface. The host that runs
-    it injects them (see the module docstring): the trader through the
+    Everything else is the strategy's own: its config (any object it wants,
+    kept on ``self.config`` by the subclass), its instruments, and any data
+    handlers. The base reads none of them, so there is no schema to conform to
+    and no field it can silently assume. The host that runs the strategy
+    injects its handlers (see the module docstring): the trader through the
     strategy's registered builder, the backtest driver through
     ``strategy_build``.
     """
 
     #: Human-readable strategy name (registry key / log prefix).
     name: str = ""
-    #: Strategy-owned config: whatever object the strategy decides it needs.
-    config: Any = None
-    #: Declared typed instruments the strategy trades (from config).
-    instruments: list[Any]
-    #: Declared venue id the strategy's orders route to.
+    #: Declared venue id the strategy's orders route to (validated here).
     venue: str = ""
 
     def __init__(
         self,
-        config: object | None = None,
         *,
+        venue: str = "",
         monitor_emit: MonitorEmit | None = None,
     ) -> None:
-        # Stored verbatim: a strategy's config is its own business, and a base
-        # that type-checked it would force every strategy onto one schema. A
-        # subclass that assigns ``self.config`` before calling this keeps it.
-        if config is not None:
-            self.config = config
-
         missing: list[str] = []
         if type(self).fetch is StrategyBase.fetch:
             missing.append("fetch(venue)")
@@ -191,18 +172,18 @@ class StrategyBase:
                 f"{', '.join(missing)} — implement the fetch/decide surface"
             )
 
-        self.instruments = list(getattr(self.config, "instruments", None) or [])
-        venue = (
-            getattr(self.config, "venue", None)
-            or getattr(type(self), "venue", None)
-            or getattr(self, "venue", "")
-        )
+        # The declared venue is the only declaration the run itself needs: an
+        # order is routed to the venue the strategy says it trades through, so
+        # an unknown id fails here rather than at the first submission. A
+        # strategy states it explicitly (or as a class attribute); the base
+        # never derives it from a config object it would have to guess at.
+        venue = venue or getattr(self, "venue", "") or getattr(type(self), "venue", "")
         if venue and not venue_registered(venue):
             raise ValueError(
                 f"Strategy {type(self).__name__!r} declares unknown venue "
                 f"{venue!r}; registered venues: {registered_venues()}"
             )
-        self.venue = venue or type(self).venue
+        self.venue = venue
 
         self._records: list[dict[str, Any]] = []
         self._monitor_emit = monitor_emit
@@ -424,9 +405,10 @@ class StrategyBase:
         A failed account read must not silently look like an empty account: an
         author body that sees zero positions would skip its exits and its
         concurrent-position gate, submitting duplicate entries against real
-        holdings. The failure is logged loudly and the venue's last known
-        account is preferred; a synthetic portfolio is the explicitly logged
-        last resort (venue-less stubs, a first boot with no account attached).
+        holdings. A failed read falls back to the venue's last known account;
+        a venue that reports no account at all is a wiring bug and raises,
+        because inventing a starting balance would make every exit decision
+        wrong without saying so.
         """
         reconstruct = getattr(venue, "reconstruct_portfolio", None)
         if callable(reconstruct):
@@ -442,7 +424,12 @@ class StrategyBase:
         else:
             account = getattr(venue, "portfolio", None)
         if account is None:
-            account = Portfolio(starting_equity=_DEFAULT_STARTING_EQUITY)
+            raise RuntimeError(
+                f"venue {getattr(venue, 'id', venue)!r} reports no account at "
+                f"{now}; attach a Portfolio to the venue (or have it rebuild one "
+                "from the broker) before running a strategy — the author body "
+                "cannot decide exits or position caps without it"
+            )
         return account.read_only()
 
     def _submit(

@@ -50,11 +50,12 @@ run(venue, stop=)     consume fetch serially →
   record                deterministic decision record (no wall-clock stamps)
 ```
 
-Construction validates the declarative surface: `fetch`/`decide` must exist
-and the declared venue id must be registered — each failure names what is
-wrong. The config object itself is never inspected: a strategy owns it (its own
-dataclass, its own field names) and the base only reads the `instruments` /
-`venue` declarations it carries. Nothing in the engine imports a config type.
+Construction validates only what the pipeline needs: `fetch`/`decide` must
+exist and the declared venue id must be registered — each failure names what
+is wrong. The base reads no strategy config at all: a strategy owns its config
+(its own dataclass, its own field names) and states its venue explicitly
+(`super().__init__(venue=...)` or a class attribute). Nothing in the engine
+imports a config type, and `self.config` is the strategy's own business.
 
 ## Data handlers
 

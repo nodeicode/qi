@@ -19,8 +19,9 @@ import pytest
 
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
+from quant.portfolio import Portfolio
 from quant.venue.base import Venue
-from tests._configs import FakeStrategyConfig
+from tests._configs import FakeStrategyConfig, fake_venue
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
@@ -42,7 +43,9 @@ class MaCross(StrategyBase):
     venue: ClassVar[str] = "backtest"
 
     def __init__(self) -> None:
-        super().__init__(_config())
+        self.config = _config()
+        self.instruments = list(self.config.instruments)
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """One empty frame per call — no data reads in these tests."""
@@ -58,7 +61,9 @@ class ExitAware(StrategyBase):
     venue: ClassVar[str] = "backtest"
 
     def __init__(self) -> None:
-        super().__init__(_config())
+        self.config = _config()
+        self.instruments = list(self.config.instruments)
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -82,7 +87,9 @@ def test_decide_is_single_decision_body() -> None:
 
     class Rec(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -107,7 +114,9 @@ def test_fetch_yields_frames_driven_by_run() -> None:
 
     class Capture(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             for ts in stamps:
@@ -117,7 +126,7 @@ def test_fetch_yields_frames_driven_by_run() -> None:
             seen.append(data)
             return []
 
-    records = asyncio.run(Capture().run(cast("Venue", object())))
+    records = asyncio.run(Capture().run(cast("Venue", fake_venue())))
     assert len(records) == 2
     assert [r["now"] for r in records] == [s.isoformat() for s in stamps]
 
@@ -131,7 +140,9 @@ def test_registered_venue_accepted_at_construction() -> None:
             venue = venue_id
 
             def __init__(self) -> None:
-                super().__init__(_config(venue=venue_id))
+                self.config = _config(venue=venue_id)
+                self.instruments = list(self.config.instruments)
+                super().__init__(venue=self.config.venue)
 
             async def fetch(self, venue, *, stop=None, run_start=None):
                 yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -150,7 +161,8 @@ def test_unknown_venue_rejected_at_construction() -> None:
         venue = "not_a_registered_venue"
 
         def __init__(self) -> None:
-            super().__init__(_config(venue="not_a_registered_venue"))
+            self.config = _config(venue="not_a_registered_venue")
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -169,7 +181,8 @@ def test_unknown_venue_via_config_rejected_at_construction() -> None:
     # construction if unregistered.
     class ConfigVenue(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config(venue="bogus_venue"))
+            self.config = _config(venue="bogus_venue")
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -205,7 +218,9 @@ def test_missing_fetch_rejected_at_construction() -> None:
 
     class NoFetch(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         def decide(self, data: object, portfolio: object) -> list:
             return []
@@ -220,7 +235,9 @@ def test_missing_decide_rejected_at_construction() -> None:
 
     class NoDecide(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(pd.DataFrame(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -250,7 +267,8 @@ def test_dispatch_streams_decision_record_to_monitor() -> None:
 
     class Deciding(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config(), monitor_emit=events.append)
+            self.config = _config()
+            super().__init__(venue=self.config.venue, monitor_emit=events.append)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -259,7 +277,7 @@ def test_dispatch_streams_decision_record_to_monitor() -> None:
             return []
 
     s = Deciding()
-    records = asyncio.run(s.run(cast("Venue", object())))
+    records = asyncio.run(s.run(cast("Venue", fake_venue())))
     assert len(records) == 1
     # the emit hook also carries the per-frame DECIDE timing span, same hook:
     # keep only the structured decision rows this test is about
@@ -291,7 +309,9 @@ def test_dispatch_streams_fill_and_submit_telemetry() -> None:
 
     class Filling(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config(), monitor_emit=events.append)
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue, monitor_emit=events.append)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1d")
@@ -302,7 +322,7 @@ def test_dispatch_streams_fill_and_submit_telemetry() -> None:
     class FillVenue:
         """A venue whose execution client reports a fill for every order."""
 
-        portfolio = None
+        portfolio = Portfolio(starting_equity=10_000.0)
         execution_client = SimpleNamespace(
             submit=lambda order, **kw: Fill(
                 venue="backtest",
@@ -339,7 +359,8 @@ def test_skipped_frame_emits_no_decision_record() -> None:
 
     class Gated(StrategyBase):
         def __init__(self) -> None:
-            super().__init__(_config(), monitor_emit=events.append)
+            self.config = _config()
+            super().__init__(venue=self.config.venue, monitor_emit=events.append)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1h")
@@ -368,7 +389,7 @@ def test_raising_submit_is_contained_and_frame_still_recorded() -> None:
     class FlakyVenue:
         """First submit fills, second raises, third fills."""
 
-        portfolio = None
+        portfolio = Portfolio(starting_equity=10_000.0)
         execution_client = SimpleNamespace(submit=lambda order, **kw: _flaky(order))
 
     calls = {"n": 0}
@@ -393,7 +414,9 @@ def test_raising_submit_is_contained_and_frame_still_recorded() -> None:
         venue = "backtest"
 
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             for ts in stamps:
@@ -420,7 +443,9 @@ def test_fetch_generator_is_closed_when_the_run_ends() -> None:
         venue = "backtest"
 
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             try:
@@ -431,7 +456,7 @@ def test_fetch_generator_is_closed_when_the_run_ends() -> None:
         def decide(self, data, portfolio) -> list:
             return []
 
-    asyncio.run(Cleanup().run(cast("Venue", object())))
+    asyncio.run(Cleanup().run(cast("Venue", fake_venue())))
     assert closed == [True]
 
 
@@ -459,7 +484,9 @@ def test_account_read_failure_prefers_last_known_portfolio() -> None:
         venue = "backtest"
 
         def __init__(self) -> None:
-            super().__init__(_config())
+            self.config = _config()
+            self.instruments = list(self.config.instruments)
+            super().__init__(venue=self.config.venue)
 
         async def fetch(self, venue, *, stop=None, run_start=None):
             yield Delivered(object(), pd.Timestamp("2024-01-02 15:00"), "1d")

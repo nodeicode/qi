@@ -73,7 +73,8 @@ class DemoMAStrategy(StrategyBase):
 
     def __init__(self, config: DemoMAConfig | None = None, *, bars: Any = None) -> None:
         self.bars: Any = bars
-        super().__init__(config or DemoMAConfig())
+        self.config = config or DemoMAConfig()
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """Read the daily window from the injected handler and yield one frame
@@ -197,7 +198,8 @@ def test_missing_fetch_rejected_at_construction() -> None:
         name = "missing_fetch"
 
         def __init__(self) -> None:
-            super().__init__(DemoMAConfig())
+            self.config = DemoMAConfig()
+            super().__init__(venue=self.config.venue)
 
         def decide(self, data: object, portfolio: object) -> list:
             return []

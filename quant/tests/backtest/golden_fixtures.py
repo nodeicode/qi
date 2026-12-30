@@ -113,6 +113,7 @@ class GoldenEquityStrategy(StrategyBase):
         manage_after_days: int = 5,
     ):
         self.config = config or make_config()
+        self.instruments = list(self.config.instruments)
         # Max-hold exit = ``manage_after_days`` calendar days (deterministic).
         self.config.MAX_HOLDING_MINUTES = max(1, int(manage_after_days) * 24 * 60)
         self._n = max(1, int(n))

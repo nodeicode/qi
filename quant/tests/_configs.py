@@ -30,3 +30,20 @@ class FakeStrategyConfig:
         self.venue = venue
         for name, value in extras.items():
             setattr(self, name, value)
+
+
+def fake_venue(*, is_open: bool = True, venue_id: str = "fake"):
+    """A venue stub that reports an account and a session for pipeline tests.
+
+    The pipeline refuses to run against a venue with no account (an author body
+    that sees nothing would skip its exits), so a test venue carries one.
+    """
+    from types import SimpleNamespace
+
+    from quant.portfolio import Portfolio
+
+    return SimpleNamespace(
+        id=venue_id,
+        portfolio=Portfolio(starting_equity=10_000.0),
+        is_open_at=lambda _now: is_open,
+    )

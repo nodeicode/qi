@@ -44,13 +44,16 @@ exported from `quant.core`) and declares:
 
 - `name` — registry key / log prefix;
 - `config` — the strategy's own config object: its own dataclass (no base
-  class is required) with whatever fields its body reads, plus the declarations
-  (`instruments`, `venue`) the run routes on. Nothing in the engine interprets
-  it, so the field names are yours; a host that wants a research run to match
-  live fills passes the values it needs to `Backtester` explicitly
-  (`initial_capital`, `preload_days`, `data_delay`, `slippage`);
-- `instruments` — typed instruments the strategy trades;
-- `venue` — a registered venue id (validated at construction).
+  class is required) with whatever fields its body reads, assigned by the
+  subclass (`self.config = ...`). Nothing in the engine reads it, so the field
+  names are yours; a host that wants a research run to match live fills passes
+  the values it needs to `Backtester` explicitly (`initial_capital`,
+  `preload_days`, `data_delay`, `slippage`);
+- `venue` — a registered venue id, passed to the base constructor
+  (`super().__init__(venue=...)`) or declared as a class attribute, and
+  validated there;
+- `instruments` — typed instruments the strategy trades, if its body reads
+  `self.instruments`; the base never sets or checks that attribute.
 
 The author writes two pieces:
 

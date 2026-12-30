@@ -23,11 +23,6 @@ Architecture (strategy-driven):
 
 A single ``run_backtest`` drives everything.
 
-A run is described by explicit knobs, not by a strategy config: the starting
-capital, the warm-up window, the feed delay and the slippage the simulated
-fills assume. A strategy owns its own config object and the driver never reads
-it — a run that wants to mirror a strategy's live assumptions passes the same
-numbers here.
 
 Usage
 -----

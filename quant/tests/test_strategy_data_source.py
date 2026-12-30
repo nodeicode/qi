@@ -96,7 +96,8 @@ class _TwoSeriesStrategy(StrategyBase):
     def __init__(self, bars: Any = None, quotes: Any = None) -> None:
         self.bars = bars
         self.quotes = quotes
-        super().__init__(_config())
+        self.config = _config()
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """Read one window from each injected handler and yield one frame."""
@@ -126,7 +127,8 @@ class _ComposedProbe(StrategyBase):
         self.bars = bars
         # What the host had injected by the time the run started.
         self.handler_at_run: Any = None
-        super().__init__(_config(venue=venue))
+        self.config = _config(venue=venue)
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         self.handler_at_run = self.bars
@@ -144,7 +146,8 @@ class _NoDataSourceProbe(StrategyBase):
 
     def __init__(self) -> None:
         self.bars: Any = None
-        super().__init__(_config(venue="alpaca"))
+        self.config = _config(venue="alpaca")
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         for _ in ():

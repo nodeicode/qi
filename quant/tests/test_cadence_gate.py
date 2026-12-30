@@ -76,7 +76,8 @@ class _DecideStrategy(StrategyBase):
     venue = "backtest"
 
     def __init__(self, frames: list[tuple[pd.Timestamp, str]]) -> None:
-        super().__init__(_gate_config())
+        self.config = _gate_config()
+        super().__init__()
         self._frames = frames
 
     async def fetch(self, venue, *, stop=None, run_start=None):
@@ -112,6 +113,9 @@ def _gated_venue(is_open: bool) -> tuple[Any, list[Any]]:
         _open = is_open
 
         def __init__(self) -> None:
+            from quant.portfolio import Portfolio
+
+            self.portfolio = Portfolio(starting_equity=10_000.0)
             self.execution_client = _SpyClient()
 
         def is_open_at(self, now) -> bool:
