@@ -24,7 +24,7 @@ import pytest
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
 from quant.order import make_order
-from quant.utils.strategy_config import BaseStrategyConfig
+from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.utils.time import DAILY_CADENCES, is_daily_cadence
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
@@ -75,8 +75,8 @@ class _DecideStrategy(StrategyBase):
     name = "cadence_gate_strategy"
     venue = "backtest"
 
-    def __init__(self, cadence: str, frames: list[tuple[pd.Timestamp, str]]) -> None:
-        super().__init__(_gate_config(cadence))
+    def __init__(self, frames: list[tuple[pd.Timestamp, str]]) -> None:
+        super().__init__(_gate_config())
         self._frames = frames
 
     async def fetch(self, venue, *, stop=None, run_start=None):
@@ -88,21 +88,9 @@ class _DecideStrategy(StrategyBase):
         return [make_order(_SPY, "BUY", 1, strategy=self.name)]
 
 
-def _gate_config(cadence: str) -> BaseStrategyConfig:
-    """A valid framework config declaring one *cadence* subscription."""
-    return BaseStrategyConfig(
-        PRE_LOAD_DAYS=5,
-        INITIAL_CAPITAL=100_000.0,
-        MAX_CONCURRENT_POSITIONS=1,
-        STOP_LOSS_PERCENT=0.05,
-        TAKE_PROFIT_PERCENT=-1.0,
-        USE_TRAIL_LOSS=False,
-        MAX_HOLDING_MINUTES=60 * 24 * 30,
-        MIN_SIGNAL_CONFIDENCE=0.0,
-        BASE_SLIPPAGE_FACTOR=0.0,
-        instruments=[_SPY],
-        venue="backtest",
-    )
+def _gate_config() -> ExampleEquityConfig:
+    """The example strategy's config, declaring the instrument the gate trades."""
+    return ExampleEquityConfig(instruments=[_SPY])
 
 
 def _gated_venue(is_open: bool) -> tuple[Any, list[Any]]:
@@ -137,7 +125,7 @@ def test_intraday_frame_outside_session_hours_produces_no_decisions(
     cadence: str,
 ) -> None:
     """A minute cadence frame at a closed venue is gated: no decide, no record."""
-    strategy = _DecideStrategy(cadence, [(_OUTSIDE_SESSION, cadence)])
+    strategy = _DecideStrategy([(_OUTSIDE_SESSION, cadence)])
     venue, submitted = _gated_venue(is_open=False)
 
     records = asyncio.run(strategy.run(venue))
@@ -149,7 +137,7 @@ def test_intraday_frame_outside_session_hours_produces_no_decisions(
 @pytest.mark.parametrize("cadence", _DAILY_CADENCES)
 def test_daily_frame_outside_session_hours_still_decides(cadence: str) -> None:
     """A daily-or-longer cadence frame ignores the intraday session gate."""
-    strategy = _DecideStrategy(cadence, [(_OUTSIDE_SESSION, cadence)])
+    strategy = _DecideStrategy([(_OUTSIDE_SESSION, cadence)])
     venue, submitted = _gated_venue(is_open=False)
 
     records = asyncio.run(strategy.run(venue))
@@ -160,7 +148,7 @@ def test_daily_frame_outside_session_hours_still_decides(cadence: str) -> None:
 
 def test_intraday_frame_inside_session_hours_decides() -> None:
     """Control: the gate must not starve a minute cadence during session."""
-    strategy = _DecideStrategy("1m", [(_INSIDE_SESSION, "1m")])
+    strategy = _DecideStrategy([(_INSIDE_SESSION, "1m")])
     venue, submitted = _gated_venue(is_open=True)
 
     records = asyncio.run(strategy.run(venue))
@@ -178,7 +166,7 @@ def test_mixed_cadence_closed_venue_still_decides_daily_frame() -> None:
     gated frame never starves a daily decision.
     """
     at = pd.Timestamp("2024-01-02 13:00")
-    strategy = _DecideStrategy("1h", [(at, "1h"), (at, "1d")])
+    strategy = _DecideStrategy([(at, "1h"), (at, "1d")])
     venue, submitted = _gated_venue(is_open=False)
 
     records = asyncio.run(strategy.run(venue))

@@ -34,7 +34,6 @@ from quant.live.trader import UnifiedTrader
 from quant.order import make_order
 from quant.portfolio import Fill, Side
 from quant.strategies.sizing import size_equity_lot
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
 from quant.venue import AlpacaVenue
 from quant.venue.alpaca import AlpacaAccount
@@ -74,7 +73,7 @@ _SPY = EquityInstrument(symbol="SPY", venue="alpaca")
 
 
 @dataclass
-class _Cfg(BaseStrategyConfig):
+class _Cfg:
     """Deterministic 1m equity config for the broker-backed parity driver."""
 
     PRE_LOAD_DAYS: int = 1

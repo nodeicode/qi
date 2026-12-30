@@ -24,9 +24,9 @@ from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
+from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
 
 # Discovery window for the deterministic decision grid (see
@@ -38,7 +38,7 @@ _CADENCE = "1d"
 TICKER = "TEST"
 START_DATE = "2024-01-02"
 END_DATE = "2024-02-29"
-PRELOAD = 5  # business days before START_DATE (config PRE_LOAD_DAYS)
+PRELOAD = 5  # calendar days before START_DATE (the run's preload_days knob)
 
 
 class FakeDataHandler:
@@ -79,7 +79,7 @@ class GoldenEquityStrategy(StrategyBase):
 
     def __init__(
         self,
-        config: BaseStrategyConfig | None = None,
+        config: ExampleEquityConfig | None = None,
         *,
         bars: Any = None,
         n: int = 7,
@@ -170,9 +170,14 @@ class GoldenEquityStrategy(StrategyBase):
         return out
 
 
-def make_config(**overrides) -> BaseStrategyConfig:
-    """Frozen config for the golden equity run (default fields + declarations)."""
-    cfg = BaseStrategyConfig(
+def make_config(**overrides) -> ExampleEquityConfig:
+    """This fixture strategy's own config (its risk fields + declarations).
+
+    The driver takes no config: a run that wants these values passes them to
+    ``Backtester`` as ``initial_capital`` / ``preload_days`` / ``data_delay`` /
+    ``slippage``.
+    """
+    cfg = ExampleEquityConfig(
         PRE_LOAD_DAYS=PRELOAD,
         INITIAL_CAPITAL=10_000.0,
         MAX_CONCURRENT_POSITIONS=2,

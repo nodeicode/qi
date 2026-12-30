@@ -24,16 +24,13 @@ import sys
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
-# Alpaca is stubbed per-test by the autouse fixture in quant/tests/live/conftest.py.
-from quant.utils.strategy_config import BaseStrategyConfig
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class _StratConfig(BaseStrategyConfig):
+class _StratConfig:
     PRE_LOAD_DAYS: int = 1
     INITIAL_CAPITAL: float = 1000.0
     MAX_CONCURRENT_POSITIONS: int = 1

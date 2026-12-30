@@ -34,7 +34,7 @@ quant/strategies/
 └── my_strategy_name/
     ├── __init__.py      # Exports the Strategy class
     ├── strategy.py      # Contains logic
-    └── config.json      # Optional: default configs
+    └── config.py        # Optional: the strategy's own config dataclass
 ```
 
 ## 2. Surface
@@ -43,8 +43,12 @@ A strategy subclasses `quant.core.StrategyBase` (the one strategy base,
 exported from `quant.core`) and declares:
 
 - `name` — registry key / log prefix;
-- `config` — a `BaseStrategyConfig` subclass carrying framework risk/execution
-  fields plus the declarations (`instruments`, `venue`);
+- `config` — the strategy's own config object: its own dataclass (no base
+  class is required) with whatever fields its body reads, plus the declarations
+  (`instruments`, `venue`) the run routes on. Nothing in the engine interprets
+  it, so the field names are yours; a host that wants a research run to match
+  live fills passes the values it needs to `Backtester` explicitly
+  (`initial_capital`, `preload_days`, `data_delay`, `slippage`);
 - `instruments` — typed instruments the strategy trades;
 - `venue` — a registered venue id (validated at construction).
 

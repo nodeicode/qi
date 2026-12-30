@@ -14,7 +14,7 @@ from pathlib import Path
 import pandas as pd
 
 from quant.instruments import EquityInstrument
-from quant.strategies.example_equity.strategy import ExampleEquityConfig
+from quant.strategies.example_equity.config import ExampleEquityConfig
 
 TICKER = "SPY"
 START_DATE = "2024-01-02"

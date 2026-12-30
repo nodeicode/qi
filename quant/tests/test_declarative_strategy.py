@@ -1,7 +1,7 @@
 """Declarative strategy surface.
 
-Verifies the strategy base contract: a strategy carries a
-``BaseStrategyConfig`` (declared instruments + venue + risk fields), implements
+Verifies the strategy base contract: a strategy carries a config of its own
+(at minimum the declared instruments + venue the run routes on), implements
 ``fetch`` (an async generator yielding ``Delivered`` frames) and the single
 author body ``decide(data, portfolio)``, and is validated at construction —
 the 3-method contracted (calculate_indicators/generate_signals/manage_trade)
@@ -19,29 +19,22 @@ import pytest
 
 from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
-from quant.utils.strategy_config import BaseStrategyConfig
+from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.venue.base import Venue
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
 
 
-def _config(**overrides) -> BaseStrategyConfig:
-    """A valid framework config for the test strategies below."""
+def _config(**overrides) -> ExampleEquityConfig:
+    """A config for the test strategies below (the example's own dataclass)."""
     kwargs: dict = {
-        "PRE_LOAD_DAYS": 5,
-        "INITIAL_CAPITAL": 100_000.0,
-        "MAX_CONCURRENT_POSITIONS": 1,
-        "STOP_LOSS_PERCENT": 0.05,
-        "TAKE_PROFIT_PERCENT": -1.0,
-        "USE_TRAIL_LOSS": False,
         "MAX_HOLDING_MINUTES": 60,
-        "MIN_SIGNAL_CONFIDENCE": 0.0,
         "BASE_SLIPPAGE_FACTOR": 0.0,
         "instruments": [_SPY],
         "venue": "backtest",
     }
     kwargs.update(overrides)
-    return BaseStrategyConfig(**kwargs)
+    return ExampleEquityConfig(**kwargs)
 
 
 class MaCross(StrategyBase):
@@ -188,10 +181,10 @@ def test_unknown_venue_via_config_rejected_at_construction() -> None:
         ConfigVenue()
 
 
-def test_wrong_config_type_rejected_at_construction() -> None:
-    """A non-``BaseStrategyConfig`` config fails at construction by name."""
+def test_any_config_object_is_stored_as_given() -> None:
+    """The base never inspects the config: a strategy's config is its own."""
 
-    class BadConfig(StrategyBase):
+    class OwnConfig(StrategyBase):
         venue = "backtest"
 
         def __init__(self) -> None:
@@ -204,9 +197,7 @@ def test_wrong_config_type_rejected_at_construction() -> None:
         def decide(self, data: object, portfolio: object) -> list:
             return []
 
-    with pytest.raises(TypeError) as exc:
-        BadConfig()
-    assert "BaseStrategyConfig" in str(exc.value)
+    assert OwnConfig().config == "not-a-config"
 
 
 def test_missing_fetch_rejected_at_construction() -> None:

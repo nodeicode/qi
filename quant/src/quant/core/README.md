@@ -50,9 +50,11 @@ run(venue, stop=)     consume fetch serially →
   record                deterministic decision record (no wall-clock stamps)
 ```
 
-Construction validates the declarative surface: `config` must be a
-`BaseStrategyConfig` instance, `fetch`/`decide` must exist, and the declared
-venue id must be registered — each failure names what is wrong.
+Construction validates the declarative surface: `fetch`/`decide` must exist
+and the declared venue id must be registered — each failure names what is
+wrong. The config object itself is never inspected: a strategy owns it (its own
+dataclass, its own field names) and the base only reads the `instruments` /
+`venue` declarations it carries. Nothing in the engine imports a config type.
 
 ## Data handlers
 
@@ -67,11 +69,12 @@ it exists and no host can leave it half-wired.
 The hosts are the composition roots and inject those handlers:
 
 - **`Backtester`** builds one replay handler per data role for the run and,
-  when the caller passes `strategy_build=lambda env: MyStrategy(env.config,
+  when the caller passes `strategy_build=lambda env: MyStrategy(cfg,
   bars=env.handlers["bars"])`, constructs the strategy with them (`env` is a
   `BacktestEnv`: the named `handlers`, the served `window`, the run
-  `start`/`end`, the run `config`). A strategy passed ready-made keeps the
-  handlers it was constructed with.
+  `start`/`end` — the strategy's config is not in there; the builder already
+  holds whatever object it wants to pass). A strategy passed ready-made keeps
+  the handlers it was constructed with.
 - **The live trader** keeps one broker-backed handler per data role ("bars",
   "quotes", …) and hands its loader that named map; the loader constructs each
   strategy through the builder its registry entry declares, passing a `LiveEnv`
@@ -125,15 +128,20 @@ from quant.backtest.backtester import Backtester
 # The backtester builds the run's replay handler, constructs the strategy with
 # it, then drives the strategy's own run once; the venue simulates fills and
 # prices exits in tradable space (adjusted bars for decisions, raw close for
-# execution).
+# execution). The run is described by explicit knobs — starting capital,
+# pre-load window, feed delay, slippage — not by a strategy config: a run that
+# should mirror a strategy's live assumptions passes the same numbers.
 bt = Backtester(
-    cfg,
-    None,
+    cfg,                       # or None with a strategy_build below
     start,
     end,
     symbol,
+    initial_capital=100_000.0,
+    preload_days=60,
+    data_delay=0,
+    slippage=0.001,
     data_handler=...,
-    strategy_build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
+    strategy_build=lambda env: MyStrategy(cfg, bars=env.handlers["bars"]),
 )
 trades = bt.run_backtest()
 ```

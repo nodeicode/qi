@@ -44,10 +44,8 @@ from quant.backtest.backtester import Backtester
 from quant.config import ConfigSync, FileConfigSource
 from quant.instruments import EquityInstrument, equity_from_tickers, validate_instrument
 from quant.portfolio import Portfolio
-from quant.strategies.example_equity.strategy import (
-    ExampleEquityConfig,
-    ExampleEquityStrategy,
-)
+from quant.strategies.example_equity.config import ExampleEquityConfig
+from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.venue import BacktestExecutionClient, BacktestVenue
 from quant.venue.live import FillReport, LiveExecutionClient
 
@@ -155,11 +153,14 @@ def drive_strategy_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     data_handler = ExampleEquityDataHandler()
     handler = BacktestDataHandler(loader=data_handler.get_data)
     bt = Backtester(
-        cfg,
         ExampleEquityStrategy(cfg, bars=handler),
         START_DATE,
         END_DATE,
         TICKER,
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        data_delay=cfg.DATA_DELAY,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         verbose=False,
         data_handler=data_handler,
         portfolio=pf,
@@ -215,11 +216,14 @@ def drive_live_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     handler = BacktestDataHandler(loader=data_handler.get_data)
     strategy = ExampleEquityStrategy(cfg, bars=handler)
     bt = Backtester(
-        cfg,
         strategy,
         START_DATE,
         END_DATE,
         TICKER,
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        data_delay=cfg.DATA_DELAY,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         verbose=False,
         data_handler=data_handler,
         portfolio=pf,
@@ -246,17 +250,20 @@ def drive_backtest_path(cfg: ExampleEquityConfig, venue: BacktestVenue):
     """The `Backtester` driver (the framework's one-line run)."""
     pf = Portfolio(starting_equity=cfg.INITIAL_CAPITAL)
     bt = Backtester(
-        cfg,
         None,
         START_DATE,
         END_DATE,
         TICKER,
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        data_delay=cfg.DATA_DELAY,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         verbose=False,
         data_handler=ExampleEquityDataHandler(),
         portfolio=pf,
         venue=venue.id,
         strategy_build=lambda env: ExampleEquityStrategy(
-            env.config, bars=env.handlers["bars"]
+            cfg, bars=env.handlers["bars"]
         ),
     )
     trades = bt.run_backtest()

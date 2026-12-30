@@ -37,9 +37,16 @@ the host's small environment object and returns the constructed instance; a
 strategy needing nothing injected registers no builder and is constructed with
 no arguments.
 
+The base owns no config schema. A strategy's ``config`` is its own object (its
+own dataclass, its own field names): the base stores what it is given and never
+reads a field, so nothing downstream can grow a dependency on one strategy's
+notion of a risk limit. The same holds inside the base — the account it hands
+the author body when a venue reports none is built from a documented module
+constant, never from the strategy's config.
+
 Construction validates the declarative surface: callable ``fetch`` and
-``decide`` (naming what is missing), a ``BaseStrategyConfig`` instance, and a
-registered venue id.
+``decide`` (naming what is missing) and a registered venue id when the strategy
+or its config declares one.
 """
 
 from __future__ import annotations
@@ -58,7 +65,6 @@ from quant.order import Order
 from quant.portfolio import Portfolio
 from quant.portfolio.base import Fill
 from quant.portfolio.portfolio import _ReadOnlyPortfolio
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import is_daily_cadence
 from quant.venue import registered_venues, venue_registered
 from quant.venue.base import Venue, to_utc_naive
@@ -81,6 +87,13 @@ class Delivered:
     data: object
     now: pd.Timestamp
     cadence: str | None = None
+
+
+#: Starting equity of the synthetic account the author body sees when the venue
+#: reports no account at all (a venue stub, or a first boot with nothing
+#: attached). It is a property of the engine's last-resort fallback, not of any
+#: strategy, so it is a constant here rather than a value read off a config.
+_DEFAULT_STARTING_EQUITY = 100_000.0
 
 
 def _iso(value: datetime | pd.Timestamp) -> str:
@@ -129,13 +142,14 @@ def _canonical_now(value: object) -> pd.Timestamp:
 class StrategyBase:
     """One class owning the whole decision pipeline.
 
-    Subclasses carry a ``config`` (a ``BaseStrategyConfig`` with declarative
-    ``instruments`` / ``venue`` plus risk/execution fields), implement
-    :meth:`fetch` (the event-driven data entry, an async generator) and
-    :meth:`decide` (the author body returning typed ``Order`` s only), and
-    inherit :meth:`run` plus the dispatch record. Construction rejects a
-    strategy missing ``fetch`` or ``decide``, a non-``BaseStrategyConfig``
-    config, or an unregistered venue id — each error names what is wrong.
+    Subclasses carry a ``config`` — their own object, typically a dataclass of
+    their own fields with no base class — and the two declarations the run
+    needs from it, ``instruments`` and ``venue``. They implement :meth:`fetch`
+    (the event-driven data entry, an async generator) and :meth:`decide` (the
+    author body returning typed ``Order`` s only), and inherit :meth:`run` plus
+    the dispatch record. Construction rejects a strategy missing ``fetch`` or
+    ``decide``, or declaring an unregistered venue id — each error names what
+    is wrong. The config object itself is never inspected.
 
     A subclass taking data handlers overrides ``__init__``, stores them, and
     forwards a config to this constructor; the base stores no handler, so the
@@ -147,7 +161,7 @@ class StrategyBase:
 
     #: Human-readable strategy name (registry key / log prefix).
     name: str = ""
-    #: Strategy-owned config carrying risk/execution fields for the author.
+    #: Strategy-owned config: whatever object the strategy decides it needs.
     config: Any = None
     #: Declared typed instruments the strategy trades (from config).
     instruments: list[Any]
@@ -156,18 +170,15 @@ class StrategyBase:
 
     def __init__(
         self,
-        config: BaseStrategyConfig | None = None,
+        config: object | None = None,
         *,
         monitor_emit: MonitorEmit | None = None,
     ) -> None:
-        config = config if config is not None else getattr(self, "config", None)
-        if not isinstance(config, BaseStrategyConfig):
-            raise TypeError(
-                f"Strategy {type(self).__name__!r} config must be a "
-                "BaseStrategyConfig instance "
-                f"(got {type(config).__name__ if config is not None else 'None'})"
-            )
-        self.config = config
+        # Stored verbatim: a strategy's config is its own business, and a base
+        # that type-checked it would force every strategy onto one schema. A
+        # subclass that assigns ``self.config`` before calling this keeps it.
+        if config is not None:
+            self.config = config
 
         missing: list[str] = []
         if type(self).fetch is StrategyBase.fetch:
@@ -180,9 +191,9 @@ class StrategyBase:
                 f"{', '.join(missing)} — implement the fetch/decide surface"
             )
 
-        self.instruments = list(getattr(config, "instruments", None) or [])
+        self.instruments = list(getattr(self.config, "instruments", None) or [])
         venue = (
-            getattr(config, "venue", None)
+            getattr(self.config, "venue", None)
             or getattr(type(self), "venue", None)
             or getattr(self, "venue", "")
         )
@@ -431,8 +442,7 @@ class StrategyBase:
         else:
             account = getattr(venue, "portfolio", None)
         if account is None:
-            starting = float(getattr(self.config, "INITIAL_CAPITAL", 100_000.0))
-            account = Portfolio(starting_equity=starting)
+            account = Portfolio(starting_equity=_DEFAULT_STARTING_EQUITY)
         return account.read_only()
 
     def _submit(

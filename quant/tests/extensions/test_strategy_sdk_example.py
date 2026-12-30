@@ -25,7 +25,6 @@ from quant.instruments import EquityInstrument
 from quant.order import make_order
 from quant.portfolio import Portfolio, Side
 from quant.strategies import STRATEGY_REGISTRY, get_strategy
-from quant.utils.strategy_config import BaseStrategyConfig
 
 
 # ── the doc's example strategy (mirrors agents/strategy-sdk.md) ──────────────
@@ -40,8 +39,8 @@ def _demo_instrument() -> EquityInstrument:
 
 
 @dataclass
-class DemoMAConfig(BaseStrategyConfig):
-    """A moving-average strategy's config: framework fields + MA windows."""
+class DemoMAConfig:
+    """A moving-average strategy's own config: its knobs, declarations, windows."""
 
     PRE_LOAD_DAYS: int = 60
     INITIAL_CAPITAL: float = 100_000.0
@@ -170,15 +169,15 @@ def test_run_drives_decide_and_buys() -> None:
     """
     cfg = DemoMAConfig()
     bt = Backtester(
-        cfg,
         None,
         "2024-01-02",
         "2024-06-28",
         "SPY",
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         data_handler=SynthDataHandler(),
-        strategy_build=lambda env: DemoMAStrategy(
-            env.config, bars=env.handlers["bars"]
-        ),
+        strategy_build=lambda env: DemoMAStrategy(cfg, bars=env.handlers["bars"]),
     )
     trades = bt.run_backtest()
     assert len(trades) >= 1
@@ -208,9 +207,11 @@ def test_missing_fetch_rejected_at_construction() -> None:
     assert "fetch" in str(exc.value)
 
 
-def test_wrong_config_type_rejected_at_construction() -> None:
-    class BadConfig(StrategyBase):
-        name = "bad_config"
+def test_own_config_accepted_at_construction() -> None:
+    """The base stores the strategy's config object and never type-checks it."""
+
+    class OwnConfig(StrategyBase):
+        name = "own_config"
 
         def __init__(self) -> None:
             self.config = "not-a-config"
@@ -222,9 +223,7 @@ def test_wrong_config_type_rejected_at_construction() -> None:
         def decide(self, data: object, portfolio: object) -> list:
             return []
 
-    with pytest.raises(TypeError) as exc:
-        BadConfig()
-    assert "BaseStrategyConfig" in str(exc.value)
+    assert OwnConfig().config == "not-a-config"
 
 
 # ── end-to-end: one registry line → offline backtest ───────────────────────
@@ -236,15 +235,15 @@ def test_registry_resolves_demo_strategy() -> None:
 def test_offline_backtest_round_trip() -> None:
     cfg = DemoMAConfig()
     bt = Backtester(
-        cfg,
         None,
         "2024-01-02",
         "2024-06-28",
         "SPY",
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         data_handler=SynthDataHandler(),
-        strategy_build=lambda env: DemoMAStrategy(
-            env.config, bars=env.handlers["bars"]
-        ),
+        strategy_build=lambda env: DemoMAStrategy(cfg, bars=env.handlers["bars"]),
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()
