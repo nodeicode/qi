@@ -30,8 +30,10 @@ from __future__ import annotations
 import datetime
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from quant.order import Order, OrderPriceType
@@ -105,6 +107,115 @@ def broker_fill_resolver(
     )
 
 
+class OrderState(StrEnum):
+    """Where one order stands between placement and its terminal outcome.
+
+    A broker fills asynchronously: an accepted order is not a fill, and a filled
+    order may not yet report its price. Tracking the transitions is what lets the
+    client wait for the report instead of either inventing a price or discarding
+    a fill it cannot price.
+    """
+
+    PLACED = "placed"
+    PARTIALLY_FILLED = "partially_filled"
+    FILLED = "filled"
+    REJECTED = "rejected"
+    CANCELED = "canceled"
+    EXPIRED = "expired"
+
+    @property
+    def terminal(self) -> bool:
+        return self in {
+            OrderState.FILLED,
+            OrderState.REJECTED,
+            OrderState.CANCELED,
+            OrderState.EXPIRED,
+        }
+
+    @classmethod
+    def from_broker(cls, status: object) -> OrderState:
+        """Map a broker status string onto a state; unknown reads as placed."""
+        raw = str(status or "").upper()
+        if "PARTIAL" in raw:
+            return cls.PARTIALLY_FILLED
+        if raw in {"FILLED", "FULLY_FILLED"}:
+            return cls.FILLED
+        if "REJECT" in raw:
+            return cls.REJECTED
+        if "CANCEL" in raw:
+            return cls.CANCELED
+        if "EXPIRED" in raw:
+            return cls.EXPIRED
+        return cls.PLACED
+
+
+@dataclass(frozen=True)
+class OrderUpdate:
+    """One transition of one order, stamped when the client observed it."""
+
+    order_id: str
+    state: OrderState
+    filled_qty: float
+    avg_price: float | None
+    status: str
+    observed_at: datetime.datetime
+
+
+class OrderJourney:
+    """Every order this client placed, from submission to terminal state.
+
+    The broker is the authority on the *fill*; this is the authority on what the
+    client has observed about it. A caller can therefore ask what happened to an
+    order it no longer holds, which is the difference between "no fill" and
+    "filled, price not yet reported".
+    """
+
+    def __init__(self) -> None:
+        self._updates: dict[str, list[OrderUpdate]] = {}
+
+    def record(
+        self,
+        order_id: str,
+        state: OrderState,
+        *,
+        filled_qty: float = 0.0,
+        avg_price: float | None = None,
+        status: str = "",
+    ) -> OrderUpdate:
+        update = OrderUpdate(
+            order_id=order_id,
+            state=state,
+            filled_qty=float(filled_qty),
+            avg_price=None if avg_price is None else float(avg_price),
+            status=str(status or ""),
+            observed_at=datetime.datetime.now(datetime.UTC),
+        )
+        self._updates.setdefault(order_id, []).append(update)
+        return update
+
+    def updates(self, order_id: str) -> list[OrderUpdate]:
+        return list(self._updates.get(order_id, ()))
+
+    def state(self, order_id: str) -> OrderState | None:
+        history = self._updates.get(order_id)
+        return history[-1].state if history else None
+
+    def open_orders(self) -> list[str]:
+        """Orders placed but not yet in a terminal state."""
+        return [
+            order_id
+            for order_id, history in self._updates.items()
+            if not history or not history[-1].state.terminal
+        ]
+
+    def summary(self) -> dict[OrderState, int]:
+        counts: dict[OrderState, int] = {}
+        for history in self._updates.values():
+            if history:
+                counts[history[-1].state] = counts.get(history[-1].state, 0) + 1
+        return counts
+
+
 class LiveExecutionClient:
     """Live execution client: gated submission + partial-fill reconciliation.
 
@@ -128,6 +239,11 @@ class LiveExecutionClient:
             Callable[[str, Order, TradingClient], FillReport] | None
         ) = broker_fill_resolver,
         price_source: Callable[[Order], float | None] | None = None,
+        # How long to wait for a filled order to report its price. A broker
+        # accepts an order before the fill settles, so a single immediate read
+        # sees filled_qty>0 with no price and would otherwise have to guess.
+        fill_timeout_s: float = 3.0,
+        fill_poll_s: float = 0.1,
     ) -> None:
         self.venue: Venue | None = venue
         # Shared collections are kept by reference (when passed) so the trader's
@@ -142,6 +258,10 @@ class LiveExecutionClient:
         self._price_source = price_source
         # order_id -> FillReport: reconciled (incl. partial) fill outcomes.
         self._reports: dict[str, FillReport] = {}
+        # order_id -> every observed transition, placement to terminal state.
+        self._journey = OrderJourney()
+        self._fill_timeout_s = float(fill_timeout_s)
+        self._fill_poll_s = float(fill_poll_s)
 
     # ── Typed-order seam (Live orders … venue-bound clients)
     def submit(
@@ -199,6 +319,18 @@ class LiveExecutionClient:
         """Reconciled outcome of the (possibly partial) submitted *order_id*."""
         return self._reports.get(order_id)
 
+    def order_state(self, order_id: str) -> OrderState | None:
+        """Where *order_id* stands, or ``None`` if this client never placed it."""
+        return self._journey.state(order_id)
+
+    def order_journey(self, order_id: str) -> list[OrderUpdate]:
+        """Every transition observed for *order_id*, in order."""
+        return self._journey.updates(order_id)
+
+    def open_orders(self) -> list[str]:
+        """Orders placed but not yet terminal — the set to reconcile by hand."""
+        return self._journey.open_orders()
+
     # ── Internals ─────────────────────────────────────────────────────────
     def _gate_allows(
         self, order: Order, now: datetime.datetime | None
@@ -248,18 +380,20 @@ class LiveExecutionClient:
                 f"no broker client to place order for {order.instrument.symbol}"
             )
         order_id = self._submit_to_broker(order, client)
+        self._journey.record(order_id, OrderState.PLACED, status="accepted")
         # Reconciliation is an injected resolver (the broker's async order
         # surface, or an offline stub). With no resolver, an accepted order is
         # treated as a full fill at the resolved price — the client never
         # invents a partial-fill split without a venue to report it.
-        report = (
-            self._fill_resolver(order_id, order, client)
-            if self._fill_resolver is not None
-            else FillReport(
-                order_id, "FILLED", order.quantity, order.quantity, 0.0, None
-            )
-        )
+        report = self._await_report(order_id, order, client)
         self._reports[order_id] = report
+        self._journey.record(
+            order_id,
+            OrderState.from_broker(report.status),
+            filled_qty=report.filled_qty,
+            avg_price=report.avg_price,
+            status=str(report.status),
+        )
         if report.filled_qty <= 0:
             raise RuntimeError(
                 f"order {order_id} for {order.instrument.symbol} reported no "
@@ -291,6 +425,46 @@ class LiveExecutionClient:
         if self._portfolio is not None:
             self._portfolio.apply_fill(fill)
         return fill
+
+    def _await_report(
+        self, order_id: str, order: Order, client: TradingClient
+    ) -> FillReport:
+        """Poll the broker's report until it carries a usable price.
+
+        An accepted order is not yet a fill, and a fill may arrive before its
+        price does. Reading once and raising discards a fill the account already
+        holds, so the poll waits for the price and records each state it sees; a
+        terminal status or the deadline ends it.
+        """
+        if self._fill_resolver is None:
+            return FillReport(
+                order_id, "FILLED", order.quantity, order.quantity, 0.0, None
+            )
+        deadline = datetime.datetime.now(datetime.UTC) + datetime.timedelta(
+            seconds=self._fill_timeout_s
+        )
+        report = self._fill_resolver(order_id, order, client)
+        while True:
+            priced = report.filled_qty > 0 and (report.avg_price or 0) > 0
+            # A fill is terminal but may still be unpriced: keep waiting for the
+            # price rather than returning a fill the ledger cannot book. Only a
+            # failed state ends the wait early.
+            failed = OrderState.from_broker(report.status) in {
+                OrderState.REJECTED,
+                OrderState.CANCELED,
+                OrderState.EXPIRED,
+            }
+            if priced or failed or datetime.datetime.now(datetime.UTC) >= deadline:
+                return report
+            self._journey.record(
+                order_id,
+                OrderState.from_broker(report.status),
+                filled_qty=report.filled_qty,
+                avg_price=report.avg_price,
+                status=str(report.status),
+            )
+            time.sleep(self._fill_poll_s)
+            report = self._fill_resolver(order_id, order, client)
 
     def _submit_to_broker(self, order: Order, client: TradingClient) -> str:
         """Place the (market or limit) order; return the broker order id."""
