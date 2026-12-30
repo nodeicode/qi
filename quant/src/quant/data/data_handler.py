@@ -1,4 +1,5 @@
 # Alpaca-py imports
+import datetime
 import logging
 import os
 import threading
@@ -19,6 +20,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.requests import GetOptionContractsRequest
 from dotenv import load_dotenv
 
+from quant.data._times import to_naive_utc as _to_naive_utc_ts
 from quant.data.ws import BarSource, BarWorker, MemBarsAggregator, build_bar_source
 from quant.utils.time import (
     _ET,
@@ -93,6 +95,14 @@ class AlpacaDataHandler:
     #: A read whose cadence is not in this set keeps the REST/cache path
     #: authoritative — no stream is started for it.
     _STREAM_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h"})
+
+    #: How far back from "now" a historical request must stop. Alpaca refuses to
+    #: serve SIP inside this window (it is the paid real-time tier), and refuses
+    #: the *whole request* rather than the recent rows — so a tail that reaches
+    #: the present fails even when every older bar in it is permitted. Ending the
+    #: request here lets the cache warm on demand for the part that is served,
+    #: and leaves the live head to the websocket, which is what it is for.
+    _RECENT_SIP_GUARD = datetime.timedelta(minutes=16)
 
     def __init__(
         self,
@@ -628,6 +638,18 @@ class AlpacaDataHandler:
         _et_min = _et_hour * 60 + _et_minute
         return df[(_et_min >= 570) & (_et_min < 960)]  # 9:30-16:00 ET
 
+    def _servable_end(self, end: object) -> str:
+        """*end*, pulled back if it reaches into the window Alpaca denies.
+
+        A request that ends inside the recent-SIP window is refused outright, so
+        the servable end is the earlier of the requested end and the guard
+        boundary. Callers still see a frame: the covered range is returned and the
+        live head arrives from the stream.
+        """
+        requested = _to_naive_utc_ts(end)
+        boundary = pd.Timestamp.now(tz="UTC").tz_localize(None) - self._RECENT_SIP_GUARD
+        return (requested if requested <= boundary else boundary).isoformat()
+
     def _finalize_equity_index(self, df: pd.DataFrame, interval: str) -> pd.DataFrame:
         """Apply RTH filter and return intraday indexes as UTC-naive.
 
@@ -917,14 +939,21 @@ class AlpacaDataHandler:
                     )
 
                 if needs_tail:
-                    # Fetch tail
+                    # Fetch tail, stopping short of the window Alpaca denies so the
+                    # part it does permit is fetched on demand instead of failing
+                    # the read. The remaining head is the stream's job.
+                    tail_end = self._servable_end(end)
                     self.logger.info(
-                        "Fetching missing tail for %s: %s to %s", ticker, cov_max, end
+                        "Fetching missing tail for %s: %s to %s (guard %s)",
+                        ticker,
+                        cov_max,
+                        tail_end,
+                        self._RECENT_SIP_GUARD,
                     )
                     df_tail = self._fetch_api_data(
                         ticker,
                         cov_max.isoformat(),
-                        end,
+                        tail_end,
                         interval,
                         adjustment,
                         use_cache=True,
