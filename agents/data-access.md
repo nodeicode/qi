@@ -58,7 +58,6 @@ can answer in a `kinds` tuple and rejects anything else.
 | `quant/src/quant/data/synthetic_data_handler.py` | `SyntheticDataHandler` — deterministic offline bars (no network/keys); `kinds = ("bars",)` |
 | `quant/src/quant/data/bars.py` | `BARS_COLUMNS` + `validate_bars` — the one frame-shape check |
 | `quant/src/quant/data/_times.py` | canonical tz-naive UTC normalization |
-| `quant/src/quant/data/_registry.py` | `get_datasource` / `register_datasource` / `find_sources` — name-based resolution and discovery |
 | `quant/src/quant/data/cache/` | the on-disk Arrow cache + root resolution |
 
 ## Quickstart — the data primitive offline
@@ -98,12 +97,9 @@ returning an empty frame.
   and trimmed to closed bars.
 - **Another live fast path / admission policy** — build behind the handler;
   only the handler changes.
-- **Registration/discovery** — as the sibling of the venue and strategy
-  registries, handlers resolve by name (`get_datasource`) and a
-  `quant.datasources` entry-point group lets an external distribution register
-  one with no SDK change. A handler MAY declare the
-  `(venue, symbol, kind, cadence)` read keys it can fulfil so `find_sources`
-  can report which registered handlers answer a given read.
+- **Another handler** — construct it and inject it into the strategy that
+  reads it (or add it under its own role in a host's handler map). There is no
+  name registry to register with: the strategy holds the object.
 
 ## Verify
 
