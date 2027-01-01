@@ -1,7 +1,7 @@
 # quant/core — strategy-driven decision core
 
 One decision pipeline shared by **backtest** (`quant/src/quant/backtest/`)
-and **live** (the trader in `quant/live/trader.py`).
+and **live** (a host of your own; `examples/live_host.py` is the recipe).
 
 ## Why
 
@@ -23,7 +23,7 @@ client):
 | | Backtest | Live |
 |---|---|---|
 | **Venue** | backtest session calendar, simulated fills | live session calendar, venue execution client |
-| **Data** | a replay handler passed to the strategy's constructor by `Backtester` | a broker-backed handler passed the same way by the trader |
+| **Data** | a replay handler passed to the strategy's constructor by `Backtester` | a broker-backed handler passed the same way by the host |
 | **Decision body** | `strategy.decide(data, portfolio)` | same `decide` — identical |
 | **Record** | deterministic record | deterministic record — identical shape |
 
@@ -76,11 +76,12 @@ The hosts are the composition roots and inject those handlers:
   `start`/`end` — the strategy's config is not in there; the builder already
   holds whatever object it wants to pass). A strategy passed ready-made keeps
   the handlers it was constructed with.
-- **The live trader** keeps one broker-backed handler per data role ("bars",
-  "quotes", …) and hands its loader that named map; the loader constructs each
-  strategy through the builder its registry entry declares, passing a `LiveEnv`
-  (`handlers`, `client_name`, `config`). A role is what a strategy reads, not
-  which venue serves it, so the same builder works in both environments.
+- **A live host** builds one broker-backed handler per data role ("bars",
+  "quotes", …) and constructs each strategy itself, either directly or by
+  following the builder its registry entry declares with an environment object
+  of the host's own (`handlers`, `client_name`, `config`). A role is what a
+  strategy reads, not which venue serves it, so the same builder works in both
+  environments.
 
 A host that did not write the strategy learns how to build it from
 `quant.strategies.register_strategy(name, cls, build=...)` — nothing is guessed
@@ -107,7 +108,7 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
   [Data handlers](#data-handlers)) — there is no shared data protocol class,
   no locator, and no such thing is owned by the venue.
 - **Leaf helpers** (`quant.core._utils` unless noted)
-  - `tick_dispatch_ns` / `set_tick_dispatch_ns` — the trader's dispatch-jitter
+  - `tick_dispatch_ns` / `set_tick_dispatch_ns` — the host's dispatch-jitter
     context read by the monitor plane
   - `_trim_incomplete_daily_bar` — the backtest data handler's daily-closure trim
   - `closed_bar_asof` / `bar_close_utc` / `is_daily_cadence` — bar-clock math
@@ -117,10 +118,11 @@ the portfolio, then builds the typed order via `make_order(instrument, …)`
 
 ## Usage
 
-### Live (trader.py)
-The trader runs each strategy in its own worker thread:
-`asyncio.run(strategy.run(venue, stop=stop_event))` — no shared engine or tick.
-It builds the strategy first, with the broker-backed handler for its venue.
+### Live (a host of your own)
+The SDK ships no runtime, so the host builds the strategy with the
+broker-backed handler it constructed and calls
+`asyncio.run(strategy.run(venue, stop=stop_event))` in a loop it controls — no
+shared engine or tick. `examples/live_host.py` is the runnable recipe.
 
 ### Backtest
 ```python

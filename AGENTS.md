@@ -13,7 +13,7 @@ private production superset; the public story is `README.md`.
 
 This repo is mid-rebuild: the active contract is the OpenSpec change
 `openspec/changes/lean-quant-engine/` (primitives: venue, portfolio,
-observability, runtime-config; agent-context docs). Its specs are the contract
+observability, data; agent-context docs). Its specs are the contract
 and `tasks.md` is the checklist — read both before working on the SDK shape.
 
 ## 1. Invariants (do not break without discussion)
@@ -60,8 +60,8 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 - Q1 is a **library**, not a CLI — primitives and the pipeline are imported
   directly
   (offline backtest: `Backtester` + `quant.data.SyntheticDataHandler`; live: a
-  runnable `UnifiedTrader` snippet / script). See `docs/quickstart.md` and
-  `docs/deployment.md`.
+  host script of your own — `examples/live_host.py` is the recipe). See
+  `docs/quickstart.md` and `docs/deployment.md`.
 
 ## 4. Layout
 
@@ -71,7 +71,7 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 | `quant/src/quant/data/` | Data source + MemBars fast path + cache |
 | `quant/src/quant/backtest/` | Backtest driver, fill simulation, metrics |
 | `quant/src/quant/strategies/` | `example_equity` + `get_strategy` registry / entry points |
-| `quant/src/quant/live/` | Trader loop, executors, monitor, config, session |
+| `quant/src/quant/live/` | Monitor only (spans + OpenTelemetry emit); a live host is an example, not SDK surface |
 | `quant/src/quant/utils/` | Time, positions, indicators, config helpers |
 | `quant/src/quant/observability.py` | Spans (age ∥ duration) + emitter interface |
 | `quant/tests/` | The one test suite (incl. import-layering + goldens) |
@@ -81,7 +81,7 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 
 ## 5. Closed primitives (counted set — design D11)
 
-The SDK exposes a closed, counted set of **8 primitives** (full index with
+The SDK exposes a closed, counted set of **7 primitives** (full index with
 derivation + tier tags: `docs/primitives.md`; mirrored from the OpenSpec design
 D11). Keep all three in sync when the set changes:
 
@@ -92,15 +92,14 @@ D11). Keep all three in sync when the set changes:
 | 3 | position (`quant.portfolio`) | parity-load-bearing | pinned |
 | 4 | instrument (`quant.instruments`) | parity-load-bearing | port (type) / pinned (ontology root) |
 | 5 | observability (`quant.observability`) | universal-seam | port (emitter) / pinned (span keys) |
-| 6 | config (`quant.config`) | universal-seam | port |
-| 7 | data (`quant.data`) | universal-seam | port |
-| 8 | engine (`quant.core.strategy`) | parity-load-bearing | pinned |
+| 6 | data (`quant.data`) | universal-seam | port |
+| 7 | engine (`quant.core.strategy`) | parity-load-bearing | pinned |
 
 **Parity-load-bearing** = backtest/live disagreement would lie; **universal-seam**
 = every strategy touches it. **Pinned** = the spine (least replaceable);
 **port** = replaceable behind per-port conformance (see
 `quant/tests/extensions/test_conformance_*.py`). A composed convenience (e.g. a
-universe) is a concept (`docs/concepts/`), never a 9th primitive.
+universe) is a concept (`docs/concepts/`), never an 8th primitive.
 
 ## 6. Per-subsystem agent docs (index)
 
@@ -114,10 +113,9 @@ for the area you are changing. Links reference files in this tree (resolve-check
 | [`agents/portfolio.md`](agents/portfolio.md) | portfolio | fills-only Position, aggregation, snapshot/recovery |
 | [`agents/venue.md`](agents/venue.md) | venue | broker+session+account unit (no data), naive-UTC, backtest determinism |
 | [`agents/data-access.md`](agents/data-access.md) | data | concrete handlers and their `get_data` read, settled-bar rule, offline example |
-| [`agents/config.md`](agents/config.md) | config | version-checked poll, local-first, plugin backends |
 | [`agents/observability.md`](agents/observability.md) | observability | spans (age ∥ duration), emitter, extension |
 | [`agents/strategy-sdk.md`](agents/strategy-sdk.md) | strategy authoring | `StrategyBase` fetch/decide/run, strategy-owned handlers injected at construction, the registry `build=` instruction, one registry line, add-a-strategy example |
-| [`agents/live-trading.md`](agents/live-trading.md) | live trader | thin venue orchestrator, broker-as-source-of-truth, no snapshot file |
+| [`agents/live-trading.md`](agents/live-trading.md) | live host | host recipe: build clients → venue → handler → telemetry → own config poll → `strategy.run`; Qi ships no supervisor |
 
 **Scheduled under their owning task groups** (referenced, but not yet shipped):
 per-port conformance/extension docs (instruments, execution, backtest) land

@@ -62,11 +62,12 @@ Qi used to ship an opinionated provisioning + deploy stack (OpenTofu staging/pro
 EC2, SSM-secret bootstrap, a seen-but-unreferenced GitHub Actions deploy
 workflow, and a systemd/shell-script tower). It was fragile, host-specific, and
 a poor default for other operators, so it was removed. Instead Qi documents the
-deployment **contract** — config backends (`file`/`env`/`ssm`), state-dir
-persistence (`trader_state.json`), a graceful-SIGTERM lifecycle, and the OTel
-emit seam — and serves a small set of **example recipes** (a container image
-plus an optional systemd unit, a Coolify/Railway/Fly manifest, a Nomad job with
-Vault) that an operator forks into their own setup. No single recipe is "the
+deployment **contract** — a host that owns credentials, configuration and
+supervision (the broker account is the live state, so there is no
+`trader_state.json`), a graceful-SIGTERM lifecycle, and the OTel emit seam —
+and serves a small set of **example recipes** (`examples/live_host.py`, a
+container image plus an optional systemd unit, a Coolify/Railway/Fly manifest, a
+Nomad job with Vault) that an operator forks into their own setup. No single recipe is "the
 official deployment"; each is a documented starting point.
 
 ## Actionable follow-ups (carried from the lean-engine audit, PR #11)

@@ -28,7 +28,7 @@ attributes, and is complete the moment it is constructed. Nothing is attached
 to a live instance afterwards, so a strategy can never be in a half-wired
 state while it runs.
 
-Who constructs the strategy is the host's business. The live trader and the
+Who constructs the strategy is the host's business. A live host and the
 backtest driver are composition roots: they own the data handlers for their
 environment and build one strategy per configured instance. A host that must
 build a strategy it did not write follow that strategy's registered builder
@@ -145,8 +145,8 @@ class StrategyBase:
     kept on ``self.config`` by the subclass), its instruments, and any data
     handlers. The base reads none of them, so there is no schema to conform to
     and no field it can silently assume. The host that runs the strategy
-    injects its handlers (see the module docstring): the trader through the
-    strategy's registered builder, the backtest driver through
+    injects its handlers (see the module docstring): a live host directly or
+    through the strategy's registered builder, the backtest driver through
     ``strategy_build``.
     """
 

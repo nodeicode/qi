@@ -19,11 +19,11 @@ uv sync
 ```
 
 `uv sync` installs the single `quant` distribution plus the dev toolchain
-(pytest, ruff, ty). The base install is brokerless — alpaca-py/boto3 are
-optional extras (`quant[alpaca]`, `quant[ssm]`) and are **not** required for
-anything in this guide.
+(pytest, ruff, ty). The base install is brokerless — alpaca-py is an
+optional extra (`quant[alpaca]`) and is **not** required for anything in this
+guide.
 
-> Reminder: the broker/AWS deps **are** present in this repo's own dev group so
+> Reminder: the broker dep **is** present in this repo's own dev group so
 > `uv run test` can run the live/golden suites in CI. A clean `pip install
 > quant` elsewhere is truly brokerless — the library runs offline with synthetic
 > bars, and live is an optional extra you never import.
@@ -73,41 +73,34 @@ execution client differ (see `docs/deployment.md`).
 
 ## 3. Paper dry-run (zero-AWS dev mode)
 
-A keyless dev dry-run is just the runtime-config path: poll a local config file
-through `FileConfigSource` + `ConfigSync` and resolve the named strategy. No
-boto3, no Alpaca, no execution:
+Configuration belongs to the host, so a keyless dev dry-run is a small script
+of your own: read a local JSON config file with `json` and resolve the named
+strategy. No SDK config backend, no boto3, no Alpaca, no execution:
 
 ```bash
 uv run python - <<'PY'
 import json
 from pathlib import Path
 
-from quant.config import ConfigSync, FileConfigSource
 from quant.strategies import get_strategy
-from quant.strategies.example_equity.strategy import ExampleEquityConfig
-
-default_cfg = ExampleEquityConfig()
+from quant.strategies.example_equity.config import ExampleEquityConfig
 
 path = Path("paper_config.json")
 if not path.exists():
     path.write_text(json.dumps({"strategies": [{"name": "example_equity"}]}))
 
-sync = ConfigSync(FileConfigSource(path))
 for tick in range(3):
-    cfg = sync.poll()
-    if cfg is not None:
-        for entry in cfg.get("strategies", []):
-            strat = get_strategy(entry["name"])(default_cfg)
-            print(f"tick {tick}: {strat.name} ready (paper)")
-    else:
-        print(f"tick {tick}: config unchanged")
+    payload = json.loads(path.read_text())
+    for entry in payload.get("strategies", []):
+        strategy = get_strategy(entry["name"])(ExampleEquityConfig())
+        print(f"tick {tick}: {strategy.name} ready (paper)")
 print("paper dry-run complete; exiting cleanly")
 PY
 ```
 
-The full paper/live trader turns this poller into a run loop — see
-`docs/deployment.md` for the runnable `UnifiedTrader` snippet (a script or
-systemd unit).
+The full paper/live host turns that read into a run loop around
+`asyncio.run(strategy.run(venue, stop=...))` — see `examples/live_host.py`
+and `docs/deployment.md`.
 
 ## 4. Verify the full suite (optional)
 
@@ -116,13 +109,13 @@ uv run test
 ```
 
 Runs the whole suite (engine + data + backtest + live goldens) under the same
-environment. Expect the full suite to pass (640 tests).
+environment. Expect the full suite to pass (about 500 tests).
 
 ## Next steps
 
 - `docs/extensibility.md` — add your own strategy / data handler / venue / execution client.
 - `docs/architecture.md` — how the one pipeline stays parity-safe.
-- `docs/deployment.md` — paper is the default; the SSM-backed prod path.
+- `docs/deployment.md` — paper is the default; the host owns credentials and config.
 
 ## Notes
 

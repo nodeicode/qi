@@ -81,19 +81,20 @@ GIVEN config naming an unregistered venue
 WHEN the runtime resolves it
 THEN configuration fails with a message listing registered venue names
 
-### Requirement: Venue owns broker auth
+### Requirement: Venue takes the broker clients its host built
 
-A live venue MUST own the broker **auth** used to place orders — a `clients` ledger mapping account names to broker trading clients. A strategy, engine, or trader that holds a live venue MUST obtain broker clients through that venue, never from a data handler or a separately-held ledger. A host MAY inject missing auth into a venue that has none, but the venue remains the single addressed boundary.
+A live venue MUST take the broker `clients` ledger — a mapping of account names to broker trading clients — as a required constructor argument, and MUST NOT read credentials itself. When it is `None` the constructor MUST raise `ValueError` whose message says the venue is built by its host with broker clients and never authenticates on its own. Everything that trades through the venue (its execution client, a data handler reading options metadata) holds that same ledger.
 
-#### Scenario: A venue exposes its auth ledger
-- **GIVEN** a strategy bound to a live venue with broker keys configured
-- **WHEN** the trader needs the account for a strategy
-- **THEN** it obtains the broker clients from the venue's ledger
+#### Scenario: A venue exposes its client ledger
+- **GIVEN** a host that built its broker clients from the environment
+- **WHEN** it constructs a live venue with them
+- **THEN** the venue exposes that ledger and every component it builds trades
+  through it
 
-#### Scenario: A host can inject auth into a venue without it
-- **GIVEN** a venue constructed without broker clients
-- **WHEN** a host wires execution for it
-- **THEN** the host supplies the clients and the venue remains the boundary
+#### Scenario: A venue without clients is refused
+- **GIVEN** a construction call with no ledger
+- **WHEN** the live venue is built
+- **THEN** it raises `ValueError` naming the injected ledger as the requirement
 
 ### Requirement: Venue derives account state into a portfolio
 

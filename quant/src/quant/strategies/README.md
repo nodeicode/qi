@@ -108,7 +108,7 @@ SDK.
 Your strategy participates in steps 1's data production (via `fetch`) and
 step 2's decision only. Scheduling is bar-driven: `fetch` yields one frame per
 closed bar at the cadence it chooses, read through a handler it holds. Nothing
-is declared up front — the series is named at each read call, and the trader
+is declared up front — the series is named at each read call, and the host
 builds one handler per data role and constructs every strategy with the named
 map.
 
@@ -120,7 +120,7 @@ One registry line registers the class under its name:
 register_strategy("my_strategy", MyStrategy)
 ```
 
-A generic host (the live trader) must build the class itself, so a strategy
+A generic host must build the class itself, so a strategy
 that takes a data handler adds the construction instruction as well:
 
 ```python
@@ -131,9 +131,10 @@ register_strategy(
 )
 ```
 
-`env` is the small environment object the host defines — the live trader passes
-a `LiveEnv(handlers, client_name, config)`, where `handlers` maps the role a
-strategy reads ("bars", "quotes", …) to the handler the host built for it. A
+`env` is the small environment object the host defines — an object carrying
+`handlers` (role a strategy reads, e.g. "bars" or "quotes", mapped to the
+handler the host built for it), `client_name` and `config`. Qi defines no such
+type: `BacktestEnv` is the backtest driver's, and a live host passes its own. A
 strategy with several handlers names each role:
 
 ```python

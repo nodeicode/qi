@@ -6,7 +6,7 @@ sizing, and risk exits are owned by the author body, which reads typed
 instruments + the injected Portfolio; these helpers carry only the
 engine-internal bookkeeping the shared decision path needs.
 
-* ``tick_dispatch_ns`` / ``set_tick_dispatch_ns`` — the trader's dispatch-jitter
+* ``tick_dispatch_ns`` / ``set_tick_dispatch_ns`` — the host's dispatch-jitter
   context read by the monitor plane.
 * ``_trim_incomplete_daily_bar`` — the backtest data handler's daily-closure
   trim.
@@ -18,9 +18,9 @@ import contextvars
 
 import pandas as pd
 
-# Dispatch-jitter context (loop → pool → worker start), set by the trader and
-# read by the monitor plane — quant never imports python, and the trader never
-# touches engine internals.
+# Dispatch-jitter context (loop → pool → worker start), set by the host that
+# supervises the run and read by the monitor plane, so a host's own worker
+# wrapper never has to reach into engine internals.
 _tick_dispatch_ctx: contextvars.ContextVar[int] = contextvars.ContextVar(
     "tick_dispatch_ns", default=0
 )
@@ -32,7 +32,7 @@ def tick_dispatch_ns() -> int:
 
 
 def set_tick_dispatch_ns(value: int) -> None:
-    """Set the dispatch wait for the calling thread (trader worker wrapper)."""
+    """Set the dispatch wait for the calling thread (a host's worker wrapper)."""
     _tick_dispatch_ctx.set(max(0, int(value)))
 
 

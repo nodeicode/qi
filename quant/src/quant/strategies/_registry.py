@@ -14,7 +14,7 @@ that are available.
 
 A registration may also carry a **builder**: a callable that takes the
 environment object a host hands over and returns a constructed strategy
-instance. A host that builds strategies it did not write (the live trader reads
+instance. A host that builds strategies it did not write (a deployment host reads
 its configured basket by name) resolves the builder here and follows it, so a
 strategy needing a collaborator injected at construction declares how to
 construct it next to its name instead of leaving the host to guess. A strategy

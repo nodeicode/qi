@@ -76,13 +76,13 @@ nothing to frames with no fills.
 ### Requirement: Stdlib-logging bridge is additive and never blocks
 
 An in-repo `logging.Handler` MUST bridge standard log lines to OpenTelemetry
-log records, attached idempotently to the trader and strategy loggers at
+log records, attached idempotently to the host and strategy loggers at
 boot. Existing console/file handlers keep running — the bridge is additive.
 Without the `quant[otel]` extra the bridge MUST NOT be installed and `emit`
 is a no-op at zero cost.
 
 #### Scenario: Log lines reach the logs lane
 - **GIVEN** monitoring enabled with OpenTelemetry installed
-- **WHEN** the trader or a strategy logs a line above the bridge level
+- **WHEN** the host or a strategy logs a line above the bridge level
 - **THEN** the line is forwarded to the OpenTelemetry log lane without
   blocking the producer

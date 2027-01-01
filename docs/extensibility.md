@@ -397,7 +397,6 @@ distinct). No pipeline modification needed.
 | Execution client | `submit(order, now=…, cadence=…) -> Fill`; backtest fills simulated in `quant.venue.backtest`, live fills reconciled in `quant.venue.live` | `quant.venue` |
 | Observability | `Span` + `Emitter` | `quant.observability` |
 | Portfolio | fills-only state machine | `quant.portfolio` |
-| Config | `ConfigSource` backend, registered by name | `quant.config` |
 
 Each seam's invariants and extension points are detailed in its `agents/*.md`
 doc — see the index in `AGENTS.md`.

@@ -1,8 +1,8 @@
 """Dependency surface tests (group 7.4 / 7.2).
 
 Guards the lean base install:
-  - the base import graph (core/backtest/config/portfolio/venue/utils/
-    observability) never pulls ``alpaca``/``boto3`` at import time (brokerless);
+  - the base import graph (core/backtest/portfolio/venue/utils/observability)
+    never pulls ``alpaca``/``boto3`` at import time (brokerless);
   - no shipped module imports the dropped ``ta-lib`` / ``numba`` indicator
     stack (7.2) — the indicator library + cpp_native were already cut.
 """
@@ -19,7 +19,6 @@ _BASE_MODULES = (
     "quant",  # package __init__ (empty) + the import chain below
     "quant.core",
     "quant.backtest",
-    "quant.config",
     "quant.portfolio",
     "quant.venue",
     "quant.utils",

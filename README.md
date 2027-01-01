@@ -42,8 +42,9 @@ print("entries:", len(trades))
 PY
 ```
 
-A keyless dev dry-run polls a local config file via `FileConfigSource` + `ConfigSync`;
-live is a runnable `UnifiedTrader` snippet — see `docs/quickstart.md` (full
+A keyless dev dry-run is a short script that reads a local JSON config;
+live is a runnable host of your own (`examples/live_host.py`) — see
+`docs/quickstart.md` (full
 <5-minute clone→backtest→paper guide) and `docs/deployment.md` (live/systemd).
 `docs/extensibility.md` covers adding your own strategy / data handler / venue.
 
@@ -57,7 +58,7 @@ src/quant/            # the SDK — one distribution
   data/               # data handlers + live stream/in-memory store + cache
   backtest/           # driver, fill simulation, metrics
   strategies/         # example_equity (reference) + registry/entry-points
-  live/               # trader loop, executors, monitor, config, session
+  live/monitor/       # spans + OpenTelemetry emit (no runtime, no supervisor)
   observability.py    # spans (age ∥ duration) + emitter interface
   utils/              # time, positions, indicators, config
 ```

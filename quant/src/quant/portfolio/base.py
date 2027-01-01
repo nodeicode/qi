@@ -217,8 +217,8 @@ class Position:
 
         ``entry_time`` is carried verbatim (the original timestamp object, not
         a string) and ``extras`` carries the canonical-schema extras payload,
-        so recovery rebuilds an equal position; the trader's JSON layer
-        stringifies timestamps on write and ``_from_snapshot`` parses them back.
+        so recovery rebuilds an equal position; a host's JSON layer stringifies
+        timestamps on write and ``_from_snapshot`` parses them back.
         """
         return {
             "venue": self.venue,

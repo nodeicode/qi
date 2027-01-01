@@ -34,7 +34,7 @@ MUST be rejected at load with no migration shim.
 
 #### Scenario: Declarative strategy satisfies the protocol
 - **GIVEN** a strategy class on the `StrategyBase` surface
-- **WHEN** it is used by the backtester and the live trader
+- **WHEN** it is used by the backtester and by a live host
 - **THEN** both drive the identical `run` over the same `fetch`/`decide`
 
 #### Scenario: Legacy 3-method strategy clearly rejected

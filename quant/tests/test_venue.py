@@ -51,14 +51,29 @@ CAL = FakeCalendar(
     }
 )
 
+# A venue is always handed the clients ledger its host built; these tests never
+# reach the broker, so an opaque stand-in is enough.
+CLIENTS = {"paper": object()}
+
+
+def _alpaca(**kwargs) -> AlpacaVenue:
+    """Construct a live venue with the injected clients ledger it requires."""
+    return AlpacaVenue(clients=CLIENTS, **kwargs)
+
 
 # ── cohesive unit ─────────────────────────────────────────────────────
 def test_venue_is_cohesive_unit() -> None:
     ec = object()
-    venue = AlpacaVenue(execution_client=ec, calendar=CAL)
+    venue = _alpaca(execution_client=ec, calendar=CAL)
     assert venue.id == "alpaca"
     assert venue.execution_client is ec
     assert isinstance(venue.session_for(_d(DAY, 15, 0)), SessionDay)
+
+
+def test_live_venue_requires_injected_clients() -> None:
+    """The venue never reads credentials: the host injects the ledger."""
+    with pytest.raises(ValueError, match="injected clients ledger"):
+        AlpacaVenue(clients=None, calendar=CAL)
 
 
 def test_a_venue_serves_no_market_data() -> None:
@@ -69,7 +84,7 @@ def test_a_venue_serves_no_market_data() -> None:
     or a ``data_source`` slot would put a second, diverging read path back on
     the parity-critical object, so the surface is asserted absent.
     """
-    for venue in (BaseVenue(), BacktestVenue(), AlpacaVenue(calendar=CAL)):
+    for venue in (BaseVenue(), BacktestVenue(), _alpaca(calendar=CAL)):
         assert not hasattr(venue, "get_data"), f"{type(venue).__name__} serves data"
         assert not hasattr(venue, "data_source"), (
             f"{type(venue).__name__} holds a data source"
@@ -82,21 +97,21 @@ def test_a_venue_serves_no_market_data() -> None:
 
 # ── session / calendar ────────────────────────────────────────────────
 def test_open_and_closed_windows() -> None:
-    venue = AlpacaVenue(calendar=CAL)
+    venue = _alpaca(calendar=CAL)
     assert venue.is_open_at(_d(DAY, 15, 0)) is True
     assert venue.is_open_at(_d(DAY, 9, 0)) is False  # before open
     assert venue.is_open_at(_d(DAY, 22, 0)) is False  # after close
 
 
 def test_holiday_not_open() -> None:
-    venue = AlpacaVenue(calendar=CAL)
+    venue = _alpaca(calendar=CAL)
     s = venue.session_for(_d(HOLIDAY, 12, 0))
     assert s.open_on_date is False
     assert venue.is_open_at(_d(HOLIDAY, 12, 0)) is False
 
 
 def test_rollover_recomputes() -> None:
-    venue = AlpacaVenue(calendar=CAL)
+    venue = _alpaca(calendar=CAL)
     day1 = venue.session_for(_d(DAY, 15, 0))
     day2 = venue.session_for(_d(NEXT_DAY, 15, 0))
     assert day1.on == DAY
@@ -104,7 +119,7 @@ def test_rollover_recomputes() -> None:
 
 
 def test_calendar_unavailable_falls_back_to_defaults() -> None:
-    venue = AlpacaVenue(calendar=None)  # no calendar -> documented defaults
+    venue = _alpaca(calendar=None)  # no calendar -> documented defaults
     s = venue.session_for(_d(DAY, 15, 0))
     assert s.open.hour == 13 and s.open.minute == 30
     assert s.close.hour == 20 and s.close.minute == 0
@@ -116,7 +131,7 @@ def test_fallback_logs_not_raises() -> None:
         def open_close_for(self, on):
             raise RuntimeError("calendar down")
 
-    venue = AlpacaVenue(calendar=_Boom())
+    venue = _alpaca(calendar=_Boom())
     s = venue.session_for(_d(DAY, 15, 0))  # must not raise
     assert isinstance(s, SessionDay)
 
@@ -180,7 +195,9 @@ def test_calendar_branch_applies_force_close_buffer() -> None:
 # ── registration / discovery ──────────────────────────────────────────
 def test_venue_by_name_resolves_builtins() -> None:
     assert isinstance(venue_by_name("backtest"), BacktestVenue)
-    assert isinstance(venue_by_name("alpaca"), AlpacaVenue)
+    # A live venue is resolved with the clients ledger its host built, the
+    # same way the host constructs it directly.
+    assert isinstance(venue_by_name("alpaca", clients=CLIENTS), AlpacaVenue)
 
 
 def test_unknown_venue_rejected_with_names() -> None:
