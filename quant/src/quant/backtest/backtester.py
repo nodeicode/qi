@@ -23,10 +23,11 @@ Architecture (strategy-driven):
 
 A single ``run_backtest`` drives everything.
 
+
 Usage
 -----
 >>> from quant.backtest import Backtester
->>> bt = Backtester(config, strategy, "2024-01-01", "2024-06-01", "SPY")
+>>> bt = Backtester(strategy, "2024-01-01", "2024-06-01", "SPY")
 >>> trades = bt.run_backtest()
 >>> bt.compute_equity_curve()
 >>> metrics = bt.calculate_performance_metrics()
@@ -36,12 +37,11 @@ exist until the run starts. Pass ``strategy_build`` instead of an instance and
 the backtester constructs the strategy with it::
 
 >>> bt = Backtester(
-...     config,
 ...     None,
 ...     "2024-01-01",
 ...     "2024-06-01",
 ...     "SPY",
-...     strategy_build=lambda env: MyStrategy(env.config, bars=env.handlers["bars"]),
+...     strategy_build=lambda env: MyStrategy(bars=env.handlers["bars"]),
 ... )
 """
 
@@ -58,7 +58,6 @@ import pandas as pd
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.backtest.base_backtest import BaseBacktester
 from quant.core import StrategyBase
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import (
     BacktestExecutionClient,
     registered_venues,
@@ -75,15 +74,15 @@ class BacktestEnv:
     this run's replay handler for it, so a builder hands over as many as its
     strategy declares and the strategy itself only ever sees constructor
     arguments. ``window`` is the ``(preload_start, end_date)`` span those
-    handlers serve (pre-run bars feed lookback only), ``start`` / ``end`` the
-    run window as the driver holds it, and ``config`` the run config.
+    handlers serve (pre-run bars feed lookback only) and ``start`` / ``end`` the
+    run window as the driver holds it. The environment carries no config: a
+    strategy's config is its own object, and the builder already knows it.
     """
 
     handlers: dict[str, BacktestDataHandler]
     window: tuple[str, str]
     start: str
     end: str
-    config: BaseStrategyConfig
 
 
 class Backtester(BaseBacktester):
@@ -91,28 +90,40 @@ class Backtester(BaseBacktester):
 
     def __init__(
         self,
-        config: BaseStrategyConfig,
         strategy,
         start_date: str,
         end_date: str,
         ticker: str,
-        verbose: bool = False,
+        *,
+        initial_capital: float = 100_000.0,
+        preload_days: int = 60,
+        data_delay: int = 0,
+        slippage: float = 0.001,
+        strategy_build: Callable[[BacktestEnv], StrategyBase] | None = None,
+        data_handlers: Mapping[str, Any] | None = None,
         data_handler=None,
         portfolio=None,
         venue: str = "backtest",
-        *,
-        strategy_build: Callable[[BacktestEnv], StrategyBase] | None = None,
-        data_handlers: Mapping[str, Any] | None = None,
+        verbose: bool = False,
     ):
         if strategy is None and strategy_build is None:
             raise ValueError(
                 "Backtester needs a strategy: pass the instance to run, or a "
                 "strategy_build callable that constructs one with this run's "
                 "replay handler (strategy_build=lambda env: "
-                'Strategy(env.config, bars=env.handlers["bars"]))'
+                'Strategy(bars=env.handlers["bars"]))'
             )
         super().__init__(
-            config, strategy, start_date, end_date, ticker, verbose, data_handler
+            strategy,
+            start_date,
+            end_date,
+            ticker,
+            initial_capital=initial_capital,
+            preload_days=preload_days,
+            data_delay=data_delay,
+            slippage=slippage,
+            data_handler=data_handler,
+            verbose=verbose,
         )
         # How this run constructs its strategy, when the caller did not hand one
         # ready-made: the replay handlers exist only once the run starts, so a
@@ -133,7 +144,7 @@ class Backtester(BaseBacktester):
         if self.portfolio is None:
             from quant.portfolio import Portfolio  # noqa: PLC0415
 
-            self.portfolio = Portfolio(starting_equity=float(self.initial_capital))
+            self.portfolio = Portfolio(starting_equity=self.initial_capital)
 
         # Resolve the declared venue id at construction (Venue resolved from the
         # strategy declaration): a registered id builds a run
@@ -216,7 +227,7 @@ class Backtester(BaseBacktester):
     def preload_start(self) -> str:
         """The earliest instant this run may serve (lookback opens before it)."""
         return (
-            pd.Timestamp(self.start_date) - pd.Timedelta(days=self.config.PRE_LOAD_DAYS)
+            pd.Timestamp(self.start_date) - pd.Timedelta(days=self.preload_days)
         ).isoformat()
 
     # ==================================================================
@@ -226,7 +237,8 @@ class Backtester(BaseBacktester):
     def _build_execution_client(self) -> BacktestExecutionClient:
         """Bundle the run ledger + the price source into the backtest fill engine."""
         client = BacktestExecutionClient(
-            config=getattr(self.strategy, "config", self.config),
+            data_delay=self.data_delay,
+            slippage_factor=self.slippage,
             ticker=self.ticker,
             logger=self.logger,
             source=self._source,
@@ -280,7 +292,6 @@ class Backtester(BaseBacktester):
                     window=(self.preload_start, self.end_date),
                     start=self.start_date,
                     end=self.end_date,
-                    config=self.config,
                 )
             )
         execution_client = self._build_execution_client()

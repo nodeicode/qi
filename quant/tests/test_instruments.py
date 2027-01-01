@@ -29,7 +29,7 @@ from quant.portfolio.base import Side
 
 
 class _FixtureConfig:
-    """Minimal stand-in for a ``BaseStrategyConfig`` carrying ``TICKERS``."""
+    """Minimal stand-in for a strategy config carrying a ``TICKERS`` list."""
 
     TICKERS: ClassVar[list[str]] = ["SPY", "QQQ"]
 

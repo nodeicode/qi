@@ -16,6 +16,10 @@ running equity) and speaks two surfaces:
   so fills price on closed tradable bars, honor the entry/exit timing rules,
   and record into the same ledger that ``Backtester.compute_equity_curve`` /
   ``calculate_performance_metrics`` read.
+
+The fill knobs (feed delay, slippage factor, optional per-share slippage) are
+plain constructor arguments: the driver that owns the run passes its own
+values, and the client reads no strategy config.
 """
 
 from __future__ import annotations
@@ -30,7 +34,6 @@ from quant.instruments.base import Instrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Position, Side
 from quant.utils.fills import apply_slippage, calculate_fill_time, tradable_close_at
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue.base import (
     DEFAULT_CLOSE,
     DEFAULT_OPEN,
@@ -49,13 +52,18 @@ class BacktestExecutionClient:
     client). Fills price on the closed signal bar's *tradable* close — the
     engine feeds the closed bar's price, so the author body ran on adjusted
     bars while the fill is in tradable space — honor the entry/exit timing
-    rules (``T+I+DATA_DELAY`` with slippage), and record into the injected
-    run ledger (positions, ``trade_log``, ``running_equity``) from which the
-    backtester computes the equity curve and performance metrics.
+    rules (bar close + interval + feed delay, with slippage), and record into
+    the injected run ledger (positions, ``trade_log``, ``running_equity``) from
+    which the backtester computes the equity curve and performance metrics.
 
     The ledger lists are injected by reference, so ``Backtester`` keeps its
     own ``trade_log`` / positions attributes and reads the run's results back
     from this client after ``force_close_remaining``.
+
+    ``data_delay`` (minutes) shifts the fill clock past the bar close, and
+    ``slippage_factor`` / ``slippage_per_share`` move the fill against the
+    trader — the same three values a live venue's delayed feed and quote spread
+    impose, so a simulated fill lands where a real one would.
 
     Gating: an order outside the fill rules is not filled and never touches
     the portfolio — a MARKET order fills at the tradable price; a LIMIT order
@@ -69,7 +77,9 @@ class BacktestExecutionClient:
     def __init__(
         self,
         *,
-        config: BaseStrategyConfig | None = None,
+        data_delay: int = 0,
+        slippage_factor: float = 0.0,
+        slippage_per_share: float = 0.0,
         ticker: str | None = None,
         logger: logging.Logger | None = None,
         df_manage: pd.DataFrame | None = None,
@@ -84,7 +94,12 @@ class BacktestExecutionClient:
         update_reason_stats: Callable[[dict], None] | None = None,
         price_source: Callable[[Order], float | None] | None = None,
     ) -> None:
-        self.config = config
+        # Fill knobs, as given by the host that owns the run. A negative delay
+        # would clock fills before the bar that produced them, so it is floored
+        # at zero; the slippage values pass through untouched.
+        self._data_delay: int = max(0, int(data_delay or 0))
+        self._slippage_factor: float = float(slippage_factor)
+        self._slippage_per_share: float = float(slippage_per_share)
         self.ticker = ticker
         self._log = logger or logging.getLogger(__name__)
 
@@ -129,24 +144,6 @@ class BacktestExecutionClient:
     def running_equity(self) -> float:
         return self._running_equity
 
-    @property
-    def _fill_config(self) -> BaseStrategyConfig | None:
-        """Strategy config the fill path reads fill knobs from.
-
-        The backtest fill path prices and clocks fills from strategy-owned
-        knobs (``DATA_DELAY``) plus the entry/exit tick cadence the engine
-        passes per submission; ``None`` when no strategy config is attached.
-        """
-        return self.config
-
-    def _data_delay(self) -> int:
-        """Strategy-config ``DATA_DELAY`` (minutes), 0 when unset."""
-        cfg = self._fill_config
-        try:
-            return max(0, int(getattr(cfg, "DATA_DELAY", 0) or 0))
-        except (TypeError, ValueError):
-            return 0
-
     # ── entry/exit fill simulation (typed-order seam) ────────────────────
     def submit(
         self,
@@ -160,15 +157,16 @@ class BacktestExecutionClient:
 
         Two pricing paths share one seam. With a tick timestamp (*now*), the
         fill is priced on the tradable (raw) close of the first closed bar at/
-        after the fill clock ``T+I+DATA_DELAY`` (``calculate_fill_time``) — the
-        author body ran on adjusted bars while execution is in tradable space
-        with per-side slippage. Without a clock (direct seam calls), the fill
-        prices at the injected ``price_source`` with the same limit-crossing
-        rule. Both paths route through ``_apply_fill``, so every applied fill
-        books its realized dollar PnL (via ``Instrument.pnl``) immediately and
-        a full close also appends the trade-log entry; an order with no
-        resolvable positive price (or an unfilled limit), or with no attached
-        portfolio to apply to, reports ``None``. ``reference_price`` is
+        after the fill clock (bar close plus the configured feed delay, via
+        ``calculate_fill_time``) — the author body ran on adjusted bars while
+        execution is in tradable space with per-side slippage. Without a clock
+        (direct seam calls), the fill prices at the injected ``price_source``
+        with the same limit-crossing rule. Both paths route through
+        ``_apply_fill``, so every applied fill books its realized dollar PnL
+        (via ``Instrument.pnl``) immediately and a full close also appends the
+        trade-log entry; an order with no resolvable positive price (or an
+        unfilled limit), or with no attached portfolio to apply to, reports
+        ``None``. ``reference_price`` is
         accepted for shared-loop parity with the live client and unused here.
         """
         # Qty floor aligned with the live seam: any positive quantity fills
@@ -185,11 +183,8 @@ class BacktestExecutionClient:
             return None
         now_ts = pd.Timestamp(now) if now is not None else None
         if now_ts is not None:
-            fill_config = self._fill_config
-            if fill_config is None:
-                return None  # pricing a tick fill requires the strategy config
             cadence = cadence or self._cadence or "1h"
-            fill_time = calculate_fill_time(now_ts, cadence, self._data_delay())
+            fill_time = calculate_fill_time(now_ts, cadence, self._data_delay)
             self._ensure_manage(order.instrument, cadence)
             df_entry = self._slice_manage(start=fill_time)
             if df_entry.empty:
@@ -208,7 +203,13 @@ class BacktestExecutionClient:
             if raw_market <= 0:
                 return None
             direction = 1 if order.side is Side.BUY else -1
-            market = apply_slippage(fill_config, raw_market, direction, is_entry=True)
+            market = apply_slippage(
+                self._slippage_factor,
+                self._slippage_per_share,
+                raw_market,
+                direction,
+                is_entry=True,
+            )
             fill_price = self._resolve_fill_price(order, market)
             if fill_price is None or fill_price <= 0:
                 return None
@@ -383,9 +384,6 @@ class BacktestExecutionClient:
         )
         if order.quantity <= 0:
             return
-        fill_config = self._fill_config
-        if fill_config is None:
-            return
         self._ensure_manage(instrument, self._cadence)
         if self.df_manage.empty:
             return
@@ -405,7 +403,13 @@ class BacktestExecutionClient:
             )
             return
         side_dir = 1 if side is Side.BUY else -1
-        market = apply_slippage(fill_config, raw_market, side_dir, is_entry=False)
+        market = apply_slippage(
+            self._slippage_factor,
+            self._slippage_per_share,
+            raw_market,
+            side_dir,
+            is_entry=False,
+        )
         fill_price = self._resolve_fill_price(order, market)
         if fill_price is None or fill_price <= 0:
             return

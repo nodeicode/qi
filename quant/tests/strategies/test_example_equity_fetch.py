@@ -19,6 +19,7 @@ import pandas as pd
 
 from quant.backtest.backtest_data_handler import BacktestDataHandler
 from quant.portfolio import Portfolio
+from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.venue import BacktestExecutionClient, BacktestVenue
 
@@ -50,7 +51,8 @@ def _run_backtest_once() -> list[dict]:
     strategy = ExampleEquityStrategy(cfg, bars=handler)
     venue = BacktestVenue()
     client = BacktestExecutionClient(
-        config=cfg,
+        data_delay=cfg.DATA_DELAY,
+        slippage_factor=cfg.BASE_SLIPPAGE_FACTOR,
         ticker=TICKER,
         df_manage=frame.sort_index(),
         active_positions=[],

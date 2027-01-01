@@ -1,10 +1,9 @@
-"""Validation on the declarative ``BaseStrategyConfig`` (spec `strategy-sdk`).
+"""Validation on ``ExampleEquityConfig`` — the reference strategy's own config.
 
-Covers the config-contract reshaped in 3.4: the engine-driven knobs
-(``INTERVAL``/``MANAGE_INTERVAL``/``CAPITAL_PER_TRADE``/``TICKERS``/option
-strikes) are dropped, the declarative ``instruments``/``venue``
-fields are added, and an otherwise-invalid config is rejected at construction
-naming the offending field.
+A strategy owns its config, so the checks here are the example's: each value it
+declares has a domain that keeps a run from breaking quietly, an invalid value
+is rejected at construction naming the offending field, and the "feature
+disabled" sentinels real configs use stay legal.
 """
 
 from __future__ import annotations
@@ -12,10 +11,9 @@ from __future__ import annotations
 import pytest
 
 from quant.instruments import EquityInstrument
-from quant.utils.strategy_config import BaseStrategyConfig
+from quant.strategies.example_equity.config import ExampleEquityConfig
 
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
-_SUB = (_SPY, "bars", "1h")
 
 
 def _kwargs(**overrides) -> dict:
@@ -36,17 +34,16 @@ def _kwargs(**overrides) -> dict:
     return base
 
 
-def test_valid_declarative_config_constructs() -> None:
-    cfg = BaseStrategyConfig(**_kwargs())
+def test_valid_config_constructs() -> None:
+    cfg = ExampleEquityConfig(**_kwargs())
     assert cfg.instruments == [_SPY]
-    assert cfg.instruments  # declarations are instruments + venue only
     assert cfg.venue == "backtest"
 
 
-def test_dropped_engine_knobs_are_no_longer_config_fields() -> None:
-    """The engine-driven knobs the author no longer controls must not be part
-    of the config contract — cadence/sizing/tickers moved onto declarations."""
-    cfg = BaseStrategyConfig(**_kwargs())
+def test_engine_knobs_are_not_config_fields() -> None:
+    """Cadence, sizing and ticker knobs belong to the strategy body, not the
+    config: passing one is a contract mistake."""
+    cfg = ExampleEquityConfig(**_kwargs())
     for knob in (
         "INTERVAL",
         "MANAGE_INTERVAL",
@@ -56,17 +53,16 @@ def test_dropped_engine_knobs_are_no_longer_config_fields() -> None:
         "MIN_SPREAD_WIDTH",
         "OPTION_STRIKE_METHOD",
     ):
-        assert not hasattr(cfg, knob), f"{knob} should be dropped from the config"
+        assert not hasattr(cfg, knob), f"{knob} should not be a config field"
 
     with pytest.raises(TypeError):
-        # Passing a dropped knob as an init kwarg is a contract mistake.
-        BaseStrategyConfig(**_kwargs(INTERVAL="1h"))
+        ExampleEquityConfig(**_kwargs(INTERVAL="1h"))
 
 
 def test_sentinel_disable_values_are_allowed() -> None:
-    # Real strategies use -1 / 999 as "feature disabled" sentinels — these
-    # must NOT be rejected by validation.
-    cfg = BaseStrategyConfig(
+    # Real configs use -1 / 999 as "feature disabled" sentinels — these must
+    # NOT be rejected by validation.
+    cfg = ExampleEquityConfig(
         **_kwargs(
             STOP_LOSS_PERCENT=999,
             TAKE_PROFIT_PERCENT=-1.0,
@@ -76,25 +72,19 @@ def test_sentinel_disable_values_are_allowed() -> None:
 
 
 def test_canonical_reference_config_resolves() -> None:
-    # spec `strategy-sdk` "Declarative reference config resolves" — the
-    # canonical `example_equity` config, shaped against the 3.4 declaration set
-    # (the framework risk fields keep their current names until the reference
-    # strategy rewrite lands; the declarative fields are already lowercase).
-    cfg = BaseStrategyConfig(
+    """The shipped example config is the shape a host reads its knobs from."""
+    cfg = ExampleEquityConfig(
         instruments=[_SPY],
         venue="backtest",
         INITIAL_CAPITAL=100_000.0,
-        MAX_CONCURRENT_POSITIONS=1,
         PRE_LOAD_DAYS=60,
         STOP_LOSS_PERCENT=0.05,
         TAKE_PROFIT_PERCENT=-1.0,
-        USE_TRAIL_LOSS=False,
         MAX_HOLDING_MINUTES=60 * 24 * 30,
-        MIN_SIGNAL_CONFIDENCE=0.0,
         BASE_SLIPPAGE_FACTOR=0.001,
     )
     assert cfg.venue == "backtest"
-    assert cfg.instruments  # declarations are instruments + venue only
+    assert cfg.instruments  # the declarations the run routes on
     assert cfg.INITIAL_CAPITAL == 100_000.0
 
 
@@ -106,8 +96,6 @@ def test_canonical_reference_config_resolves() -> None:
         {"INITIAL_CAPITAL": -100},
         {"MAX_CONCURRENT_POSITIONS": 0},
         {"MAX_HOLDING_MINUTES": 0},
-        {"MIN_SIGNAL_CONFIDENCE": -0.1},
-        {"MIN_SIGNAL_CONFIDENCE": 1.1},
         {"BASE_SLIPPAGE_FACTOR": -0.01},
         {"DATA_DELAY": -1},
         {"BARS_LOOKBACK_DAYS": 0},
@@ -117,12 +105,12 @@ def test_canonical_reference_config_resolves() -> None:
 )
 def test_invalid_config_raises_value_error(overrides):
     with pytest.raises(ValueError):
-        BaseStrategyConfig(**_kwargs(**overrides))
+        ExampleEquityConfig(**_kwargs(**overrides))
 
 
 def test_error_message_lists_all_violations() -> None:
     with pytest.raises(ValueError) as exc_info:
-        BaseStrategyConfig(
+        ExampleEquityConfig(
             **_kwargs(
                 MAX_CONCURRENT_POSITIONS=0,
                 instruments="bad",
@@ -133,12 +121,3 @@ def test_error_message_lists_all_violations() -> None:
     assert "MAX_CONCURRENT_POSITIONS" in message
     assert "instruments" in message
     assert "venue" in message
-
-
-def test_bad_field_names_accepted_values() -> None:
-    """A bad field value names the field and the accepted values."""
-    with pytest.raises(ValueError) as exc_info:
-        BaseStrategyConfig(**_kwargs(MIN_SIGNAL_CONFIDENCE=1.5))
-    message = str(exc_info.value)
-    assert "MIN_SIGNAL_CONFIDENCE" in message
-    assert "[0, 1]" in message

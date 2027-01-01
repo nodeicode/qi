@@ -195,6 +195,15 @@ class LiveExecutionClient:
             )
             raise
 
+    @property
+    def portfolio(self) -> Portfolio | None:
+        """The ledger this client applies its reconciled fills to.
+
+        The venue's account access reads the portfolio from its execution
+        client, so the live client exposes the one it was wired with.
+        """
+        return self._portfolio
+
     def order_report(self, order_id: str) -> FillReport | None:
         """Reconciled outcome of the (possibly partial) submitted *order_id*."""
         return self._reports.get(order_id)

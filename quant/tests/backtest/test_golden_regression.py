@@ -37,16 +37,17 @@ FIXTURE = Path(__file__).parent / "fixtures" / "golden_equity_daily.json"
 def _run_once() -> dict:
     cfg = make_config()
     bt = Backtester(
-        cfg,
         None,
         START_DATE,
         END_DATE,
         TICKER,
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        data_delay=cfg.DATA_DELAY,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         verbose=False,
         data_handler=FakeDataHandler(days=60),
-        strategy_build=lambda env: GoldenEquityStrategy(
-            env.config, bars=env.handlers["bars"]
-        ),
+        strategy_build=lambda env: GoldenEquityStrategy(cfg, bars=env.handlers["bars"]),
     )
     trades = bt.run_backtest()
     bt.compute_equity_curve()
@@ -123,11 +124,14 @@ def test_realized_fallback_dedupes_same_timestamp_trades() -> None:
 
     cfg = make_config()
     bt = Backtester(
-        cfg,
         GoldenEquityStrategy(cfg),
         START_DATE,
         END_DATE,
         TICKER,
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        data_delay=cfg.DATA_DELAY,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         verbose=False,
         data_handler=_NoDaily(days=60),
     )
@@ -176,11 +180,14 @@ def test_realized_fallback_dedupes_start_date_exit() -> None:
 
     cfg = make_config()
     bt = Backtester(
-        cfg,
         GoldenEquityStrategy(cfg),
         START_DATE,
         END_DATE,
         TICKER,
+        initial_capital=cfg.INITIAL_CAPITAL,
+        preload_days=cfg.PRE_LOAD_DAYS,
+        data_delay=cfg.DATA_DELAY,
+        slippage=cfg.BASE_SLIPPAGE_FACTOR,
         verbose=False,
         data_handler=_NoDaily(days=60),
     )

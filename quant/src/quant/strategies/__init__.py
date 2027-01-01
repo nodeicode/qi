@@ -54,7 +54,6 @@ register_strategy(
 __all__ = [
     "STRATEGY_ENTRY_POINT_GROUP",
     "STRATEGY_REGISTRY",
-    "ExampleEquityConfig",
     "ExampleEquityStrategy",
     "StrategyBuilder",
     "get_builder",

@@ -15,7 +15,6 @@ import pytest
 
 from quant.core import StrategyBase
 from quant.live.trader import UnifiedTrader
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import register_venue, venue_registered
 
 
@@ -44,7 +43,7 @@ def _register_stub_venue():
 
 
 @dataclass
-class _Cfg(BaseStrategyConfig):
+class _Cfg:
     PRE_LOAD_DAYS: int = 1
     INITIAL_CAPITAL: float = 100_000.0
     MAX_CONCURRENT_POSITIONS: int = 5

@@ -30,12 +30,10 @@ from quant.core import Delivered, StrategyBase
 from quant.instruments import EquityInstrument
 from quant.live.strategy_loader import LiveEnv, load_strategies
 from quant.strategies import get_builder
-from quant.strategies.example_equity.strategy import (
-    ExampleEquityConfig,
-    ExampleEquityStrategy,
-)
-from quant.utils.strategy_config import BaseStrategyConfig
+from quant.strategies.example_equity.config import ExampleEquityConfig
+from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 from quant.utils.time import closed_bar_asof
+from tests._configs import FakeStrategyConfig
 
 
 class _RecordedSource:
@@ -77,18 +75,9 @@ def _quotes() -> pd.DataFrame:
     return pd.DataFrame({"mid": 100.0 + pd.RangeIndex(len(idx))}, index=idx)
 
 
-def _config(venue: str = "backtest") -> BaseStrategyConfig:
-    """Minimal valid config declaring one instrument and a venue."""
-    return BaseStrategyConfig(
-        PRE_LOAD_DAYS=5,
-        INITIAL_CAPITAL=10_000.0,
-        MAX_CONCURRENT_POSITIONS=1,
-        STOP_LOSS_PERCENT=0.30,
-        TAKE_PROFIT_PERCENT=-1.0,
-        USE_TRAIL_LOSS=False,
-        MAX_HOLDING_MINUTES=43_200,
-        MIN_SIGNAL_CONFIDENCE=0.0,
-        BASE_SLIPPAGE_FACTOR=0.0,
+def _config(venue: str = "backtest") -> FakeStrategyConfig:
+    """A probe config: one instrument and the venue its orders route to."""
+    return FakeStrategyConfig(
         instruments=[EquityInstrument(symbol="SPY", venue=venue)],
         venue=venue,
     )
@@ -107,7 +96,8 @@ class _TwoSeriesStrategy(StrategyBase):
     def __init__(self, bars: Any = None, quotes: Any = None) -> None:
         self.bars = bars
         self.quotes = quotes
-        super().__init__(_config())
+        self.config = _config()
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         """Read one window from each injected handler and yield one frame."""
@@ -137,7 +127,8 @@ class _ComposedProbe(StrategyBase):
         self.bars = bars
         # What the host had injected by the time the run started.
         self.handler_at_run: Any = None
-        super().__init__(_config(venue=venue))
+        self.config = _config(venue=venue)
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         self.handler_at_run = self.bars
@@ -155,7 +146,8 @@ class _NoDataSourceProbe(StrategyBase):
 
     def __init__(self) -> None:
         self.bars: Any = None
-        super().__init__(_config(venue="alpaca"))
+        self.config = _config(venue="alpaca")
+        super().__init__(venue=self.config.venue)
 
     async def fetch(self, venue, *, stop=None, run_start=None):
         for _ in ():
@@ -229,7 +221,6 @@ def test_backtester_composes_the_strategy_with_its_replay_handler() -> None:
         return strategy
 
     backtester = Backtester(
-        _config(),
         None,
         "2024-01-02",
         "2024-01-31",
@@ -248,14 +239,12 @@ def test_backtester_composes_the_strategy_with_its_replay_handler() -> None:
     assert backtester.strategy.handler_at_run is env.handlers["bars"]
     assert env.window == (backtester.preload_start, backtester.end_date)
     assert (env.start, env.end) == (backtester.start_date, backtester.end_date)
-    assert env.config is backtester.config
 
 
 def test_backtester_keeps_a_strategy_it_was_handed() -> None:
     """A strategy passed ready-made runs as-is; nothing is attached to it."""
     strategy = _NoDataSourceProbe()
     backtester = Backtester(
-        strategy.config,
         strategy,
         "2024-01-02",
         "2024-01-31",
@@ -273,7 +262,6 @@ def test_backtester_keeps_a_strategy_it_was_handed() -> None:
 def test_backtester_requires_a_strategy_or_a_builder() -> None:
     with pytest.raises(ValueError, match="strategy_build"):
         Backtester(
-            _config(),
             None,
             "2024-01-02",
             "2024-01-31",
@@ -434,7 +422,6 @@ def test_backtester_rejects_a_run_with_neither_strategy_nor_builder() -> None:
     """A run needs something to run: an instance, or a builder that makes one."""
     with pytest.raises(ValueError, match="needs a strategy"):
         Backtester(
-            _config(),
             None,
             "2024-01-02",
             "2024-01-31",

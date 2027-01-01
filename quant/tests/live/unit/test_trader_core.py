@@ -24,7 +24,6 @@ sys.path.append(
 
 from quant.core import StrategyBase
 from quant.live.trader import UnifiedTrader
-from quant.utils.strategy_config import BaseStrategyConfig
 
 # ---------------------------------------------------------------------------
 # Minimal strategy/config fixtures
@@ -32,7 +31,7 @@ from quant.utils.strategy_config import BaseStrategyConfig
 
 
 @dataclass
-class CoreTestConfig(BaseStrategyConfig):
+class CoreTestConfig:
     PRE_LOAD_DAYS: int = 1
     INITIAL_CAPITAL: float = 100_000.0
     MAX_CONCURRENT_POSITIONS: int = 5
@@ -45,7 +44,7 @@ class CoreTestConfig(BaseStrategyConfig):
 
 
 @dataclass
-class DeclarativeTestConfig(BaseStrategyConfig):
+class DeclarativeTestConfig:
     PRE_LOAD_DAYS: int = 1
     INITIAL_CAPITAL: float = 100_000.0
     MAX_CONCURRENT_POSITIONS: int = 5

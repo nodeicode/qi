@@ -20,25 +20,27 @@ The strategy owns its handler: the host constructs it with the bar handler it
 must read (``bars=``), because nothing on ``StrategyBase`` holds data and there
 is no slot a host could fill later. A host that constructs it without one is a
 wiring bug the strategy reports itself when ``fetch`` finds no handler.
+
+The strategy also owns its config: ``ExampleEquityConfig`` (see
+``config.py``) is this package's own dataclass, and the base stores it without
+reading it. The four run knobs it carries (starting capital, pre-load days,
+feed delay, slippage) are what a host copies onto its backtest driver.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import pandas as pd
 
 from quant.core import Delivered, StrategyBase
-from quant.instruments import EquityInstrument
 from quant.order import Order, make_order
 from quant.portfolio import Side
+from quant.strategies.example_equity.config import ExampleEquityConfig
 from quant.strategies.risk import exit_risk_hit
 from quant.strategies.sizing import size_equity_lot
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.utils.time import closed_bar_asof
 
-_SYMBOL = "SPY"
 _CADENCE = "1h"
 
 # Discovery window for the deterministic decision grid: the venue trims every
@@ -47,54 +49,6 @@ _CADENCE = "1h"
 # — the same bar-open stamps in both environments, anchored nowhere near today.
 _PROBE_START = pd.Timestamp("2000-01-01")
 _PROBE_END = pd.Timestamp("2030-12-31")
-
-
-def _equity_instrument() -> EquityInstrument:
-    """The single traded equity instrument (venue ``backtest`` by default)."""
-    return EquityInstrument(
-        symbol=_SYMBOL,
-        venue="backtest",
-        price_precision=2,
-        lot_size=1,
-    )
-
-
-def _default_instruments():
-    return [_equity_instrument()]
-
-
-@dataclass
-class ExampleEquityConfig(BaseStrategyConfig):
-    """Equity MA-cross configuration (framework risk fields + declarations).
-
-    The framework risk/execution fields (``STOP_LOSS_PERCENT`` /
-    ``TAKE_PROFIT_PERCENT`` / ``MAX_HOLDING_MINUTES`` / ``MAX_CONCURRENT_POSITIONS`` /
-    ``INITIAL_CAPITAL`` / ``PRE_LOAD_DAYS``) are read by the author body to
-    size entries and gate exits; ``fast_window`` / ``slow_window`` are the MA
-    crossover windows (legacy 10/30); ``buying_power_fraction`` is the entry
-    share of the portfolio's buying power (legacy 0.95).
-    """
-
-    PRE_LOAD_DAYS: int = 60
-    INITIAL_CAPITAL: float = 100_000.0
-    MAX_CONCURRENT_POSITIONS: int = 1
-
-    STOP_LOSS_PERCENT: float = 0.05
-    TAKE_PROFIT_PERCENT: float = -1.0  # disabled sentinel
-    USE_TRAIL_LOSS: bool = False
-    MAX_HOLDING_MINUTES: int = 60 * 24 * 30
-
-    MIN_SIGNAL_CONFIDENCE: float = 0.0
-    BASE_SLIPPAGE_FACTOR: float = 0.001
-
-    # --- Declarative declarations (config is the source of truth) ---
-    instruments: list = field(default_factory=_default_instruments)
-    venue: str = "backtest"
-
-    # --- Author windows / sizing ---
-    fast_window: int = 10
-    slow_window: int = 30
-    buying_power_fraction: float = 0.95
 
 
 class ExampleEquityStrategy(StrategyBase):
@@ -117,11 +71,12 @@ class ExampleEquityStrategy(StrategyBase):
     ) -> None:
         # Config goes through the base constructor (which owns the
         # ``self.config`` instance attribute) so the subclass never shadows the
-        # inherited class-attr declaration with a duplicate assignment — the
-        # base also validates the venue id + config type at construction. The
-        # base takes no data handler: ``bars`` is this strategy's own slot,
-        # filled here by the host that constructs it.
-        super().__init__(config or ExampleEquityConfig())
+        # inherited class-attr declaration with a duplicate assignment; the base
+        # also validates the declared venue id at construction. The base takes
+        # no data handler: ``bars`` is this strategy's own slot, filled here by
+        # the host that constructs it.
+        self.config = config or ExampleEquityConfig()
+        super().__init__(venue=self.config.venue or type(self).venue)
         self.bars = bars
         # Live watermark: the newest bar already delivered. A live worker
         # re-invokes ``run`` in a loop, so this keeps each pass from replaying
@@ -265,7 +220,3 @@ def _crossed(fast_ma: pd.Series, slow_ma: pd.Series, *, down: bool) -> bool:
     if down:
         return prev_fast >= prev_slow and curr_fast < curr_slow
     return prev_fast <= prev_slow and curr_fast > curr_slow
-
-
-# Backwards-friendly alias (consumers may import by the pattern name).
-StrategyConfig = ExampleEquityConfig

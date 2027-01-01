@@ -24,8 +24,8 @@ from quant.core import StrategyBase
 from quant.instruments import EquityInstrument, FutureInstrument
 from quant.order import Order, OrderPriceType, make_order
 from quant.portfolio import Fill, Portfolio, Side
-from quant.utils.strategy_config import BaseStrategyConfig
 from quant.venue import BacktestExecutionClient, BacktestVenue, LiveExecutionClient
+from tests._configs import FakeStrategyConfig
 
 _ES = FutureInstrument(symbol="ES", venue="backtest", multiplier=50.0, margin=12_000.0)
 _SPY = EquityInstrument(symbol="SPY", venue="backtest")
@@ -38,15 +38,7 @@ class OrderStrategy(StrategyBase):
     venue = "backtest"
     instruments: ClassVar[list] = [_ES]
     instruments_unused: ClassVar[list] = [(_ES, "bars", "1h")]
-    config = BaseStrategyConfig(
-        PRE_LOAD_DAYS=60,
-        INITIAL_CAPITAL=100_000.0,
-        MAX_CONCURRENT_POSITIONS=1,
-        STOP_LOSS_PERCENT=0.05,
-        TAKE_PROFIT_PERCENT=-1.0,
-        USE_TRAIL_LOSS=False,
-        MAX_HOLDING_MINUTES=60 * 24 * 30,
-        MIN_SIGNAL_CONFIDENCE=0.0,
+    config = FakeStrategyConfig(
         BASE_SLIPPAGE_FACTOR=0.0,
         instruments=[_ES],
         venue="backtest",
@@ -422,21 +414,6 @@ class TestFillLedger:
     _MANAGE_CLOSE = (99.0, 100.0, 105.0, 110.0, 111.0)
 
     @staticmethod
-    def _config() -> BaseStrategyConfig:
-        """A zero-slippage config so tick fills price at the raw manage close."""
-        return BaseStrategyConfig(
-            PRE_LOAD_DAYS=5,
-            INITIAL_CAPITAL=100_000.0,
-            MAX_CONCURRENT_POSITIONS=1,
-            STOP_LOSS_PERCENT=0.05,
-            TAKE_PROFIT_PERCENT=-1.0,
-            USE_TRAIL_LOSS=False,
-            MAX_HOLDING_MINUTES=60 * 24 * 30,
-            MIN_SIGNAL_CONFIDENCE=0.0,
-            BASE_SLIPPAGE_FACTOR=0.0,
-        )
-
-    @staticmethod
     def _ledger(prices: list[float], **kwargs) -> BacktestExecutionClient:
         """A backtest client replaying *prices* through its price source."""
         source = iter(prices)
@@ -461,7 +438,8 @@ class TestFillLedger:
         """
         direct = self._ledger([100.0, 105.0, 110.0])
         tick = BacktestExecutionClient(
-            config=self._config(),
+            # No slippage: a tick fill must price at the raw manage close.
+            slippage_factor=0.0,
             portfolio=Portfolio(starting_equity=100_000.0),
             df_manage=pd.DataFrame(
                 {"Close": self._MANAGE_CLOSE}, index=self._MANAGE_IDX
@@ -578,7 +556,7 @@ class TestFillLedger:
         the position stays open so nothing is silently mis-booked.
         """
         client = BacktestExecutionClient(
-            config=self._config(),
+            slippage_factor=0.0,
             price_source=lambda _order: 100.0,
             portfolio=Portfolio(starting_equity=100_000.0),
             df_manage=pd.DataFrame(
@@ -595,7 +573,7 @@ class TestFillLedger:
     def test_tick_fill_skips_malformed_manage_frame(self) -> None:
         """The tick pricing path skips (logs) when the manage frame is malformed."""
         client = BacktestExecutionClient(
-            config=self._config(),
+            slippage_factor=0.0,
             portfolio=Portfolio(starting_equity=100_000.0),
             df_manage=pd.DataFrame(
                 index=pd.to_datetime(["2024-01-02 15:00"])  # index only, no Close

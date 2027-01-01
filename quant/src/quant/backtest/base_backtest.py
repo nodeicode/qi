@@ -7,26 +7,41 @@ import pandas as pd
 from quant.backtest.utils import calculate_metrics
 from quant.data._times import parse_naive_utc, to_naive_index, to_naive_utc
 from quant.instruments import EquityInstrument
-from quant.utils.strategy_config import BaseStrategyConfig
 
 
 class BaseBacktester:
     """
     Base class for backtesting engines.
+
+    A run is configured by explicit knobs, never by a strategy config: the
+    starting capital, the warm-up window, the feed delay and the slippage a
+    simulated fill assumes are facts about the run the caller is asking for.
     """
 
     def __init__(
         self,
-        config: BaseStrategyConfig,
         strategy,
         start_date: str,
         end_date: str,
         ticker: str,
-        verbose: bool = False,
+        *,
+        initial_capital: float = 100_000.0,
+        preload_days: int = 60,
+        data_delay: int = 0,
+        slippage: float = 0.001,
         data_handler=None,
+        verbose: bool = False,
     ):
-        self.config = config
         self.strategy = strategy
+        # Run knobs. ``preload_days`` opens the served window before
+        # ``start_date`` so a strategy's indicators are warm at the first
+        # decision; ``data_delay`` is how many minutes the feed lags a bar
+        # close, and ``slippage`` is the fraction of the price a simulated fill
+        # gives up.
+        self.initial_capital = float(initial_capital)
+        self.preload_days = int(preload_days)
+        self.data_delay = int(data_delay)
+        self.slippage = float(slippage)
         # Underlying bar feed. Defaults to the equity Alpaca feed for existing
         # callers (behind the ``quant[alpaca]`` extra); callers may inject any
         # object exposing ``get_data(instrument, kind, cadence, start, end)`` —
@@ -49,7 +64,6 @@ class BaseBacktester:
         self.ticker = ticker
 
         self.trade_log = []  # list to store simulated trades
-        self.initial_capital = config.INITIAL_CAPITAL
         self.equity_curve: pd.Series = pd.Series(dtype=float)
         self.reason_stats = {}  # dict to track performance by reason
 
