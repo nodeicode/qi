@@ -1,10 +1,10 @@
-"""Unit tests for quant.live.monitor.logs — the OpenTelemetry logs bridge.
+"""Unit tests for quant.monitor.logs — the OpenTelemetry logs bridge.
 
 The logs bridge ships records to OpenTelemetry the instant they are produced:
 structured rows through ``emit`` (the monitor consumer routing
 ``kind="decision"`` events) and stdlib log lines through ``install`` (a
 handler attached to the trader/strategy loggers). The provider is built by
-``quant.live.monitor.configure_telemetry`` and handed here by ``configure``;
+``quant.monitor.configure_telemetry`` and handed here by ``configure``;
 until then the module is a no-op, ``install()`` returns False, and
 ``enabled()`` is False.
 """
@@ -15,7 +15,7 @@ import logging
 
 import pytest
 
-import quant.live.monitor.logs as logs_mod
+import quant.monitor.logs as logs_mod
 
 
 @pytest.fixture(autouse=True)

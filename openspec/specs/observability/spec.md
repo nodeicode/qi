@@ -32,10 +32,11 @@ measurement rows (span timings, developer-built monitor rows) become metric
 series, while structured record rows (the strategy's `decision` frames) are
 shipped to the OpenTelemetry log lane the instant they are produced and never
 touch metrics. A producer can never invent an off-registry kind that lands in
-the wrong lane; an absent hook or absent extra is a no-op at zero cost.
+the wrong lane; an absent hook (no exporter configured) is a no-op at zero
+cost.
 
 #### Scenario: No sink, no output
-- **GIVEN** a strategy with no emit hook (or no OpenTelemetry extra)
+- **GIVEN** a strategy with no emit hook (no exporter configured)
 - **WHEN** frames are dispatched
 - **THEN** no telemetry is produced and behavior is unchanged
 
@@ -44,6 +45,30 @@ the wrong lane; an absent hook or absent extra is a no-op at zero cost.
 - **WHEN** a measurement row and a `decision` row are emitted
 - **THEN** the measurement becomes a metric series and the decision row becomes
   an OpenTelemetry log record
+
+### Requirement: The telemetry lane is bounded on the decision thread
+
+The emit hook MUST be a call into the OpenTelemetry API and nothing more: the
+row is recorded or queued on the caller's thread, and every exporter MUST run
+on a batch processor that drains on a thread the SDK owns. No exporter and no
+queue flush may run on the thread that made the decision. With no exporter
+configured the hook MUST be absent (`None`), so a timed span costs its two
+clock reads and nothing else. The lane itself MUST live beside the primitives
+(`quant.monitor`), because observability is the seam every decision and every
+fill crosses and therefore the comparison surface between a research run and a
+live one.
+
+#### Scenario: Export is never inline
+- **GIVEN** telemetry configured with an exporter
+- **WHEN** a decision frame is emitted
+- **THEN** every installed processor is a batch processor, so the decision
+  thread only enqueues and the exporter runs on an SDK thread
+
+#### Scenario: No exporter, no hook
+- **GIVEN** a run with no exporter configured
+- **WHEN** the telemetry lane is configured
+- **THEN** it returns `None` and an unobserved span reads one monotonic clock
+  per side, allocates no span identity and exports nothing
 
 ### Requirement: Extension surface for developer-built functionality
 

@@ -59,6 +59,6 @@ def pytest_sessionfinish(session, exitstatus) -> None:
     # background batch-export thread cannot outlive the session and fire on
     # closed I/O after pytest has returned.
     with contextlib.suppress(Exception):
-        import quant.live.monitor.logs as monitor_logs
+        import quant.monitor.logs as monitor_logs
 
         monitor_logs.reset()

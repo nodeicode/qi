@@ -71,7 +71,7 @@ and `tasks.md` is the checklist — read both before working on the SDK shape.
 | `quant/src/quant/data/` | Data source + MemBars fast path + cache |
 | `quant/src/quant/backtest/` | Backtest driver, fill simulation, metrics |
 | `quant/src/quant/strategies/` | `example_equity` + `get_strategy` registry / entry points |
-| `quant/src/quant/live/` | Monitor only (spans + OpenTelemetry emit); a live host is an example, not SDK surface |
+| `quant/src/quant/monitor/` | Telemetry lane (spans + OpenTelemetry emit) for the observability primitive; a live host is an example, not SDK surface |
 | `quant/src/quant/utils/` | Time, positions, indicators, config helpers |
 | `quant/src/quant/observability.py` | Spans (age ∥ duration) + emitter interface |
 | `quant/tests/` | The one test suite (incl. import-layering + goldens) |
