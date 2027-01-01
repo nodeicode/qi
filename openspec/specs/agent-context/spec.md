@@ -17,7 +17,7 @@ THEN it knows the repo's invariants, the test commands, and the exact document t
 
 ### Requirement: Per-subsystem agent docs
 
-Each public subsystem (strategy authoring, decision engine, venue, data access, execution, portfolio, backtest, config, observability) MUST have a dedicated agent-facing document under `agents/` that captures: what lives there (files), the local invariants and conventions (typing rules, state-machine rules, canonical timestamps), the extension points specific to it, and how to extend safely with a runnable example. Subsystem docs MUST be discoverable from root `AGENTS.md` by a stable index.
+Each public subsystem (strategy authoring, decision engine, venue, data access, portfolio, observability, and the live host recipe) MUST have a dedicated agent-facing document under `agents/` that captures: what lives there (files), the local invariants and conventions (typing rules, state-machine rules, canonical timestamps), the extension points specific to it, and how to extend safely with a runnable example. Subsystem docs MUST be discoverable from root `AGENTS.md` by a stable index.
 
 #### Scenario: Subsystem doc drives an extension
 GIVEN an agent extending the venue subsystem (e.g. adding a venue backend)
@@ -53,27 +53,28 @@ WHEN an agent's implementation follows it
 THEN a runnable point-in-time check verifies the composition agrees across backtest and live (survivorship), so the guarantee is provable rather than asserted
 
 #### Scenario: Counted-primitive index guides safety
-GIVEN the counted index (venue, portfolio, position, instrument, observability, config, data, engine)
+GIVEN the counted index (venue, portfolio, position, instrument, observability, data, engine)
 WHEN an agent reads it
 THEN each primitive is tagged with its derivation and replaceability, so the agent sees at a glance what is safe to change and at what cost
 
 ### Requirement: Context-code sync
 
-Per-subsystem docs MUST be kept coherent with the code: a change that adds/renames/removes a public extension point, protocol, or invariant MUST update the corresponding agent doc and the extensibility recipe in the same change; CI MUST flag a repo whose root `AGENTS.md` references missing documents.
+Per-subsystem docs MUST be kept coherent with the code: a change that adds/renames/removes a public extension point, protocol, or invariant MUST update the corresponding agent doc and the extensibility recipe in the same change. Every doc and agent-doc reference in this tree MUST resolve; review checks the links a change touches.
 
 #### Scenario: Extension point change updates docs
-GIVEN a change that renames an extension point in the execution subsystem
+GIVEN a change that renames an extension point in the venue subsystem
 WHEN the change lands
-THEN `agents/execution.md` (and any recipe referencing it) is updated in the same change
+THEN `agents/venue.md` (and any recipe referencing it) is updated in the same change
 
-#### Scenario: Broken doc references fail CI
-GIVEN a root `AGENTS.md` linking to a deleted subsystem document
-WHEN CI runs
-THEN it fails with a message naming the missing document
+#### Scenario: A deleted document is not left linked
+GIVEN a change that deletes or renames a subsystem document
+WHEN review reads the touched docs
+THEN every reference to it is updated or removed in the same change, so no
+link in the tree points at a missing file
 
 ### Requirement: Baseline scope and growth
 
-Version 1 MUST ship the root orientation contract, the per-subsystem docs for the v1 surface (strategy, engine, venue, data, execution, portfolio, backtest, config, observability), and the extensibility recipes. Refinement (deeper gotchas, worked examples from real strategies, migration notes) is continuous and MUST NOT block the launch baseline.
+Version 1 MUST ship the root orientation contract, the per-subsystem docs for the v1 surface (strategy authoring, engine, venue, data access, portfolio, observability, live host), and the extensibility recipes. Refinement (deeper gotchas, worked examples from real strategies, migration notes) is continuous and MUST NOT block the launch baseline.
 
 #### Scenario: Baseline complete at launch
 GIVEN the public repo at launch

@@ -89,6 +89,28 @@ no separate `MarketSchedule`.
 - **WHEN** an intraday frame is delivered
 - **THEN** the frame produces no decision record
 
+### Requirement: The host owns configuration, auth and telemetry wiring
+
+The SDK MUST NOT provide a configuration backend, a credential loader or an
+implicit telemetry setup. A running strategy's config object is its own, and
+the host is what reads a store (a file, a secret manager) and applies values to
+it. Credentials are read only by the host that builds the broker clients. The
+host calls `quant.monitor.configure_telemetry(...)` once and hands the returned
+hook (or `None`) to the strategies it runs; with no exporter configured there
+is no hook and every span is a no-op.
+
+#### Scenario: Config is applied by the host
+- **GIVEN** a deployment that keeps its settings in a file or a secret store
+- **WHEN** a value changes
+- **THEN** the host reads it and sets it on the running strategy's own config
+  object; no SDK module polls or caches configuration
+
+#### Scenario: Telemetry is wired once by the host
+- **GIVEN** a host that calls `configure_telemetry` before starting its loop
+- **WHEN** the strategies emit spans and records
+- **THEN** those rows reach the configured exporter, and a host that configures
+  nothing gets `None` and runs unobserved at no cost
+
 ### Requirement: Parity is pinned by an in-test host
 
 The shipped test suite MUST drive a broker-backed live run with no keys and no

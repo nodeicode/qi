@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The instrument primitive: the smallest typed unit both environments reason over. A single correctly-seeded typed hierarchy — base + `instrument_class` discriminator + `underlying` reference — keeps equity, futures, options, and options-on-futures representable by construction, so asset-class growth is a pure addition instead of an abstraction re-architecture (design D14). v1 ships equity behavior; options/futures are representable but their accounting/execution semantics are deferred.
+The instrument primitive: the smallest typed unit both environments reason over. A single correctly-seeded typed hierarchy — base + `instrument_class` discriminator + `underlying` reference — keeps equity, futures, options, and options-on-futures representable by construction, so asset-class growth is a pure addition instead of an abstraction re-architecture. v1 ships equity behavior; options/futures are representable but their accounting/execution semantics are deferred.
 
 ## Requirements
 

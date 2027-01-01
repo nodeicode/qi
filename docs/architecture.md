@@ -36,15 +36,14 @@ strategy ──▶ StrategyBase.run(venue)
   (`self.bars`, …) and calls `get_data(instrument, kind, cadence, start, end)`
   in `fetch`. A host supplies them at construction — the backtester builds the
   run's per-role replay handlers and constructs the strategy through
-  `strategy_build`; a live host builds one handler per data role and its
-  loader constructs each strategy through the builder the registry declares.
-  Backtest and live therefore run the
-  same read signature over the same canonical bar frame.
+  `strategy_build`; a live host builds one handler per data role and constructs
+  each strategy with them. Backtest and live therefore run the same read
+  signature over the same canonical bar frame.
 - **Venue** is the environment seam: a broker-and-session unit that answers
   `session_for`, exposes account access and an `execution_client`, and holds no
   data. In backtest (BacktestVenue) the client simulates fills; live
   (AlpacaVenue) it reconciles broker fills into the same Portfolio. Because the
-  environment differs only in that client (and in the handler the host bound),
+  environment differs only in that client (and in the handler the host injected),
   drift is attributable to the venue client or the data, not the pipeline.
 - **Determinism** is enforced architecturally and by test: two-process golden
   replay (`test_determinism_two_process.py`) plus golden regression
@@ -56,7 +55,8 @@ strategy ──▶ StrategyBase.run(venue)
 
 1. **One pipeline** — backtest and live both run `StrategyBase.run(venue)`;
    they differ only in the environment: the venue's execution client and the
-   concrete handlers the host binds onto the strategy. A venue serves no data.
+   concrete handlers a host injects into the strategy at construction. A venue
+   serves no data.
 2. **Adjusted bars** — signals run on adjusted bars only; `Raw_Close` is
    backtest-only execution.
 3. **`fetch` is the strategy's schedule** — it walks the closed bars its
@@ -70,7 +70,7 @@ strategy ──▶ StrategyBase.run(venue)
 
 ## 3. The closed primitives (counted set)
 
-Qi exposes a small, closed set of primitives (D11). Membership is derived by
+Qi exposes a small, closed set of **7** primitives. Membership is derived by
 test, not taste:
 
 | # | Primitive | Home | Parity-sensitive |
@@ -103,16 +103,18 @@ deliberately **not** a primitive.
 | Venue (broker + session unit) | `quant/src/quant/venue/` |
 | Instrument ontology | `quant/src/quant/instruments/` |
 | Spans + emitter | `quant/src/quant/observability.py` |
+| Example host (not SDK surface) | `examples/live_host.py` |
 
 ## 5. Concurrency / live shape
 
 - Qi ships no live runtime: a host owns the process. It builds the broker
   clients, constructs the venue and the strategy's data handler, wires
-  telemetry, polls whatever configuration it owns, and calls
+  telemetry (`quant.monitor.configure_telemetry`), polls whatever
+  configuration it owns, and calls
   `asyncio.run(strategy.run(venue, stop=...))` — one loop per strategy, no
   shared engine tick (`examples/live_host.py` is the recipe).
-- Live state is the broker account, read through the venue — there is no
-  `trader_state.json` snapshot file.
+- Live state is the broker account, read through the venue — a host that wants a
+  portable record writes one itself with `portfolio.to_snapshot()`.
 
 ## 6. Extending without forking
 

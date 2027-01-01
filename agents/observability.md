@@ -46,17 +46,19 @@ queued, and the SDK's batch processors drain it on threads of their own, so no
 exporter and no queue flush ever runs on the thread that made the decision.
 `quant/tests/test_observability_hot_path.py` pins both halves of that: every
 installed processor is a batch processor, and a timed `Span` through the
-installed lane stays far inside a fixed p99 ceiling.
+installed lane stays inside a fixed p99 ceiling.
 
 The pipeline pays the two `perf_counter_ns` reads of the `Span` plus one dict
-per timed row (~1 µs p50 measured for the per-frame record lane, which is
-where the numbers and the `decision` / `fill` records go). With no exporter
-configured the hook is `None` and nothing is paid at all. The trace lane adds
-one SDK span built on the caller's thread per span record — tens of
-microseconds, once per decision, against a decision that takes milliseconds —
-while its export stays on the SDK's thread. The OpenTelemetry API and SDK are
-base dependencies; only OTLP export over the network is the `quant[otel]`
-extra.
+per timed row. With no exporter configured the hook is `None` and nothing else
+is paid: timing the same block over 20 000 samples after warm-up gives
+**≈ 0.54 µs p50** with no hook. With the lane installed the same call measured
+**single-digit microseconds p50** on the development machine used here (console
+exporter, so an export sink was draining the whole time) — the enqueue happens
+on the caller's thread and the export never does. The trace lane adds one SDK
+span built on the caller's thread per span record — tens of microseconds, once
+per decision, against a decision that takes milliseconds — while its export
+stays on the SDK's thread. The OpenTelemetry API and SDK are base dependencies;
+only OTLP export over the network is the `quant[otel]` extra.
 
 ## Where it lives
 
@@ -72,9 +74,10 @@ extra.
 `DECIDE="decide"`, `DECISION_SUBMIT`, `TICK_ELAPSED`, `TICK_DISPATCH`,
 `MAIN_LOOP_LAG`, `QUEUE_LAG`, `WARMUP_TOTAL`. **Age** spans (staleness) are an
 open seam — none are registered yet; a producer that measures feed delay adds a
-member here so its age series never collides with a duration key. The runtime
-wires producer hooks (`monitor_emit=`) to these primitives; a backtest with no
-sink emits nothing.
+member here so its age series never collides with a duration key. A host wires
+producer hooks (`monitor_emit=`, or the `_monitor_emit` attribute on a
+constructed strategy) to these primitives; a backtest with no sink emits
+nothing.
 
 ## Quickstart — the observability primitives offline
 
@@ -113,7 +116,7 @@ with Span(SpanName.DECIDE, emit=noop.emit):
 # The observable key is the enum value suffixed "_ns":
 print("decide key:", span_key(SpanName.DECIDE))   # "decide_ns"
 
-print("rows emitted:", len(rows))        # 2  (decide_ns, decision_submit_ns)
+print("rows emitted:", len(rows))        # 4  (a duration row + a span row per span)
 print("no-op emitted rows:", 0)          # 0
 ```
 
@@ -135,6 +138,7 @@ from both environments.
 ## Verify
 
 The quickstart above was validated by executing its code paths (`uv run python -
-<<'PY' ... PY`): context-manager + decorator spans emitted two JSONL rows via
-`JsonlEmitter`, the `NoopEmitter` emitted nothing, and `span_key(SpanName.DECIDE)`
-→ `"decide_ns"` confirmed the key derivation.
+<<'PY' ... PY`): context-manager + decorator spans emitted four JSONL rows via
+`JsonlEmitter` (a duration row plus a span row each), the `NoopEmitter` emitted
+nothing, and `span_key(SpanName.DECIDE)` → `"decide_ns"` confirmed the key
+derivation.

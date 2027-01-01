@@ -86,10 +86,12 @@ mean the same thing in research, backtest, and live.
 - **New fill source** (a new data provider, a broker that reports true fill
   prices, an event replay): build a `quant.portfolio.Fill` and call
   `portfolio.apply_fill`. The position/portfolio semantics never change.
-- **Live fill prices**: this SDK's live path books a close at the entry price
-  (mirroring the existing equity-manager credit convention). A venue that
-  reports actual fill prices extends by constructing `Fill(price=<reported>)` —
-  the PnL accounting is already identical to backtest.
+- **Live fill prices**: the live venue's execution client books the price the
+  broker reports for the filled quantity (`FillReport.avg_price`), and falls
+  back to the order's limit price, the tick's reference price, or the venue's
+  price source when the broker reports none — a fill with no reportable
+  positive price raises rather than inventing one. The PnL accounting is
+  already identical to backtest.
 - **Per-strategy/combined research** (allocation, correlation, combined
   drawdown): run several strategies into one shared `Portfolio`, or one
   `Portfolio` per strategy, then read `portfolio.metrics(prices)` — a single

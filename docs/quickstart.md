@@ -32,28 +32,40 @@ guide.
 
 Q1 is a **library**: you drive the pipeline directly from a Python script or a
 notebook. A zero-key offline backtest on the reference `example_equity` strategy
-is a few lines — synthetic bars need no network and no API keys:
+is a few lines. Its `fetch` reads `1h` bars, and the venue's session gate drops
+intraday frames delivered while the market is closed, so the synthetic
+daily bars are restamped inside the US session by a six-line handler — a
+handler is any object with a `get_data` read, which is the whole point:
 
 ```bash
 uv run python - <<'PY'
+import pandas as pd
+
 from quant.backtest.backtester import Backtester
 from quant.data import SyntheticDataHandler
-from quant.strategies.example_equity.strategy import (
-    ExampleEquityConfig,
-    ExampleEquityStrategy,
-)
+from quant.strategies.example_equity.strategy import ExampleEquityStrategy
 
-cfg = ExampleEquityConfig()
+
+class SessionStampedBars:
+    """Offline synthetic bars, restamped at 15:00 UTC (inside the session)."""
+
+    def __init__(self, days: int = 300) -> None:
+        self._daily = SyntheticDataHandler(days)
+
+    def get_data(self, instrument, kind, cadence, start, end, *, use_cache=True):
+        frame = self._daily.get_data(instrument, kind, cadence, start, end)
+        frame = frame.copy()
+        frame.index = frame.index + pd.Timedelta(hours=15)
+        return frame
+
+
 bt = Backtester(
-    cfg,
     None,
     "2024-01-02",
     "2024-06-28",
     "SPY",
-    data_handler=SyntheticDataHandler(),
-    strategy_build=lambda env: ExampleEquityStrategy(
-        env.config, bars=env.handlers["bars"]
-    ),
+    data_handler=SessionStampedBars(),
+    strategy_build=lambda env: ExampleEquityStrategy(bars=env.handlers["bars"]),
 )
 trades = bt.run_backtest()
 bt.compute_equity_curve()
@@ -62,14 +74,28 @@ print("final_equity:", round(float(bt.equity_curve.iloc[-1]), 2))
 PY
 ```
 
+```text
+entries: 1
+final_equity: 132920.53
+```
+
 You get a deterministic result on any machine (synthetic bars, same inputs →
 same trades/metrics). The backtester builds the run's replay handler over
 whatever `data_handler` you pass and constructs the strategy with it through
 `strategy_build`, so `fetch` reads it exactly as a live strategy reads its
-broker-backed handler. Drop the argument and the default live handler
+broker-backed handler. Drop the argument and the default `AlpacaDataHandler`
+(needs the `quant[alpaca]` extra and data credentials in the environment)
 fetches real history instead — the run is still a backtest through the backtest
-venue's fill simulation; only the handler bound to the strategy and the venue's
-execution client differ (see `docs/deployment.md`).
+venue's fill simulation; only the handler injected into the strategy and the
+venue's execution client differ (see `docs/deployment.md`).
+
+`Backtester(strategy_or_None, start_date, end_date, ticker, *, …)` takes the
+handler (`data_handler`, or `data_handlers` for several roles) and four run
+knobs — `initial_capital`, `preload_days`, `data_delay`, `slippage` — plus
+`strategy_build`, `portfolio`, `venue` and `verbose`. It takes no strategy
+config: a strategy's config is its own object, and a config value the run needs
+is copied onto the driver by the caller (as `example_equity`'s own config
+documents).
 
 ## 3. Paper dry-run (zero-AWS dev mode)
 
@@ -109,7 +135,7 @@ uv run test
 ```
 
 Runs the whole suite (engine + data + backtest + live goldens) under the same
-environment. Expect the full suite to pass (about 500 tests).
+environment. Expect the full suite to pass (506 tests).
 
 ## Next steps
 

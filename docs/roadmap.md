@@ -1,25 +1,30 @@
 # Qi Roadmap — long-term goals
 
-Tracks the strategic arc Qi is on. Short-term, actionable work lives in the
-active OpenSpec change(s) under `openspec/changes/`; this file is the *why
-next*, the intended direction across releases. It is not a promise or a
-schedule — it records direction so agents and contributors can tell "in
-scope for later" from "out of scope, deliberately."
+Tracks the strategic arc Qi is on. The current contract lives in the capability
+specs under `openspec/specs/`; this file is the *why next*, the intended
+direction across releases. It is not a promise or a schedule — it records
+direction so agents and contributors can tell "in scope for later" from "out of
+scope, deliberately."
 
-## Current focus: the strategy-as-dataflow surface
+## Where the surface is now
 
-Qi is re-orienting its strategy-authoring surface from "a passive protocol the
-engine drives through a fixed 3-method pipeline" toward "**an author-owned body
-that ingests typed data + portfolio/account state and produces typed Orders to
-a venue**." The engine stops owning decisions and becomes the determinism /
-replay / parity harness. This is being shaped in the active change
-`strategy-dataflow` and is the foundation everything below builds on.
+The strategy-authoring surface is author-owned: `fetch` reads the series the
+strategy holds and decides delivery, `decide` is a single body that both
+evaluates open positions and generates entries, and the result is typed `Order`s
+routed to the strategy's declared venue. `StrategyBase.run` is the determinism /
+replay / parity harness. Backtest and live differ only in the venue's execution
+client and the data handlers a host injects at construction; a live process is a
+host's own code, not SDK surface.
+
+The next frontier is breadth on the *data* and *seam* side — more series a
+handler can answer, more venues, more execution flavors — without widening the
+strategy body.
 
 ## Long-term goals
 
 ### 1. Generalize data ingestion breadth — bars first, then the rest
 
-Support every data *type* Nautilus Trader does, on a schedule that keeps Qi
+Support the data *types* a serious venue needs, on a schedule that keeps Qi
 boring and truthful while it broadens:
 
 - **[shipped] Bars first.** The SDK ships bars only — a handler answers the
@@ -39,58 +44,55 @@ already names its series at the call site
 series on a handler — and the strategy that wants it holds that handler — not a
 new declaration the engine has to fulfil.
 
-### 2. Re-derive and re-document the correctness story
+### 2. Keep the correctness story current as the seams widen
 
-The parity/truthfulness thesis holds — same strategy body both environments,
-the venue's execution client and the bound handlers as the only seams — but it
-must be **re-stated** for the reframed architecture (author-owns-decision, event-replay determinism) rather than the
-old "engine owns every decision" framing. A later task updates the user-facing
-correctness material (whitepaper, evaluation methodology, extensibility) to
-match. **Specs and internals stay the source of truth through the refactor**;
-docs catch up once the seams are stable.
+The parity/truthfulness thesis holds — same strategy body in both environments,
+with the venue's execution client and the injected handlers as the only seams —
+and it is only useful while the docs and specs say what the code does. Every
+capability change updates the spec it changes, the matching `agents/*.md` page,
+and any runnable snippet in `docs/`. Docs are not a separate later phase.
 
 ### 3. Keep the SDK lean and the primitive count honest
 
 As data breadth and the strategy surface widen, Qi must hold the "boring,
-forkable foundation" line against Nautilus-style framework bloat: breadth on
-the *data* and *seam* side, not on the *strategy* side. The closed-primitive set
-stays counted; new composed conveniences are concepts, never 9+th primitives.
+forkable foundation" line against framework bloat: breadth on the *data* and
+*seam* side, not on the *strategy* side. The closed-primitive set stays counted
+at 7; new composed conveniences are concepts, never 9th primitives.
 
 ### 4. Deployment: publish example infra recipes, not a provisioning tower
 
-Qi used to ship an opinionated provisioning + deploy stack (OpenTofu staging/prod
-EC2, SSM-secret bootstrap, a seen-but-unreferenced GitHub Actions deploy
-workflow, and a systemd/shell-script tower). It was fragile, host-specific, and
-a poor default for other operators, so it was removed. Instead Qi documents the
-deployment **contract** — a host that owns credentials, configuration and
-supervision (the broker account is the live state, so there is no
-`trader_state.json`), a graceful-SIGTERM lifecycle, and the OTel emit seam —
-and serves a small set of **example recipes** (`examples/live_host.py`, a
-container image plus an optional systemd unit, a Coolify/Railway/Fly manifest, a
-Nomad job with Vault) that an operator forks into their own setup. No single recipe is "the
-official deployment"; each is a documented starting point.
+Qi used to ship an opinionated provisioning + deploy stack (staging/prod cloud
+instances, a secret-bootstrap path, an unreferenced deploy workflow, a
+systemd/shell-script tower). It was fragile, host-specific, and a poor default
+for other operators, so it was removed. Instead Qi documents the deployment
+**contract** — a host that owns credentials, configuration and supervision (the
+broker account is the live state), a graceful-SIGTERM lifecycle, and the
+OpenTelemetry emit seam — and serves a small set of **example recipes**
+(`examples/live_host.py` plus the operator-facing guidance in
+`docs/deployment.md`) that an operator forks into their own setup. No single
+recipe is "the official deployment"; each is a documented starting point.
 
-## Actionable follow-ups (carried from the lean-engine audit, PR #11)
+## Actionable follow-ups
 
-Concrete, scoped work deferred out of the P0/P1 lean-engine hygiene PR. Each is
+Concrete, scoped work deferred out of earlier lean-engine passes. Each is
 self-contained and keeps the invariants (one pipeline, adjusted bars,
-bar-driven scheduling, determinism, import layering) intact. Tracked here so
+strategy-owned schedule, determinism, import layering) intact. Tracked here so
 nothing dangles; open a small issue or change per item when picked up.
 
 1. **Split the data primitive.** `AlpacaDataHandler` (≈1200 LOC) is a monolith:
-   broker TradingClients, REST + Databento fetch, the MemBars fast path, the
-   Arrow cache facade, ws-stream lifecycle, and options reference data. Extract
-   into `providers/` (Alpaca REST, Databento), a `mem/` fast path, and a thin
-   handler, keeping the `get_data(instrument, kind, cadence, start, end)`
-   read and the canonical `BARS_COLUMNS` shape identical. Golden/determinism + live tests gate it.
+   REST + Databento fetch, the MemBars fast path, the Arrow cache facade,
+   ws-stream lifecycle, and options reference data. Extract into `providers/`
+   (Alpaca REST, Databento), a `mem/` fast path, and a thin handler, keeping the
+   `get_data(instrument, kind, cadence, start, end)` read and the canonical
+   `BARS_COLUMNS` shape identical. Golden/determinism + live tests gate it.
 2. **Extract `get_historical_data`'s nested paths.** The MemBars / gap-repair /
    full-fetch branches deserve dedicated `_serve_from_mem` / `_repair_gaps` /
    `_assemble_parts` private methods.
 3. **Drop the equity-curve direction heuristic.**
    `base_backtest.compute_equity_curve` infers short/long by string-matching
-   the legacy `Signal` for "PUT"/"SHORT" plus magic `t_type` values. Derive
-   direction from the typed `Direction` field instead — a behavior change that
-   needs a domain-confirmed rule and a golden re-check.
+   the trade log's `Signal Name` for "PUT"/"SHORT" plus magic `Type` values.
+   Derive direction from the typed order/fill data instead — a behavior change
+   that needs a domain-confirmed rule and a golden re-check.
 4. **Single instrument-class resolver.** `instruments/_registry`,
    `order._INSTRUMENT_CLASSES`, and `portfolio._INSTRUMENT_FOR_ASSET` enumerate
    the closed instrument set three ways; unify behind one resolver so a new
@@ -99,15 +101,21 @@ nothing dangles; open a small issue or change per item when picked up.
    `utils/time._interval_timedelta` silently falls back to 60-min on an
    unparseable cadence; unify the intraday interval tables and raise instead of
    assuming a default.
-6. **Sector-rebalance recipe: read-only turnover / trade-history / tax-lot
-   context on `Portfolio`.** The ingest surface (`DataAdapter` → `events.data`)
-   and multi-position views already exist; `decide` still lacks turnover, trade
-   history, and tax-lot context. Requires a real fill ledger (closed positions
-   zero their exit/price facts today). A *concept*, not a new primitive.
+6. **Strategy-registry consumer.** The registry (`get_strategy`, the
+   `quant.strategies` entry-point group, and the optional `build=` instruction)
+   no longer has a runtime consumer: the host module that followed it was
+   removed with the live runtime, the backtester composes through its own
+   `strategy_build`, and a host constructs its strategies directly. Either give
+   the registry a consumer again (a host that resolves a configured basket by
+   name) or retire it, so it stops reading as a required integration point.
+7. **Sector-rebalance recipe: read-only turnover / trade-history / tax-lot
+   context on `Portfolio`.** Multi-position views already exist; `decide` still
+   lacks turnover, trade history, and tax-lot context. Requires a real fill
+   ledger (closed positions zero their exit/price facts today). A *concept*, not
+   a new primitive.
 
-Small hygiene nits also left for a P2 pass: single `BUFFER_MAXLEN` constant,
-`PipelineNodes.by_name` as a module constant, and module docstrings for
-`base_backtest.py` / `backtest/utils.py` / `market_schedule.py`.
+Small hygiene nits also left for a P2 pass: a single buffer-size constant, and
+module docstrings for `base_backtest.py` / `backtest/utils.py`.
 
 ## Cross-cutting constraints
 

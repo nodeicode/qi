@@ -36,6 +36,35 @@ equity curve and metrics are computed after the run.
 - **THEN** every simulated fill (entries and the end-of-run forced close)
   appears in the ledger
 
+### Requirement: Driver arguments
+
+`Backtester(strategy_or_None, start_date, end_date, ticker, *, initial_capital,
+preload_days, data_delay, slippage, strategy_build, data_handlers,
+data_handler, portfolio, venue, verbose)` MUST be the constructor surface: the
+run window and ticker positionally, and everything else keyword-only. The
+driver MUST NOT take a strategy config — a strategy owns its config, and a
+value the run needs (starting capital, pre-load days, feed delay, slippage
+factor) is passed as the driver's own knob by the caller. Passing neither a
+strategy instance nor a `strategy_build` callable MUST raise, because the run
+has nothing to drive.
+
+#### Scenario: No strategy config argument
+- **GIVEN** a strategy with its own config object
+- **WHEN** a backtest is constructed
+- **THEN** the driver receives only the four run knobs plus its composition
+  arguments, and reads no field of the strategy's config
+
+#### Scenario: A run with no strategy fails loudly
+- **GIVEN** neither a strategy instance nor a `strategy_build` callable
+- **WHEN** `Backtester(...)` is constructed
+- **THEN** it raises a `ValueError` naming both accepted forms
+
+#### Scenario: Role handlers are injected by name
+- **GIVEN** a strategy that reads more than one data role
+- **WHEN** the run is constructed with `data_handlers={"bars": …, "quotes": …}`
+- **THEN** each handler is wrapped in a replay handler and offered to the
+  strategy under that role name through `strategy_build`
+
 ### Requirement: Equity curve and metrics
 
 The driver MUST produce an equity curve from realized fills and MUST compute standard performance metrics (returns, risk-adjusted measures, drawdown) plus per-reason trade statistics. Metrics MUST be derived from the same ledger the live side reports from, so research numbers are computed the same way as monitor numbers.
@@ -52,7 +81,8 @@ THEN exit reasons are aggregated (counts, returns per reason)
 
 ### Requirement: Reproducibility
 
-A backtest MUST be deterministic: same strategy, config, window, seeded bars,
+A backtest MUST be deterministic: same strategy (including its own config),
+window, seeded bars,
 and venue behavior → identical `records` and identical equity curve, on any
 machine. `run_start` MUST trim delivery to the run window so pre-load bars
 serve lookback only and never pollute records.

@@ -6,13 +6,19 @@ end) -> DataFrame` — implemented by concrete handlers: the live handler (REST 
 persistent cache + an in-memory store fed by a stream), the backtest replay
 handler (windows over a lazily-loaded resident frame), and the offline
 synthetic handler (deterministic generated bars). There is no protocol class to
-subclass and no `Subscription` value to construct: a strategy holds the
+subclass and no declared subscription object to construct: a strategy holds the
 handlers it reads as its own attributes and calls that read directly, so
 decisions read **identical-shaped bars** in research, backtest, and live.
 
 `kind` names **which series** a read wants, not a column layout: `bars` is the
 adjusted series, `raw_bars` the unadjusted one. Each handler publishes what it
 can answer in a `kinds` tuple and rejects anything else.
+
+The package imports cleanly and keylessly: `import quant.data` reads no `.env`
+file and needs no credentials, and the Databento SDK is an optional extra
+(`quant[databento]`) imported only by a handler built with
+`provider="databento"`. A live handler takes its credentials from the process
+environment the host started it in.
 
 ## Invariants (do not break without discussion)
 
@@ -33,8 +39,8 @@ can answer in a `kinds` tuple and rejects anything else.
    session bar.
 4. **Ownership is the strategy's.** `StrategyBase` has no data slot and no
    `data=` keyword; the venue serves no data. A strategy that reads owns the
-   handler(s) and takes them as constructor keywords; a host builds it with
-   them through the construction instruction its registry entry declares.
+   handler(s) and takes them as constructor keywords, and the host that builds
+   the strategy injects them there.
 5. **Answers come from memory when covered, else cache/REST with a log.** A
    request covered by the in-memory store is answered without disk or network; a
    miss falls back to cache/REST and logs the miss.
@@ -91,10 +97,9 @@ returning an empty frame.
 - **New handler** (a provider, a local parquet store, an event replay): write a
   concrete object with `kinds` and
   `get_data(instrument, kind, cadence, start, end, *, use_cache=True)`, and hand
-  it to the strategies that read it — construct them with it, or register a
-  `build=` instruction a generic host follows. No protocol conformance is required;
-  the pipeline stays deterministic as long as the bars it returns are adjusted
-  and trimmed to closed bars.
+  it to the strategies that read it — construct them with it. No protocol
+  conformance is required; the pipeline stays deterministic as long as the bars
+  it returns are adjusted and trimmed to closed bars.
 - **Another live fast path / admission policy** — build behind the handler;
   only the handler changes.
 - **Another handler** — construct it and inject it into the strategy that

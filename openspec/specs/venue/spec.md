@@ -8,7 +8,7 @@ The venue primitive: one swappable unit that is simultaneously the "broker" and 
 
 ### Requirement: Venue as a cohesive unit
 
-A venue MUST expose: an identity (`id`), current session/calendar state (open/close/forced-close for the trading date), account/portfolio access, broker auth for a live venue, and an execution client (implementing the execution interface). A strategy/engine MUST address all broker-and-session concerns through its venue object, never scraping them from scattered modules.
+A venue MUST expose: an identity (`id`), current session/calendar state (open/close/forced-close for the trading date), account/portfolio access, the broker clients ledger a live venue trades through, and an execution client (implementing the execution interface). A strategy/engine MUST address all broker-and-session concerns through its venue object, never scraping them from scattered modules.
 
 #### Scenario: One object serves session and broker roles
 GIVEN a strategy bound to a venue
@@ -17,7 +17,7 @@ THEN it obtains them from the same venue object via its session, account, and ex
 
 ### Requirement: A venue serves no market data
 
-A venue MUST NOT hold, expose, or dispatch to a market-data source: there is no `data_source` attribute, no `get_data` method and no data-source registry on the venue. A strategy that reads a series MUST own the handler and read it from its own `fetch` (spec `data-access`); a backtest and a live run read the same strategy code and differ in the handler the host binds.
+A venue MUST NOT hold, expose, or dispatch to a market-data source: no market-data attribute, no `get_data` method and no data-handler registry on the venue. A strategy that reads a series MUST own the handler and read it from its own `fetch` (spec `data-access`); a backtest and a live run read the same strategy code and differ in the handler a host injects.
 
 #### Scenario: No data surface on the venue
 - **GIVEN** a constructed venue of any kind
@@ -26,9 +26,9 @@ A venue MUST NOT hold, expose, or dispatch to a market-data source: there is no 
 the handler the strategy itself holds
 
 #### Scenario: Venue type swappable
-GIVEN a strategy configured with `AlpacaVenue` (live) and with `BacktestVenue` (simulation), each host binding its own handler to the strategy
+GIVEN a strategy declaring `AlpacaVenue` (live) and one declaring `BacktestVenue` (simulation), each host injecting its own handler into the strategy
 WHEN it runs in each environment
-THEN only the venue's execution client and the bound handler differ; strategy and decision code are unchanged
+THEN only the venue's execution client and the injected handler differ; strategy and decision code are unchanged
 
 ### Requirement: Session/calendar state
 
@@ -69,17 +69,17 @@ THEN it reports closed exactly as the calendar says for that date, independent o
 
 ### Requirement: Venue registration and discovery
 
-Venues MUST be registered by name (built-in `alpaca` and `backtest` defaults; entry-point registry for extras) and resolved from strategy/runtime config. An unknown venue name MUST fail configuration loudly with available names listed.
+Venues MUST be registered by name (built-in `alpaca` and `backtest` defaults; the registry accepts further names) and resolved from the strategy's declared venue id. An unknown venue name MUST fail loudly with the available names listed. A registered name is a constructor, not a full configuration: the caller supplies whatever the venue needs (a live venue's broker clients, a test's calendar).
 
 #### Scenario: Default venues by name
-GIVEN config naming `alpaca` or `backtest`
-WHEN the runtime resolves the venue
-THEN the corresponding default venue is constructed with the configured credentials/parameters
+GIVEN a strategy declaring `alpaca` or `backtest`
+WHEN the driver resolves the venue
+THEN the corresponding venue is constructed, with the clients/calendar the host passes
 
 #### Scenario: Unknown venue name rejected
-GIVEN config naming an unregistered venue
-WHEN the runtime resolves it
-THEN configuration fails with a message listing registered venue names
+GIVEN a strategy declaring an unregistered venue
+WHEN it is constructed or resolved
+THEN it fails with a message listing registered venue names
 
 ### Requirement: Venue takes the broker clients its host built
 
@@ -98,7 +98,7 @@ A live venue MUST take the broker `clients` ledger — a mapping of account name
 
 ### Requirement: Venue derives account state into a portfolio
 
-A venue MUST expose **account/portfolio access**: it reads its underlying account state (real broker positions and cash for a live venue; the simulation ledger for the backtest venue) and derives a Qi `Portfolio` object from that state on demand. A strategy, engine, or trader MUST obtain the live account view through the venue's account access, not through a portfolio injected separately into the engine.
+A venue MUST expose **account/portfolio access**: it reads its underlying account state (real broker positions and cash for a live venue; the simulation ledger for the backtest venue) and derives a Qi `Portfolio` object from that state on demand. A strategy or engine MUST obtain the live account view through the venue's account access, not through a portfolio injected separately into the pipeline.
 
 #### Scenario: Portfolio is derived from the real account
 - **GIVEN** a live venue connected to a broker account with open positions and cash

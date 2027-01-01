@@ -24,7 +24,8 @@ Every handler MUST expose one read, `get_data(instrument, kind, cadence, start,
 end, *, use_cache=True) -> DataFrame`, and a `kinds` tuple naming the series it
 answers. The read MUST address a concrete instrument (symbol + venue), a
 `kind`, a cadence string, and an inclusive `[start, end]` window — there is no
-protocol class, no `Subscription` value, no `Datatype` enum and no declared
+protocol class, no declared subscription object, no `Datatype` enum and no
+declared
 subscription set anywhere on this surface. A read whose `kind` is not in the
 handler's `kinds` MUST raise a `ValueError` naming the served kinds instead of
 returning an empty frame. The shipped `kinds` are `("bars", "raw_bars")` for
@@ -341,3 +342,33 @@ read signature.
 - **GIVEN** `SyntheticDataHandler()`
 - **WHEN** `raw_bars` is read
 - **THEN** the call raises a `ValueError` naming the served kinds
+
+### Requirement: Import and credential hygiene
+
+Importing the data package MUST NOT require credentials, a `.env` file, or a
+provider SDK that is not installed. `import quant.data` MUST resolve with the
+base install and MUST NOT read any file from the checkout it lives in; a
+handler MUST take provider credentials from the host process environment at
+construction time. The Databento SDK is an optional extra
+(`quant[databento]`) that MUST be imported only by a handler constructed with
+`provider="databento"`, never at module scope, so an Alpaca-only install still
+imports and runs. The Alpaca-backed live handler itself needs the broker extra
+(`quant[alpaca]`).
+
+#### Scenario: Keyless import
+- **GIVEN** the base install with no provider extra and no credentials in the
+  environment
+- **WHEN** `import quant.data` runs
+- **THEN** it resolves, no `.env` file is read, and no provider SDK is imported
+
+#### Scenario: Databento is imported on demand
+- **GIVEN** an install without the `databento` extra
+- **WHEN** a handler is constructed with the default provider
+- **THEN** no Databento import happens; only a handler built with
+  `provider="databento"` imports it, and a missing extra fails there
+
+#### Scenario: Credentials come from the process environment
+- **GIVEN** a host process that exported its data credentials
+- **WHEN** the live handler is constructed
+- **THEN** it reads them from the process environment, and no shipped module
+  loads a credential file on its own
