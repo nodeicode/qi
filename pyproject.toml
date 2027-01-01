@@ -30,36 +30,19 @@ requires-python = ">=3.12,<3.13"
 
 # ── Core runtime ─────────────────────────────────────────────────────────────
 # All == pins. Changing any of these requires updating this file + `uv lock`.
-# Deps cut with the lean-equity trim (D8): numba/llvmlite (JIT), ta-lib
-# (indicator library), lightgbm (regime), nanobind/setuptools (cpp_native).
-# Broker deps live behind an extra (see [project.optional-dependencies]) so
-# the base install is brokerless: alpaca-py -> quant[alpaca].
+# Every entry here is imported by quant/src; a package the SDK never imports is
+# not part of the base install. Provider SDKs and broker clients live behind
+# extras (see [project.optional-dependencies]): alpaca-py -> quant[alpaca],
+# databento -> quant[databento].
 dependencies = [
     # ── Numerics ──────────────────────────────────────────────────────────
     "numpy==1.26.4",
     "pandas==2.2.3",
-    "scipy==1.17.1",
-    # ── ML core — determinism-critical; bump only with full WF revalidation
-    "scikit-learn==1.8.0",
-    "xgboost==3.2.0",
-    "joblib==1.5.3",
-    # ── ML extras (regime, NLP, signal processing) ────────────────────────
-    "hmmlearn==0.3.3",
-    "textblob==0.19.0",
-    # ── Data providers (non-Alpaca; Alpine is the quant[alpaca] extra) ─────
-    "massive==2.4.0",
-    "databento>=0.35.0",
-    "dhanhq==2.0.2",
     # ── Storage / serialisation ───────────────────────────────────────────
     "pyarrow==21.0.0",
-    # ── Visualisation / analytics ────────────────────────────────────────
-    "matplotlib==3.10.8",
     # Backtest performance metrics: standardized, widely-adopted analytics
     # package (replaces the bespoke backtest metric helpers).
     "quantstats>=0.0.64",
-    # ── HTTP / env ────────────────────────────────────────────────────────
-    "requests==2.32.5",
-    "python-dotenv==1.2.2",
     # ── Observability ─────────────────────────────────────────────────────
     # The telemetry lane (quant.monitor) is built on the OpenTelemetry API and
     # SDK, so both are base deps: every decision and fill crosses the emit hook
@@ -75,6 +58,11 @@ dependencies = [
 # handler, need `quant[alpaca]`.
 [project.optional-dependencies]
 alpaca = ["alpaca-py==0.43.2"]
+# The Databento SDK is a second data provider rather than part of every
+# install: the handler imports it only when it is built with
+# provider="databento", so the base package and `import quant.data` work
+# without it. Credentials arrive from the host process environment.
+databento = ["databento>=0.35.0"]
 # OTLP over HTTP for the telemetry lane: the only part of observability that
 # leaves the process, and therefore the only part behind an extra. The lanes
 # themselves (console exporter included) need nothing beyond the base
@@ -90,12 +78,6 @@ otel = ["opentelemetry-exporter-otlp-proto-http>=1.24"]
 dev = [
     "alpaca-py==0.43.2", # live tests / live data handler (quant[alpaca])
     "opentelemetry-exporter-otlp-proto-http>=1.24",  # telemetry OTLP tests
-    # ── Notebook / REPL (marimo-first) ────────────────────────────────────
-    "marimo[recommended]>=0.25.2",
-    "ipython==8.29.0",
-    "ipykernel==6.29.5",
-    "ipywidgets==8.1.8",
-    "nbformat>=5.10.4",
     # ── Test ─────────────────────────────────────────────────────────────
     "pytest>=8.0",
     "pytest-cov>=6.0",

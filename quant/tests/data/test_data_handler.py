@@ -79,11 +79,9 @@ def handler(tmp_path: Path):
     with (
         patch("quant.data.data_handler.StockHistoricalDataClient") as mock_shc,
         patch("quant.data.data_handler.OptionHistoricalDataClient") as mock_ohc,
-        patch("quant.data.data_handler.db.Historical") as mock_db,
     ):
         mock_shc.return_value = MagicMock()
         mock_ohc.return_value = MagicMock()
-        mock_db.return_value = MagicMock()
 
         from quant.data.data_handler import AlpacaDataHandler
 
