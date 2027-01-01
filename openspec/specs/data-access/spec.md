@@ -284,44 +284,6 @@ be safe concurrently with a writer and MUST never remove an in-flight temp file.
 - **WHEN** a temp-file cleanup pass runs concurrently
 - **THEN** the in-flight tmp file is left in place and the publish completes
 
-### Requirement: Handler registration and discovery
-
-Handlers MUST be registerable by name and resolvable on demand, as the sibling
-of the venue and strategy registries: built-ins `alpaca` (live) and `backtest`
-(replay) resolve lazily, so importing `quant.data` never imports the live
-handler's provider stack nor the terminal `quant.backtest` package, and any
-extra distribution registers under the `quant.datasources` entry-point group. An
-unknown name MUST raise a `ValueError` listing the available names. A handler
-MAY declare the `(venue, symbol, kind, cadence)` read keys it can fulfil so
-capability discovery (`find_sources`) can report which registered handlers
-answer a given read; a handler declaring no offers stays resolvable by name.
-
-#### Scenario: Handler resolved by name
-- **GIVEN** a registered handler name
-- **WHEN** `get_datasource(name)` is called
-- **THEN** the handler is constructed with the passed parameters
-
-#### Scenario: Built-ins stay lazy
-- **GIVEN** a process that imports `quant.data`
-- **WHEN** no handler has been requested by name
-- **THEN** neither the live provider stack nor the backtest package is imported
-
-#### Scenario: External handler via entry point
-- **GIVEN** another distribution registers a handler under `quant.datasources`
-- **WHEN** `get_datasource("<that-name>")` is called
-- **THEN** the entry-point handler is returned without SDK code changes
-
-#### Scenario: Unknown handler rejected
-- **GIVEN** a name that is not registered
-- **WHEN** the runtime resolves it
-- **THEN** resolution raises a `ValueError` listing the available names
-
-#### Scenario: Discovery by declared read keys
-- **GIVEN** a handler registered with offers covering a `(venue, symbol, kind,
-  cadence)` read
-- **WHEN** `find_sources` is asked for that read
-- **THEN** the handler's registered name is returned
-
 ### Requirement: Ownership of reads is the strategy's
 
 A strategy that reads data MUST own the handlers it reads as its own attributes
