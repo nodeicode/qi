@@ -50,7 +50,7 @@ def conform(pf, root) -> None:
 
 
 def conform_addon_roundtrip(root) -> None:
-    """add-on data survives position -> snapshot -> recovery -> PositionDict."""
+    """add-on data survives position -> snapshot -> recovery."""
     pf = conforming_portfolio()
     pf.apply_fill(
         Fill(
@@ -67,7 +67,6 @@ def conform_addon_roundtrip(root) -> None:
     recovered = Portfolio.from_snapshot(pf.to_snapshot())
     pos = recovered.positions[(root.label, "SYN")]
     assert pos.addon_data == _ADDON
-    assert Position.from_position_dict(pos.to_position_dict()).addon_data == _ADDON
 
 
 def conform_addon_ledger_indifference(root) -> None:

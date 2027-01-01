@@ -39,9 +39,8 @@ the deleted `TradingEngine` is absent from the boundary.
 
 ### Requirement: Shared helpers live in quant.utils leaf modules
 
-`PositionDict` and `build_position_dict` MUST be defined in
-`quant/utils/positions.py`; entry-time and closed-bar selection math MUST live
-in `quant/utils/time.py`; options/IC helpers MUST live in `quant/utils/options.py`.
+Entry-time and closed-bar selection math MUST live in `quant/utils/time.py`;
+options/IC helpers MUST live in `quant/utils/options.py`.
 Both the live layer and the backtest package MUST import these helpers from
 their `quant.utils.*` home. `quant/utils/` MUST remain a leaf package (no
 imports from `quant/core/`); the dependency edge runs strictly
@@ -64,8 +63,7 @@ imports from `quant/core/`); the dependency edge runs strictly
 
 Every shared protocol type MUST be defined once, in the module that owns the
 seam it describes: `Venue`, `CalendarProtocol` and `ExecutionClientProtocol` in
-`quant/venue/base.py`; `ConfigSource` in `quant/config/base.py`; `PositionDict`
-in `quant/utils/positions.py` and re-exported from `quant.core`. There is no
+`quant/venue/base.py`; `ConfigSource` in `quant/config/base.py`. There is no
 `quant.core.protocols` re-export module — a type is imported from the module
 that defines it, so a second copy of a contract cannot exist. Data access has
 no protocol at all: a handler is a concrete object whose `get_data(instrument,
@@ -73,10 +71,10 @@ kind, cadence, start, end)` a strategy calls directly. The deleted engine-era
 types (`TradingEngine`, `StrategyProtocol`, `ExecutorProtocol`) have no home.
 
 #### Scenario: Live layer imports a protocol type
-- **WHEN** `python/trader.py` imports `PositionDict` or a venue protocol
-- **THEN** the import names the defining module (`quant.utils.positions`,
-  `quant.venue.base`), and any `from quant.core.protocols import ...` fails
-  because that module does not exist
+- **WHEN** `python/trader.py` imports a venue protocol
+- **THEN** the import names the defining module (`quant.venue.base`), and any
+  `from quant.core.protocols import ...` fails because that module does not
+  exist
 
 #### Scenario: No data protocol to conform to
 - **WHEN** a handler is offered to a strategy
@@ -154,14 +152,14 @@ The IC strike/direction bundle (`K_LP`, `K_SP`, `K_SC`, `K_LC`, `IC_Direction`)
 SHALL be declared once as a shared, typed structure in `quant/utils/options.py`
 and accessed through that single declaration by the engine, the strategy, both
 executors, and the monitor — never grown ad hoc as an untyped `**extra`
-grab-bag on the root `PositionDict`. The payload is intentionally not opaque to
+grab-bag on the shared position record. The payload is intentionally not opaque to
 core, which reads the strikes for distance-to-strike reconciliation.
 
 #### Scenario: Both sides of the boundary use one typed declaration
 - **WHEN** a position is built or a manage decision reads IC strikes
 - **THEN** the strike fields resolve from the shared typed envelope in
   `quant/utils/options.py`, and adding a new strategy-specific key requires no
-  edit to `PositionDict` in `quant/utils/positions.py`
+  edit to the shared position record
 
 #### Scenario: The sidecar reconciles on strikes
 - **WHEN** the correctness sidecar computes distance-to-strike for parity
@@ -205,7 +203,7 @@ silently turns off.
 The position-contract test gate SHALL assert round-trip opacity (extra keys
 survive serialize/reload) and boundary validation (partial records are
 rejected by the guard). It MUST NOT assert negative key-presence on the shared
-type (e.g. `"K_LP" not in PositionDict.__annotations__`).
+type (e.g. asserting a strategy-specific key is absent from the shared record's annotations).
 
 #### Scenario: Extra keys survive a full save/reload round-trip
 - **WHEN** a live IC position with strike and `OrderIds` keys is serialized to

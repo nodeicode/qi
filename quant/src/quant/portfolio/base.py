@@ -12,16 +12,12 @@ transitions ``opened -> adjusting -> closed`` as fills arrive, and ONLY
 environments produce — backtest (from fill simulation) and live (from venue
 execution) — so position and portfolio semantics plus the metric computations
 are the *same functions* in research, backtest, and live (parity by
-construction). Fills are aggregated into per-(venue, symbol) positions, and
-positions snapshot/recover to a stable dictionary representation round-trip.
-
-The legacy ``PositionDict`` schema is preserved as the state representation
-through :meth:`Position.to_position_dict` (ticker strings stay legal sugar).
+construction). Fills are aggregated into per-(venue, symbol) positions, and positions
+snapshot/recover to a stable dictionary representation round-trip.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
@@ -30,56 +26,6 @@ import pandas as pd
 
 from quant._types import Side
 from quant.instruments.base import Instrument
-from quant.instruments.equity import EquityInstrument
-from quant.instruments.future import FutureInstrument
-
-# Reconstruct a typed instrument from the legacy schema's ``AssetType`` value so
-# a dictionary round-trip preserves e.g. a futures position as FUTURE. Options
-# cannot be rebuilt from a position dict alone (they need underlying / strike /
-# expiry), so an option asset stays unresolved, matching the pre-round-trip None.
-# Each entry is callable with just ``(symbol, venue)`` (equity / futures take
-# only those two; the rest are defaulted), which is all the dict needs to know.
-_INSTRUMENT_FOR_ASSET: dict[str, Callable[[str, str], Instrument]] = {
-    "EQUITY": EquityInstrument,
-    "FUTURE": FutureInstrument,
-    "CONTINUOUS_FUTURE": FutureInstrument,
-}
-
-
-def _instrument_from_asset(
-    asset: str | None, venue: str, symbol: str
-) -> Instrument | None:
-    """A minimal typed instrument for *asset*, or ``None`` if not rebuildable.
-
-    ``None`` is returned when the asset is unknown/unrebuildable (options) or
-    when the identity would be incomplete (an instruments subclass requires a
-    non-empty venue/symbol, and ``from_position_dict`` tolerates a missing
-    ``Venue``/``Ticker`` in a partial record).
-    """
-    cls = _INSTRUMENT_FOR_ASSET.get(str(asset).upper()) if asset else None
-    if cls is None or not venue or not symbol:
-        return None
-    return cls(symbol, venue)
-
-
-# Keys whose values the Position lifecycle recomputes/owns; everything else in a
-# canonical PositionDict round-trips verbatim through ``from_position_dict`` ->
-# ``to_position_dict`` (see Position).
-_CANONICAL_MANAGED_KEYS = frozenset(
-    {
-        "EntryPrice",
-        "Direction",
-        "Qty",
-        "_state",
-        "_signed_qty",
-        "_avg_price",
-        "_cost_basis",
-        "_realized_pnl",
-        # Position-owned recoverable state carried as explicit canonical keys:
-        "order_ids",  # the full fill-order history (never truncated)
-        "_extras",  # the canonical-schema extras payload (round-trips verbatim)
-    }
-)
 
 
 class PositionState(StrEnum):
@@ -180,20 +126,18 @@ class Position:
         self.avg_price = float(opening_fill.price)
         self.cost_basis = abs(self.signed_qty) * self.avg_price
         self._realized = 0.0
-        # Canonical-schema extras preserved verbatim across a dictionary
-        # round-trip (see ``to_position_dict`` / ``from_position_dict``): the
-        # engine path and the Portfolio primitive share one representation.
+        # Extras preserved verbatim across a snapshot round-trip.
         self._extras: dict[str, Any] = {}
 
-    # ── PositionDict-compat aliases (legacy schema names kept) ────────────
+    # ── Read-only views ───────────────────────────────────────────────────
     @property
     def qty(self) -> float:
-        """Magnitude of the position (legacy ``PositionDict`` ``Qty``)."""
+        """Magnitude of the position."""
         return abs(self.signed_qty)
 
     @property
     def direction(self) -> int:
-        """``1`` long, ``-1`` short (legacy ``Direction``)."""
+        """``1`` long, ``-1`` short."""
         return 1 if self.signed_qty >= 0 else -1
 
     @property
@@ -267,121 +211,6 @@ class Position:
             self.state = PositionState.ADJUSTING
         return None
 
-    # ── Legacy schema surface (state representation) ──────────────────────
-    def to_position_dict(self) -> dict[str, Any]:
-        """Return the ``PositionDict``-compatible representation (legacy sugar)."""
-        d: dict[str, Any] = {
-            "EntryTime": self.entry_time,
-            "EntryPrice": self.entry_price,
-            "EntryBasePrice": self.entry_price,
-            "UnderlyingEntryPrice": self.entry_price,
-            "Direction": self.direction,
-            "Signal": self.signal,
-            "Confidence": self.confidence,
-            "StopLoss": None,
-            "TakeProfit": None,
-            "UseTrail": False,
-            "MaxHoldTime": 0,
-            "AssetType": (
-                self.instrument.asset_class.value
-                if self.instrument is not None
-                else "EQUITY"
-            ),
-            "Ticker": self.symbol,
-            "Qty": self.qty,
-            "Strategy": self.strategy,
-            "Venue": self.venue,
-            # Qi invariants the legacy schema does not carry:
-            "_state": self.state.value,
-            "_signed_qty": self.signed_qty,
-            "_avg_price": self.avg_price,
-            "_cost_basis": self.cost_basis,
-            "_realized_pnl": self.realized_pnl,
-            # Position-owned recoverable state (full fill-order history and
-            # the canonical-schema extras payload round-trip verbatim).
-            "order_ids": list(self.order_ids),
-            "_extras": dict(self._extras),
-            "addon_data": self.addon_data,
-        }
-        # Re-emit any canonical-schema extras captured by ``from_position_dict``
-        # (StopLoss/TakeProfit/UseTrail/MaxHoldTime/strategy extras, ...) so a
-        # round-trip reproduces the original request verbatim (plus the Qi
-        # lifecycle bookkeeping keys above). Fills-built positions have none.
-        d.update(self._extras)
-        return d
-
-    def to_dict(self) -> dict[str, Any]:
-        """Alias for :meth:`to_position_dict` (legacy naming)."""
-        return self.to_position_dict()
-
-    @staticmethod
-    def from_position_dict(d: dict[str, Any]) -> Position:
-        """Rebuild a position from a canonical ``PositionDict`` representation.
-
-        Tolerates partial records (``Venue``/``Ticker``/``Qty`` optional — a
-        backtest request may carry no venue/qty yet), reconstructs the internal
-        state exactly from the Qi lifecycle keys, and preserves every
-        canonical-schema extra verbatim so :meth:`to_position_dict` round-trips
-        the request losslessly (the engine path and the Portfolio primitive
-        share one position representation).
-        """
-        direction = int(d.get("Direction", 1))
-        signed = d.get("_signed_qty")
-        if signed is not None:
-            magnitude = abs(float(signed))
-        else:
-            magnitude = abs(float(d.get("Qty", 0.0)))
-        pos = Position(
-            Fill(
-                venue=str(d.get("Venue", "")),
-                symbol=str(d.get("Ticker", "")),
-                side=Side.BUY
-                if (signed is not None and float(signed) >= 0) or direction >= 0
-                else Side.SELL,
-                qty=magnitude,
-                price=float(d.get("EntryPrice", 0.0)),
-                strategy=d.get("Strategy"),
-                timestamp=d.get("EntryTime"),
-                # Rebuild the typed instrument so AssetType survives a round-trip
-                # (e.g. a futures position stays FUTURE, not EQUITY).
-                instrument=_instrument_from_asset(
-                    d.get("AssetType"),
-                    str(d.get("Venue", "")),
-                    str(d.get("Ticker", "")),
-                ),
-            ),
-            signal=str(d.get("Signal", "BUY")),
-            confidence=float(d.get("Confidence", 0.0)),
-        )
-        if signed is not None:
-            pos.signed_qty = float(signed)
-        if "_avg_price" in d:
-            pos.avg_price = float(d["_avg_price"])
-        if "_realized_pnl" in d:
-            pos._realized = float(d["_realized_pnl"])
-        pos.cost_basis = abs(pos.signed_qty) * pos.avg_price
-        pos.state = PositionState(str(d.get("_state", PositionState.OPENED.value)))
-        pos.entry_price = float(d.get("EntryPrice", pos.entry_price))
-        raw_ids = d.get("order_ids")
-        if raw_ids is not None:
-            # The full fill-order history round-trips as a list; a legacy
-            # singular ``OrderId`` remains a one-element fallback.
-            pos.order_ids = [str(i) for i in raw_ids]
-        elif d.get("OrderId"):
-            pos.order_ids = [str(d["OrderId"])]
-        extras = {k: v for k, v in d.items() if k not in _CANONICAL_MANAGED_KEYS}
-        # ``addon_data`` is its own passive channel, not a free-form extra, so it
-        # is lifted out of the preserve-verbatim extras and round-tripped directly.
-        pos.addon_data = dict(extras.pop("addon_data", {}) or {})
-        # Canonical dicts carry the extras payload explicitly (so a filled-orders
-        # position does not re-derive a larger set from its own emitted fields);
-        # legacy dicts fall back to preserving every non-managed key verbatim.
-        explicit_extras = d.get("_extras")
-        pos._extras = (
-            dict(explicit_extras) if isinstance(explicit_extras, dict) else extras
-        )
-        return pos
-
     # ── Snapshot (live persistence / recovery) ───────────────────────────
     def _snapshot(self) -> dict[str, Any]:
         """Persistence view of one position (open or settled).
@@ -443,9 +272,8 @@ class Position:
 
         Two positions are equal when every persisted field matches: identity
         key, entry facts, live accounting, realized PnL, the full fill-order
-        history, the add-on channel, and the canonical-schema extras — so a
-        snapshot / position-dict recovery that round-trips verbatim compares
-        equal to the original.
+        history, the add-on channel, and the extras payload — so a snapshot
+        recovery that round-trips verbatim compares equal to the original.
         """
         if not isinstance(other, Position):
             return NotImplemented

@@ -65,7 +65,7 @@ held by the strategy that reads it (see `agents/data-access.md`).
 (JSON-serializable, defaulting to empty) as a passive, venue-authored channel
 for composite structure (leg lists, net-price semantics, unit attribution). It
 round-trips unchanged through every seam — order schema, fills, position
-snapshots, recovery, PositionDict — and is **never read** by the pinned
+snapshots and recovery — and is **never read** by the pinned
 decision/portfolio math: PnL is identical with it populated or empty. Standard
 single-instrument execution never sets it; the venue validates any structure it
 interprets at its fill-reporting boundary.
